@@ -10311,7 +10311,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "pre-existing upstream Zeus failure"]
     fn preview_navigation_overlays_the_photo_on_hover() {
         fn controls(shapes: &[egui::epaint::ClippedShape]) -> Vec<egui::Rect> {
             fn collect(shape: &egui::Shape, out: &mut Vec<egui::Rect>) {
@@ -10441,7 +10440,7 @@ mod tests {
                 780.0,
                 vec![egui::Event::PointerMoved(picture.center())],
             );
-            other = picture_rect(&shown);
+            other = picture_rect(&ctx, &shown);
             buttons = controls(&shown);
             if buttons.len() == 2 && buttons.iter().all(|button| other.contains_rect(*button)) {
                 break;
@@ -10528,14 +10527,25 @@ mod tests {
 
     /// Runs one frame and returns where the preview drew its picture.
     fn preview_frame(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::Rect {
-        picture_rect(&frame_sized(app, ctx, 780.0, events))
+        let shapes = frame_sized(app, ctx, 780.0, events);
+        picture_rect(ctx, &shapes)
     }
 
     /// The largest textured shape: the chat behind shows the same file smaller.
-    fn picture_rect(shapes: &[egui::epaint::ClippedShape]) -> egui::Rect {
+    /// The chat's wallpaper, a texture over the whole chat card, is no picture.
+    fn picture_rect(ctx: &egui::Context, shapes: &[egui::epaint::ClippedShape]) -> egui::Rect {
+        let wallpaper = |id: egui::TextureId| {
+            ctx.tex_manager()
+                .read()
+                .meta(id)
+                .is_some_and(|meta| meta.name.starts_with("chat-wallpaper"))
+        };
         shapes
             .iter()
-            .filter(|clipped| clipped.shape.texture_id() != egui::TextureId::default())
+            .filter(|clipped| {
+                let texture = clipped.shape.texture_id();
+                texture != egui::TextureId::default() && !wallpaper(texture)
+            })
             .map(|clipped| clipped.shape.visual_bounding_rect())
             .max_by(|a, b| a.area().total_cmp(&b.area()))
             .expect("the preview draws its picture")
@@ -10893,7 +10903,6 @@ mod tests {
     /// The original size opens with the double-clicked point in the middle
     /// of the area rather than wherever the top left lands.
     #[test]
-    #[ignore = "pre-existing upstream Zeus failure"]
     fn double_click_centres_the_clicked_point_at_original_size() {
         let mut app = app();
         let ctx = egui::Context::default();
@@ -16153,7 +16162,6 @@ mod tests {
 
     /// A locked group's cached quote must not appear in the direct-chat composer.
     #[test]
-    #[ignore = "pre-existing upstream Zeus failure"]
     fn a_private_reply_hides_cached_locked_source_content() {
         for theme in [
             "private-reply-locked-source",
@@ -16175,6 +16183,8 @@ mod tests {
             original.content = Content::text("Hidden source fixture sentinel");
             original.sender_name = Some("Hidden sender fixture sentinel".into());
             app.attach(&ctx);
+            // The reply strip eases in over the composer: let it arrive.
+            render(&mut app, &ctx);
             let mut output = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
@@ -17744,10 +17754,12 @@ mod tests {
     /// shows the grown field in that same frame: sizing it from the frame
     /// before made the field and its text jump while typing.
     #[test]
-    #[ignore = "pre-existing upstream Zeus failure"]
     fn typing_never_shows_the_composer_a_frame_late() {
         for scale in [1.0_f32, 1.25, 1.5] {
             let mut app = app();
+            // The field eases to a new height, so take the motion away: what
+            // is left must land in the keystroke's own frame.
+            app.settings.motion_preference = crate::motion::MotionPreference::Reduced;
             app.focus_composer = true;
             let ctx = egui::Context::default();
             ctx.set_pixels_per_point(scale);
@@ -18035,6 +18047,15 @@ mod tests {
                     assert_eq!(shape.stroke_kind, egui::StrokeKind::Inside);
                     1
                 }
+                // Near the chat card's rounded corners the border arrives cut
+                // into a mesh, its feathered edge half a point outside.
+                egui::Shape::Mesh(mesh)
+                    if mesh.vertices.iter().any(|vertex| vertex.color == accent)
+                        && (mesh.calc_bounds().min - rect.min).length() <= 1.5
+                        && (mesh.calc_bounds().max - rect.max).length() <= 1.5 =>
+                {
+                    1
+                }
                 _ => 0,
             }
         }
@@ -18051,11 +18072,15 @@ mod tests {
             }
             count += found;
         }
-        assert_eq!(count, 1, "exactly one focus border");
+        assert_eq!(
+            count,
+            1,
+            "exactly one focus border, stop {:?}",
+            focused_stop(ctx)
+        );
     }
 
     #[test]
-    #[ignore = "pre-existing upstream Zeus failure"]
     fn main_tab_cycle_skips_rich_messages_and_chat_rows_in_both_directions() {
         use crate::ui::focus::Stop;
         for (hints, ready, macos) in [
@@ -18380,7 +18405,6 @@ mod tests {
     /// The About dialog shows the mark the app ships, rendered at its pixel
     /// size from the packaged SVG, not a disc drawn in the theme's colours.
     #[test]
-    #[ignore = "pre-existing upstream Zeus failure"]
     fn about_shows_the_shipped_mark() {
         let mut app = app();
         let ctx = egui::Context::default();
@@ -18389,7 +18413,11 @@ mod tests {
         render(&mut app, &ctx);
         let texture = ctx
             .data_mut(|data| {
-                data.get_temp::<egui::TextureHandle>(egui::Id::new(("zapfast-mark", 44_usize)))
+                data.get_temp::<egui::TextureHandle>(egui::Id::new((
+                    "zapfast-mark",
+                    44_usize,
+                    crate::app_icons::current(),
+                )))
             })
             .expect("the mark was drawn at 44 pixels");
         assert_eq!(texture.size(), [44, 44]);
@@ -18465,7 +18493,6 @@ mod tests {
     /// egui does not scroll to focus by itself; Tab must not lead the focus
     /// out of sight in a long page.
     #[test]
-    #[ignore = "pre-existing upstream Zeus failure"]
     fn tab_scrolls_the_focused_control_into_view() {
         let mut app = app();
         apply_flags(&mut app, Some("settings"));
@@ -18914,12 +18941,24 @@ mod wallpaper_tests {
             .collect()
     }
 
-    /// Where rectangles of this colour were filled.
+    /// Where rectangles of this colour were filled, as rectangles or as the
+    /// meshes a card's rounded corners cut them into.
     fn filled(shapes: &[Shape], color: egui::Color32) -> Vec<egui::Rect> {
         shapes
             .iter()
             .filter_map(|shape| match shape {
                 Shape::Rect(rect) if rect.fill == color => Some(rect.rect),
+                // Where the mesh is this colour itself, its feathered edges
+                // fading out around it.
+                Shape::Mesh(mesh) => {
+                    let solid: Vec<egui::Pos2> = mesh
+                        .vertices
+                        .iter()
+                        .filter(|vertex| vertex.color == color)
+                        .map(|vertex| vertex.pos)
+                        .collect();
+                    (!solid.is_empty()).then(|| egui::Rect::from_points(&solid))
+                }
                 _ => None,
             })
             .collect()
@@ -18928,7 +18967,6 @@ mod wallpaper_tests {
     /// The default Theme wallpaper is the palette's chat colour, in the chat,
     /// the preview, and its swatch, and follows a theme switch at once.
     #[test]
-    #[ignore = "pre-existing upstream Zeus failure"]
     fn the_theme_wallpaper_follows_the_palette() {
         let mut app = app();
         apply_flags(&mut app, Some("theme=Nord.json"));
@@ -19255,7 +19293,6 @@ mod long_chat_tests {
     /// when the pointer drifts over the chat list, fingers down and in the
     /// glide after they lift; a gesture that begins over the list scrolls it.
     #[test]
-    #[ignore = "pre-existing upstream Zeus failure"]
     fn a_scroll_stays_with_the_pane_it_began_over() {
         let (mut app, ctx, chat, _clock) = long_chat();
         // Enough chats for the list to scroll.
@@ -19421,7 +19458,6 @@ mod long_chat_tests {
     /// leaves the chats a reader scrolled to where they are, where every
     /// one of them used to move down a row.
     #[test]
-    #[ignore = "pre-existing upstream Zeus failure"]
     fn a_chat_lifted_to_the_top_leaves_the_scrolled_list_in_place() {
         let (mut app, ctx, _, _clock) = long_chat();
         let template = app.chats[1].clone();

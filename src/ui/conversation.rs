@@ -11797,7 +11797,7 @@ fn document_preview(
     let rendered = media
         .path
         .as_deref()
-        .map(|path| crate::pdf::preview(ui.ctx(), path, pixels));
+        .map(|path| crate::pdf::preview(ui.ctx(), path, pixels, preview_height(width) / width));
     let thumbnail = message
         .thumbnail
         .as_deref()
@@ -14016,7 +14016,6 @@ mod tests {
     /// Settings' sample chat draws through the transcript's rows in every
     /// bubble style, inside its rect, and leaves the pointer as it found it.
     #[test]
-    #[ignore = "pre-existing upstream Zeus failure"]
     fn the_still_transcript_draws_inside_its_rect_in_every_bubble_style() {
         let directory = tempfile::tempdir().unwrap();
         let (mut app, _events) = App::headless(
@@ -14052,7 +14051,7 @@ mod tests {
         ] {
             app.palette.bubbles = style;
             for _ in 0..2 {
-                let output = ctx.run_ui(
+                let mut output = ctx.run_ui(
                     egui::RawInput {
                         screen_rect: Some(Rect::from_min_size(
                             egui::Pos2::ZERO,
@@ -14085,6 +14084,8 @@ mod tests {
                     }),
                     "{style:?} draws the sample"
                 );
+                // Textures the sample made are not painted here.
+                output.textures_delta.clear();
             }
         }
     }

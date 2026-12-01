@@ -52,8 +52,9 @@ struct Cli {
 
     /// Which tour to play: `launch` (41 seconds), `whats-new` (what 0.16
     /// added, 86 seconds), `bench` (the benchmark's timed phases, about 2
-    /// minutes, started at once; see scripts/bench), or `setup` (the
-    /// first-run setup, 24 seconds).
+    /// minutes, started at once; see scripts/bench), `setup` (the
+    /// first-run setup, 24 seconds), or `pdf` (the PDF viewer's memory
+    /// benchmark, about 80 seconds, started at once).
     #[cfg(feature = "demo")]
     #[arg(
         long,
@@ -959,8 +960,8 @@ impl Shell {
         });
         app.background_frame(ctx);
         app.window_logic(ctx);
-        // An idle window lets its graphics device go, and gets it back for
-        // what changes on screen (`zeus::gpu_idle`).
+        // An idle window nobody can see lets its graphics device go, and gets
+        // it back for what changes on screen (`zeus::gpu_idle`).
         #[cfg(target_os = "macos")]
         match app.gpu_change(ctx) {
             Some(zeus::gpu_idle::Change::Release) => frame.release_gpu(),
@@ -1297,7 +1298,6 @@ mod dock_icon_tests {
     /// The icon stays small in points: a larger image or a lower density
     /// brings back a snapshot several times the size.
     #[test]
-    #[ignore = "pre-existing upstream Zeus failure"]
     fn dock_icon_is_256_points() {
         assert_eq!(&DOCK_ICON[..8], b"\x89PNG\r\n\x1a\n");
         assert_eq!(&DOCK_ICON[12..16], b"IHDR");

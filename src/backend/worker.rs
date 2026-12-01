@@ -1054,6 +1054,7 @@ pub async fn run(
             worker.archive_released = false;
         }
     }
+    worker.flush_deferred_history();
     worker.stop_chat_export().await;
     worker.shutdown_call().await;
     worker.stop_bot().await;
@@ -3565,6 +3566,7 @@ impl Worker {
         }
         self.carry_names_to_phone(&lid_chat, &chat);
         let mapped = self.canonical_str(&lid_chat);
+        self.rekey_deferred_history(&lid_chat, &mapped);
         for id in self.early.rekey(&lid_chat, &mapped) {
             if matches!(self.archive.message(&mapped, &id), Ok(Some(_))) {
                 self.settle_early_events(&mapped, &id);
