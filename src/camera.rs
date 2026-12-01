@@ -2021,6 +2021,15 @@ mod tests {
 
     #[test]
     fn scratch_decode_and_scale_matches_fresh_to_i420_across_formats() {
+        struct Case<'a> {
+            pixel: Pixel,
+            data: &'a [u8],
+            width: usize,
+            height: usize,
+            stride: usize,
+            out_size: (usize, usize),
+        }
+
         let nv12_4x4 = [
             10, 11, 12, 13, 250, 250, //
             20, 21, 22, 23, 250, 250, //
@@ -2040,15 +2049,51 @@ mod tests {
             .collect();
         let nv12_2x2 = [5, 6, 7, 8, 90, 170];
 
-        let cases: Vec<(Pixel, &[u8], usize, usize, usize, (usize, usize))> = vec![
-            (Pixel::Nv12, &nv12_4x4, 4, 4, 6, (2, 2)),
-            (Pixel::Yuyv, &yuyv_4x4, 4, 4, 10, (4, 4)),
-            (Pixel::Bgr, &bgr_6x4, 6, 4, 20, (4, 2)),
-            (Pixel::Nv12, &nv12_2x2, 2, 2, 2, (2, 2)),
+        let cases = [
+            Case {
+                pixel: Pixel::Nv12,
+                data: &nv12_4x4,
+                width: 4,
+                height: 4,
+                stride: 6,
+                out_size: (2, 2),
+            },
+            Case {
+                pixel: Pixel::Yuyv,
+                data: &yuyv_4x4,
+                width: 4,
+                height: 4,
+                stride: 10,
+                out_size: (4, 4),
+            },
+            Case {
+                pixel: Pixel::Bgr,
+                data: &bgr_6x4,
+                width: 6,
+                height: 4,
+                stride: 20,
+                out_size: (4, 2),
+            },
+            Case {
+                pixel: Pixel::Nv12,
+                data: &nv12_2x2,
+                width: 2,
+                height: 2,
+                stride: 2,
+                out_size: (2, 2),
+            },
         ];
 
         let mut scratch = DecodeScratch::default();
-        for (pixel, data, width, height, stride, out_size) in cases {
+        for case in cases {
+            let Case {
+                pixel,
+                data,
+                width,
+                height,
+                stride,
+                out_size,
+            } = case;
             let out_len = out_size.0 * out_size.1 * 3 / 2;
             let mut expected = vec![0; out_len];
             let fresh = to_i420_with_stride(pixel, data, width, height, stride).unwrap();
