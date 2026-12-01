@@ -4647,7 +4647,9 @@ mod tests {
     fn remote_decoded_image_fast_path_matches_rgb_image() {
         use openh264::formats::YUVSource as _;
         let (width, height) = (320, 240);
-        let luma: Vec<u8> = (0..width * height).map(|at| (at % 200 + 16) as u8).collect();
+        let luma: Vec<u8> = (0..width * height)
+            .map(|at| (at % 200 + 16) as u8)
+            .collect();
         let u_plane = vec![90u8; width * height / 4];
         let v_plane = vec![210u8; width * height / 4];
         let picture = Yuv420 {

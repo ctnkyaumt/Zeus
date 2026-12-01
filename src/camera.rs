@@ -531,7 +531,10 @@ fn planar_to_i420_into(
     let Some(chroma_len) = chroma_stride.checked_mul(height / 2) else {
         return false;
     };
-    let Some(total) = chroma_len.checked_mul(2).and_then(|uv| y_len.checked_add(uv)) else {
+    let Some(total) = chroma_len
+        .checked_mul(2)
+        .and_then(|uv| y_len.checked_add(uv))
+    else {
         return false;
     };
     let Some(data) = data.get(..total) else {
@@ -1346,13 +1349,12 @@ mod backend {
         slice.get(index)?.clone()
     }
 
-    struct ShutdownOnError<'a>(Option<&'a IMFMediaSource>);
+    struct ShutdownOnError(Option<IMFMediaSource>);
 
-    impl Drop for ShutdownOnError<'_> {
+    impl Drop for ShutdownOnError {
         fn drop(&mut self) {
-            if let Some(source) = self.0 {
-                // SAFETY: shuts down an activated media source on early exit from
-                // `Camera::open` before COM uninitializes.
+            if let Some(source) = self.0.take() {
+                // SAFETY: `source` is an active `IMFMediaSource` being released on open failure.
                 let _ = unsafe { source.Shutdown() };
             }
         }
@@ -1488,13 +1490,18 @@ mod backend {
             let source: IMFMediaSource = unsafe { activate.ActivateObject() }
                 .map_err(|error| format!("the camera could not be opened: {error}"))?;
             drop(activate);
-            let mut shutdown_guard = ShutdownOnError(Some(&source));
+            let mut source = ShutdownOnError(Some(source));
 
             let no_attributes: Option<&IMFAttributes> = None;
-            // SAFETY: `source` is active; leaving attributes `None` allows Media
-            // Foundation converters to decode or convert exotic camera formats.
-            let reader = unsafe { MFCreateSourceReaderFromMediaSource(&source, no_attributes) }
-                .map_err(|error| format!("the camera could not start: {error}"))?;
+            let reader = {
+                let Some(media_source) = source.0.as_ref() else {
+                    return Err("the camera could not be opened".to_owned());
+                };
+                // SAFETY: `media_source` is active; leaving attributes `None` allows Media
+                // Foundation converters to decode or convert exotic camera formats.
+                unsafe { MFCreateSourceReaderFromMediaSource(media_source, no_attributes) }
+                    .map_err(|error| format!("the camera could not start: {error}"))?
+            };
 
             let native = native_modes(&reader);
             let modes: Vec<Mode> = native.iter().map(|(mode, _)| *mode).collect();
@@ -1531,10 +1538,9 @@ mod backend {
                 }
             };
 
-            shutdown_guard.0 = None;
             Ok(Self {
                 reader: Some(reader),
-                source: Some(source),
+                source: source.0.take(),
                 mode,
                 stride,
                 bottom_up,
@@ -1988,9 +1994,15 @@ mod tests {
         assert_eq!(mf_stride_bytes(0, Pixel::Yuyv, 640), 1280);
 
         // If MF compacted a padded surface during ConvertToContiguousBuffer, use packed stride.
-        assert_eq!(effective_stride(Pixel::Nv12, 640, 480, 768, 640 * 480 * 3 / 2), 640);
+        assert_eq!(
+            effective_stride(Pixel::Nv12, 640, 480, 768, 640 * 480 * 3 / 2),
+            640
+        );
         // Otherwise preserve the padded row stride.
-        assert_eq!(effective_stride(Pixel::Nv12, 640, 480, 768, 768 * 480 * 3 / 2), 768);
+        assert_eq!(
+            effective_stride(Pixel::Nv12, 640, 480, 768, 768 * 480 * 3 / 2),
+            768
+        );
 
         let bottom_up = [
             1, 2, 3, 4, 5, 6, 99, 99, // bottom row + padding

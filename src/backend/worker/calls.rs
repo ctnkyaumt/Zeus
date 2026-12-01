@@ -1811,7 +1811,10 @@ mod tests {
 
         let drained = worker.call_frames.take();
         assert!(std::sync::Arc::ptr_eq(drained.local.as_ref().unwrap(), &l2));
-        assert!(std::sync::Arc::ptr_eq(drained.remote.as_ref().unwrap(), &r2));
+        assert!(std::sync::Arc::ptr_eq(
+            drained.remote.as_ref().unwrap(),
+            &r2
+        ));
         let has_call_video = events
             .try_iter()
             .any(|event| matches!(event, Event::CallVideo { .. }));

@@ -1084,9 +1084,18 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let (mut app, _) = app(directory.path());
         app.handle_call_update(update(1, CallPhase::Active));
-        let local = Arc::new(egui::ColorImage::filled([2, 2], egui::Color32::from_gray(10)));
-        let remote = Arc::new(egui::ColorImage::filled([2, 2], egui::Color32::from_gray(20)));
-        let member = Arc::new(egui::ColorImage::filled([2, 2], egui::Color32::from_gray(30)));
+        let local = Arc::new(egui::ColorImage::filled(
+            [2, 2],
+            egui::Color32::from_gray(10),
+        ));
+        let remote = Arc::new(egui::ColorImage::filled(
+            [2, 2],
+            egui::Color32::from_gray(20),
+        ));
+        let member = Arc::new(egui::ColorImage::filled(
+            [2, 2],
+            egui::Color32::from_gray(30),
+        ));
         let mailbox = Arc::clone(app.account().backend.call_frames());
         mailbox.push_local(Arc::clone(&local));
         mailbox.push_remote(Arc::clone(&remote));
@@ -1095,7 +1104,10 @@ mod tests {
         app.handle_events();
 
         assert!(Arc::ptr_eq(app.call_local_frame.as_ref().unwrap(), &local));
-        assert!(Arc::ptr_eq(app.call_remote_frame.as_ref().unwrap(), &remote));
+        assert!(Arc::ptr_eq(
+            app.call_remote_frame.as_ref().unwrap(),
+            &remote
+        ));
         assert!(Arc::ptr_eq(&app.call_member_frames[ADA], &member));
         assert!(mailbox.take().is_empty());
     }
