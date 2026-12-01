@@ -136,6 +136,59 @@ mod tests {
         assert!(!current.contains(code));
         assert!(!current.contains(phone));
     }
+
+    #[test]
+    fn call_frame_mailbox_coalesces_wakes_once_bounds_members_and_clears() {
+        use std::sync::Arc;
+
+        let frame = |shade: u8| {
+            Arc::new(egui::ColorImage::filled(
+                [2, 2],
+                egui::Color32::from_gray(shade),
+            ))
+        };
+        let mailbox = super::CallFrameMailbox::new();
+        assert!(mailbox.take().is_empty());
+
+        let local1 = frame(10);
+        let local2 = frame(20);
+        let remote1 = frame(30);
+        let remote2 = frame(40);
+        let member_a1 = frame(50);
+        let member_a2 = frame(60);
+
+        assert!(mailbox.push_local(Arc::clone(&local1)));
+        assert!(!mailbox.push_local(Arc::clone(&local2)));
+        assert!(!mailbox.push_remote(Arc::clone(&remote1)));
+        assert!(!mailbox.push_remote(Arc::clone(&remote2)));
+        assert!(!mailbox.push_member("a".to_owned(), Arc::clone(&member_a1)));
+        assert!(!mailbox.push_member("a".to_owned(), Arc::clone(&member_a2)));
+
+        let drained = mailbox.take();
+        assert!(Arc::ptr_eq(drained.local.as_ref().unwrap(), &local2));
+        assert!(Arc::ptr_eq(drained.remote.as_ref().unwrap(), &remote2));
+        assert_eq!(drained.members.len(), 1);
+        assert!(Arc::ptr_eq(&drained.members["a"], &member_a2));
+        assert!(mailbox.take().is_empty());
+
+        // Reset dirty flag allows the next push to request a wake again.
+        assert!(mailbox.push_remote(Arc::clone(&remote1)));
+        mailbox.clear();
+        assert!(mailbox.take().is_empty());
+        assert!(mailbox.push_local(Arc::clone(&local1)));
+        let _ = mailbox.take();
+
+        // Member slots are bounded to the remote decoder limit, dropping the oldest first.
+        for i in 0..(crate::calls::MAX_REMOTE_STREAMS + 2) {
+            let _ = mailbox.push_member(format!("m{i}"), frame(i as u8));
+        }
+        let bounded = mailbox.take();
+        assert_eq!(bounded.members.len(), crate::calls::MAX_REMOTE_STREAMS);
+        assert!(!bounded.members.contains_key("m0"));
+        assert!(!bounded.members.contains_key("m1"));
+        let last_key = format!("m{}", crate::calls::MAX_REMOTE_STREAMS + 1);
+        assert!(bounded.members.contains_key(&last_key));
+    }
 }
 
 /// Oldest loaded message timestamp and id used as a page boundary.
@@ -1714,11 +1767,121 @@ pub enum Unsent {
 /// Cross-thread window wake handle: repaints whichever window exists.
 pub use fastframe_shell::Waker;
 
+/// Latest buffered call video frames drained by the UI in one step.
+#[derive(Default)]
+pub struct CallFrames {
+    pub local: Option<Arc<egui::ColorImage>>,
+    pub remote: Option<Arc<egui::ColorImage>>,
+    pub members: std::collections::HashMap<String, Arc<egui::ColorImage>>,
+}
+
+impl CallFrames {
+    pub fn is_empty(&self) -> bool {
+        self.local.is_none() && self.remote.is_none() && self.members.is_empty()
+    }
+}
+
+#[derive(Default)]
+struct CallFrameMailboxState {
+    local: Option<Arc<egui::ColorImage>>,
+    remote: Option<Arc<egui::ColorImage>>,
+    members: std::collections::HashMap<String, Arc<egui::ColorImage>>,
+    member_order: std::collections::VecDeque<String>,
+    dirty: bool,
+}
+
+/// Coalescing latest-frame mailbox between the call video threads and the UI.
+///
+/// Only the newest local frame, newest 1:1 remote frame, and newest per-member
+/// group frames (bounded to the remote decoder cap) are retained, so a stalled
+/// UI cannot accumulate unbounded `Event::CallVideo` items or redundant wakes.
+#[derive(Default)]
+pub struct CallFrameMailbox {
+    state: std::sync::Mutex<CallFrameMailboxState>,
+}
+
+impl CallFrameMailbox {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push_local(&self, image: Arc<egui::ColorImage>) -> bool {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.local = Some(image);
+        let wake = !state.dirty;
+        state.dirty = true;
+        wake
+    }
+
+    pub fn push_remote(&self, image: Arc<egui::ColorImage>) -> bool {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.remote = Some(image);
+        let wake = !state.dirty;
+        state.dirty = true;
+        wake
+    }
+
+    pub fn push_member(&self, sender: String, image: Arc<egui::ColorImage>) -> bool {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.members.contains_key(&sender) {
+            state.member_order.retain(|existing| existing != &sender);
+        } else {
+            while state.members.len() >= crate::calls::MAX_REMOTE_STREAMS {
+                let Some(oldest) = state.member_order.pop_front() else {
+                    break;
+                };
+                state.members.remove(&oldest);
+            }
+        }
+        state.member_order.push_back(sender.clone());
+        state.members.insert(sender, image);
+        let wake = !state.dirty;
+        state.dirty = true;
+        wake
+    }
+
+    pub fn take(&self) -> CallFrames {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.dirty = false;
+        state.member_order.clear();
+        CallFrames {
+            local: state.local.take(),
+            remote: state.remote.take(),
+            members: std::mem::take(&mut state.members),
+        }
+    }
+
+    pub fn clear(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.local = None;
+        state.remote = None;
+        state.members.clear();
+        state.member_order.clear();
+        state.dirty = false;
+    }
+}
+
 /// UI handle to the backend runtime.
 pub struct Backend {
     startup: Option<tokio::sync::oneshot::Sender<()>>,
     commands: mpsc::UnboundedSender<Command>,
     events: std::sync::mpsc::Receiver<Event>,
+    call_frames: Arc<CallFrameMailbox>,
     thread: Option<std::thread::JoinHandle<()>>,
     offline: bool,
     #[cfg(any(test, feature = "demo"))]
@@ -1729,6 +1892,7 @@ impl Backend {
     pub fn spawn(dirs: AccountDirs, waker: Waker) -> Self {
         let (command_tx, command_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = std::sync::mpsc::channel();
+        let call_frames = Arc::new(CallFrameMailbox::default());
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("zapfast-runtime")
@@ -1736,13 +1900,22 @@ impl Backend {
             .build()
             .expect("unable to start the async runtime");
         let worker_commands = command_tx.clone();
+        let worker_call_frames = Arc::clone(&call_frames);
         let (startup, started) = tokio::sync::oneshot::channel();
         let thread = std::thread::Builder::new()
             .name("zapfast-backend".to_string())
             .spawn(move || {
                 runtime.block_on(async move {
                     if started.await.is_ok() {
-                        worker::run(dirs, event_tx, worker_commands, command_rx, waker).await;
+                        worker::run(
+                            dirs,
+                            event_tx,
+                            worker_commands,
+                            command_rx,
+                            waker,
+                            worker_call_frames,
+                        )
+                        .await;
                     }
                 });
                 runtime.shutdown_timeout(Duration::from_secs(3));
@@ -1753,6 +1926,7 @@ impl Backend {
             startup: Some(startup),
             commands: command_tx,
             events: event_rx,
+            call_frames,
             thread: Some(thread),
             offline: false,
             #[cfg(any(test, feature = "demo"))]
@@ -1769,6 +1943,7 @@ impl Backend {
                 startup: None,
                 commands: command_tx,
                 events: event_rx,
+                call_frames: Arc::new(CallFrameMailbox::default()),
                 thread: None,
                 offline: true,
                 #[cfg(any(test, feature = "demo"))]
@@ -1849,6 +2024,14 @@ impl Backend {
 
     pub fn poll(&self) -> Vec<Event> {
         self.events.try_iter().collect()
+    }
+
+    pub fn take_call_frames(&self) -> CallFrames {
+        self.call_frames.take()
+    }
+
+    pub fn call_frames(&self) -> &Arc<CallFrameMailbox> {
+        &self.call_frames
     }
 
     /// Start database migrations only after the first window frame has been

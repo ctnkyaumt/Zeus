@@ -720,6 +720,7 @@ pub async fn run(
     commands: mpsc::UnboundedSender<Command>,
     mut inbox: mpsc::UnboundedReceiver<Command>,
     waker: Waker,
+    call_frames: Arc<crate::backend::CallFrameMailbox>,
 ) {
     let archive = loop {
         let path = dirs.archive_db();
@@ -853,9 +854,11 @@ pub async fn run(
         client: None,
         handle: None,
         call: None,
+        call_frames,
         phone_only_calls: Vec::new(),
         call_devices: crate::calls::DeviceList::default(),
         call_input: crate::calls::InputPreferences::default(),
+        device_discovery: None,
         wa_sender,
         me_pn: None,
         me_lid: None,
@@ -1006,6 +1009,12 @@ pub async fn run(
                     None => std::future::pending().await,
                 }
             } => worker.call_frame(tick),
+            result = next_device_discovery(&mut worker.device_discovery) => {
+                worker.device_discovery = None;
+                if let Ok(devices) = result {
+                    worker.finish_call_reconcile(devices).await;
+                }
+            }
             _ = async {
                 match deadline {
                     Some(deadline) => tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await,
@@ -1035,7 +1044,7 @@ pub async fn run(
                 worker.fill_search_index();
                 worker.expire_timer_acks();
                 worker.prune_waiting_receipts();
-                worker.reconcile_call().await;
+                worker.reconcile_call();
                 worker.release_idle_archive();
             }
             // Archived chats from history sync, one per pass, only while
@@ -1058,6 +1067,15 @@ pub async fn run(
     worker.stop_chat_export().await;
     worker.shutdown_call().await;
     worker.stop_bot().await;
+}
+
+async fn next_device_discovery(
+    pending: &mut Option<tokio::task::JoinHandle<crate::calls::DeviceList>>,
+) -> Result<crate::calls::DeviceList, tokio::task::JoinError> {
+    match pending.as_mut() {
+        Some(task) => task.await,
+        None => std::future::pending().await,
+    }
 }
 
 impl Worker {
@@ -1565,6 +1583,7 @@ struct Worker {
     /// Serial forward in flight. The next send waits for the running one.
     forward_queue: Option<ForwardQueue<ForwardJob>>,
     call: Option<calls::CallRuntime>,
+    call_frames: Arc<crate::backend::CallFrameMailbox>,
     /// Group calls ringing on the phone that this device does not join while group calls are off
     /// (`calls::GROUP_CALLS_ENABLED`): kept only so each is filed in its group as it ends, as a
     /// call that rang here and was answered elsewhere or missed is. Oldest first, a few at most.
@@ -1574,6 +1593,9 @@ struct Worker {
     call_devices: crate::calls::DeviceList,
     /// The microphone Settings picked, and push to talk.
     call_input: crate::calls::InputPreferences,
+    /// Background device-list refresh spawned by [`Worker::reconcile_call`] so the worker loop
+    /// never stalls on blocking device enumeration.
+    device_discovery: Option<tokio::task::JoinHandle<crate::calls::DeviceList>>,
 }
 
 /// A queued forward: where it goes, the protobuf, and its disappearing timer.
@@ -20295,9 +20317,11 @@ mod receipt_tests {
             client: None,
             handle: None,
             call: None,
+            call_frames: Arc::new(crate::backend::CallFrameMailbox::default()),
             phone_only_calls: Vec::new(),
             call_devices: crate::calls::DeviceList::default(),
             call_input: crate::calls::InputPreferences::default(),
+            device_discovery: None,
             wa_sender,
             me_pn: Some(ME.to_owned()),
             me_lid: None,

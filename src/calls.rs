@@ -618,7 +618,7 @@ pub enum VideoTick {
 
 /// The most group members whose pictures are decoded at once. Each has a decoder of its own; a new
 /// sender past the cap takes the place of the one that began first.
-const MAX_REMOTE_STREAMS: usize = 16;
+pub(crate) const MAX_REMOTE_STREAMS: usize = 16;
 
 /// The largest a group member's picture is converted at, either way round.
 const TILE_PICTURE: (usize, usize) = (640, 360);
@@ -689,6 +689,7 @@ impl CameraCapture {
         let forced = Arc::clone(&keyframe);
         std::thread::Builder::new()
             .name("zapfast-camera".to_owned())
+            .stack_size(8 * 1024 * 1024)
             .spawn(move || {
                 let _alive = alive;
                 let controls = CaptureControls {
@@ -697,7 +698,13 @@ impl CameraCapture {
                     rate: &rate,
                     diag: &diag,
                 };
-                capture(device, frames, ticks, controls, ready);
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    capture(device, frames, ticks, controls, ready);
+                }))
+                .is_err()
+                {
+                    log::error!("[CALL] camera thread panicked");
+                }
                 let _ = done.send(());
             })
             .context("camera thread could not be started")?;
@@ -1005,7 +1012,13 @@ fn capture(
     };
     // The camera and the encoder are both up: only now is a video call worth signaling.
     let _ = ready.send(Ok(()));
-    capture_frames(&mut source, controls, &timed, &ticks, plan, encoder);
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        capture_frames(&mut source, controls, &timed, &ticks, plan, encoder);
+    }))
+    .is_err()
+    {
+        log::error!("[CALL] camera capture loop panicked");
+    }
     source.stop();
 }
 
@@ -1140,11 +1153,13 @@ fn video_encoder(
     bitrate: u32,
 ) -> std::result::Result<openh264::encoder::Encoder, openh264::Error> {
     use openh264::encoder::{
-        BitRate, Encoder, EncoderConfig, FrameRate, IntraFramePeriod, Profile, RateControlMode,
+        BitRate, Complexity, Encoder, EncoderConfig, FrameRate, IntraFramePeriod, Profile,
+        RateControlMode,
     };
     let fps = fps.clamp(1.0, f64::from(VIDEO_FPS));
     let config = EncoderConfig::new()
         .profile(Profile::Baseline)
+        .complexity(Complexity::Low)
         .bitrate(BitRate::from_bps(bitrate))
         .rate_control_mode(RateControlMode::Bitrate)
         .max_frame_rate(FrameRate::from_hz(fps as f32))
@@ -1302,6 +1317,8 @@ fn capture_frames(
                     let len = unit.len();
                     // The library's clock shares no origin with ours, so the capture goes over
                     // by its age: the peer reads the time from capture to departure from it.
+                    // `wacore::time::Instant` wraps a u64 counter whose `Sub<Duration>` already
+                    // saturates at `Instant::ZERO` (and exposes no `checked_sub`).
                     let captured_at =
                         whatsapp_rust::wacore::time::Instant::now() - captured.elapsed();
                     let frame = TimedVideoFrame::builder()
@@ -1370,6 +1387,52 @@ impl openh264::formats::YUVSource for Yuv420<'_> {
     }
 }
 
+fn can_write_rgba8(decoded: &openh264::decoder::DecodedYUV<'_>) -> bool {
+    use openh264::formats::YUVSource as _;
+    let (width, height) = decoded.dimensions();
+    let Some(expected) = width.checked_mul(height).and_then(|n| n.checked_mul(4)) else {
+        return false;
+    };
+    if width == 0 || height == 0 || decoded.rgba8_len() != expected {
+        return false;
+    }
+    let (y_stride, u_stride, v_stride) = decoded.strides();
+    let plane_ok = |plane: &[u8], rows: usize, stride: usize, cols: usize| {
+        rows.checked_mul(stride)
+            .and_then(|offset| offset.checked_add(cols))
+            .is_some_and(|need| plane.len() >= need)
+    };
+    let uv_cols = width.div_ceil(2);
+    let uv_row = (height - 1) / 2;
+    plane_ok(decoded.y(), height - 1, y_stride, width)
+        && plane_ok(decoded.u(), uv_row, u_stride, uv_cols)
+        && plane_ok(decoded.v(), uv_row, v_stride, uv_cols)
+}
+
+fn remote_decoded_image(
+    decoded: &openh264::decoder::DecodedYUV<'_>,
+    out: (usize, usize),
+    turns: u8,
+) -> Arc<ColorImage> {
+    use openh264::formats::YUVSource as _;
+    let (width, height) = decoded.dimensions();
+    if turns == 0 && out == (width, height) && can_write_rgba8(decoded) {
+        let mut pixels = vec![egui::Color32::BLACK; width * height];
+        decoded.write_rgba8(bytemuck::cast_slice_mut(&mut pixels));
+        Arc::new(ColorImage::new([width, height], pixels))
+    } else {
+        Arc::new(crate::video::rgb_image(
+            decoded.y(),
+            decoded.u(),
+            decoded.v(),
+            decoded.strides(),
+            (width, height),
+            out,
+            turns,
+        ))
+    }
+}
+
 /// Decodes the peer's access units into pictures for the UI.
 ///
 /// A decoder cannot start on a delta frame, so frames are skipped until the sink marks one as a
@@ -1384,6 +1447,7 @@ fn decode_remote(
 ) {
     let spawned = std::thread::Builder::new()
         .name("zapfast-remote-video".to_owned())
+        .stack_size(8 * 1024 * 1024)
         .spawn(move || {
             use openh264::formats::YUVSource as _;
 
@@ -1397,108 +1461,128 @@ fn decode_remote(
             let mut profile = None;
             let mut size = (0, 0);
             while let Ok(frame) = frames.recv_blocking() {
-                diag.received.write(&frame.data);
-                if let Some(seen) = crate::call_diag::stream_profile(&frame.data)
-                    && profile != Some(seen)
-                {
-                    profile = Some(seen);
-                    log::info!(
-                        "[CALL] the peer's video is H.264 {} (profile_idc={} constraints=0x{:02x} level_idc={})",
-                        seen.name(),
-                        seen.profile,
-                        seen.constraints,
-                        seen.level
-                    );
-                }
                 let key = frame.sender.as_ref().map(Jid::to_non_ad);
-                if !streams.contains_key(&key) {
-                    let Ok(decoder) = openh264::decoder::Decoder::new() else {
-                        log::error!("[CALL] remote video decoder could not start");
-                        return;
-                    };
-                    if order.len() >= MAX_REMOTE_STREAMS
-                        && let Some(oldest) = order.pop_front()
-                    {
-                        streams.remove(&oldest);
-                    }
-                    order.push_back(key.clone());
-                    streams.insert(
-                        key.clone(),
-                        RemoteStream {
-                            decoder,
-                            started: false,
-                            waiting: FirstKeyframe::default(),
-                            orientation: 0,
-                        },
-                    );
-                }
-                let Some(stream) = streams.get_mut(&key) else {
-                    continue;
-                };
-                if !stream.started {
-                    if !frame.keyframe {
-                        // The peer's video is flowing and none of it can be decoded: its first
-                        // keyframe went missing, or went out before this side could read it. A peer
-                        // sends another only when asked, so the screen would otherwise say its
-                        // camera is off for the whole call. The engine sends the request (on a
-                        // one-to-one call; a group's members send keyframes on their own schedule).
-                        if stream.waiting.ask(Instant::now()) {
-                            let _ = ticks.try_send(VideoTick::Lost);
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                    || -> std::ops::ControlFlow<()> {
+                        diag.received.write(&frame.data);
+                        if let Some(seen) = crate::call_diag::stream_profile(&frame.data)
+                            && profile != Some(seen)
+                        {
+                            profile = Some(seen);
+                            log::info!(
+                                "[CALL] the peer's video is H.264 {} (profile_idc={} constraints=0x{:02x} level_idc={})",
+                                seen.name(),
+                                seen.profile,
+                                seen.constraints,
+                                seen.level
+                            );
                         }
-                        continue;
-                    }
-                    stream.started = true;
-                }
-                // The peer's camera rotation, which the frames carry so a phone held upright arrives
-                // upright. It rides the same bits on a keyframe and on a delta frame, and a peer
-                // that turns its phone changes it mid-call, so it is read per frame rather than once.
-                let orientation = frame.orientation & 0x03;
-                if orientation != stream.orientation {
-                    stream.orientation = orientation;
-                    log::info!(
-                        "[CALL] remote camera orientation is {} degrees",
-                        orientation as u32 * 90
-                    );
-                }
-                let turns = crate::video::orientation_turns(orientation);
-                match stream.decoder.decode(&frame.data) {
-                    Ok(Some(decoded)) => {
-                        let (width, height) = decoded.dimensions();
-                        if width == 0 || height == 0 {
-                            continue;
+                        if !streams.contains_key(&key) {
+                            let Ok(decoder) = openh264::decoder::Decoder::new() else {
+                                log::error!("[CALL] remote video decoder could not start");
+                                return std::ops::ControlFlow::Break(());
+                            };
+                            if order.len() >= MAX_REMOTE_STREAMS
+                                && let Some(oldest) = order.pop_front()
+                            {
+                                streams.remove(&oldest);
+                            }
+                            order.push_back(key.clone());
+                            streams.insert(
+                                key.clone(),
+                                RemoteStream {
+                                    decoder,
+                                    started: false,
+                                    waiting: FirstKeyframe::default(),
+                                    orientation: 0,
+                                },
+                            );
                         }
-                        diag.counters.decoded();
-                        if (width, height) != size {
-                            size = (width, height);
-                            log::info!("[CALL] the peer's video decodes at {width}x{height}");
-                        }
-                        // A member's picture fills a tile of a grid, never the window, so it is
-                        // converted at a tile's size: a dozen full pictures a frame would be more
-                        // than the interface thread can upload.
-                        let out = if key.is_some() {
-                            tile_picture((width, height))
-                        } else {
-                            (width, height)
+                        let Some(stream) = streams.get_mut(&key) else {
+                            return std::ops::ControlFlow::Continue(());
                         };
-                        let image = Arc::new(crate::video::rgb_image(
-                            decoded.y(),
-                            decoded.u(),
-                            decoded.v(),
-                            decoded.strides(),
-                            (width, height),
-                            out,
-                            turns,
-                        ));
-                        let tick = match key {
-                            Some(sender) => VideoTick::RemoteFrom { sender, image },
-                            None => VideoTick::Remote(image),
-                        };
-                        let _ = ticks.try_send(tick);
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
+                        if !stream.started {
+                            if !frame.keyframe {
+                                // The peer's video is flowing and none of it can be decoded: its
+                                // first keyframe went missing, or went out before this side could
+                                // read it. A peer sends another only when asked, so the screen
+                                // would otherwise say its camera is off for the whole call. The
+                                // engine sends the request (on a one-to-one call; a group's members
+                                // send keyframes on their own schedule).
+                                if stream.waiting.ask(Instant::now()) {
+                                    let _ = ticks.try_send(VideoTick::Lost);
+                                }
+                                return std::ops::ControlFlow::Continue(());
+                            }
+                            stream.started = true;
+                        }
+                        // The peer's camera rotation, which the frames carry so a phone held
+                        // upright arrives upright. It rides the same bits on a keyframe and on a
+                        // delta frame, and a peer that turns its phone changes it mid-call, so it
+                        // is read per frame rather than once.
+                        let orientation = frame.orientation & 0x03;
+                        if orientation != stream.orientation {
+                            stream.orientation = orientation;
+                            log::info!(
+                                "[CALL] remote camera orientation is {} degrees",
+                                orientation as u32 * 90
+                            );
+                        }
+                        let turns = crate::video::orientation_turns(orientation);
+                        match stream.decoder.decode(&frame.data) {
+                            Ok(Some(decoded)) => {
+                                let (width, height) = decoded.dimensions();
+                                if width == 0 || height == 0 {
+                                    return std::ops::ControlFlow::Continue(());
+                                }
+                                diag.counters.decoded();
+                                if (width, height) != size {
+                                    size = (width, height);
+                                    log::info!(
+                                        "[CALL] the peer's video decodes at {width}x{height}"
+                                    );
+                                }
+                                // Keep H.264 reference state intact on every packet, but skip
+                                // converting stale 1:1 frames when newer access units wait.
+                                if key.is_none() && !frames.is_empty() {
+                                    return std::ops::ControlFlow::Continue(());
+                                }
+                                // A member's picture fills a tile of a grid, never the window, so
+                                // it is converted at a tile's size: a dozen full pictures a frame
+                                // would be more than the interface thread can upload.
+                                let out = if key.is_some() {
+                                    tile_picture((width, height))
+                                } else {
+                                    (width, height)
+                                };
+                                let image = remote_decoded_image(&decoded, out, turns);
+                                let tick = match &key {
+                                    Some(sender) => VideoTick::RemoteFrom {
+                                        sender: sender.clone(),
+                                        image,
+                                    },
+                                    None => VideoTick::Remote(image),
+                                };
+                                let _ = ticks.try_send(tick);
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                diag.counters.undecodable();
+                                log::debug!("[CALL] remote video frame was not decodable: {error}");
+                                let _ = ticks.try_send(VideoTick::Lost);
+                            }
+                        }
+                        std::ops::ControlFlow::Continue(())
+                    },
+                ));
+                match outcome {
+                    Ok(std::ops::ControlFlow::Continue(())) => {}
+                    Ok(std::ops::ControlFlow::Break(())) => return,
+                    Err(_) => {
                         diag.counters.undecodable();
-                        log::debug!("[CALL] remote video frame was not decodable: {error}");
+                        log::error!("[CALL] remote video panicked; resetting stream");
+                        streams.remove(&key);
+                        order.retain(|entry| entry != &key);
                         let _ = ticks.try_send(VideoTick::Lost);
                     }
                 }
@@ -4557,6 +4641,49 @@ mod tests {
             .expect("the decoder reads it")
             .expect("a picture");
         assert_eq!(decoded.dimensions(), (width, height));
+    }
+
+    #[test]
+    fn remote_decoded_image_fast_path_matches_rgb_image() {
+        use openh264::formats::YUVSource as _;
+        let (width, height) = (320, 240);
+        let luma: Vec<u8> = (0..width * height).map(|at| (at % 200 + 16) as u8).collect();
+        let u_plane = vec![90u8; width * height / 4];
+        let v_plane = vec![210u8; width * height / 4];
+        let picture = Yuv420 {
+            y: &luma,
+            u: &u_plane,
+            v: &v_plane,
+            size: (width, height),
+        };
+        let mut encoder = video_encoder(20.0, 700_000).expect("the encoder starts");
+        let unit = encoder.encode(&picture).expect("a frame encodes").to_vec();
+        let mut decoder = openh264::decoder::Decoder::new().expect("the decoder starts");
+        let decoded = decoder
+            .decode(&unit)
+            .expect("the decoder reads it")
+            .expect("a picture");
+        assert!(can_write_rgba8(&decoded));
+        let fast = remote_decoded_image(&decoded, (width, height), 0);
+        let reference = crate::video::rgb_image(
+            decoded.y(),
+            decoded.u(),
+            decoded.v(),
+            decoded.strides(),
+            (width, height),
+            (width, height),
+            0,
+        );
+        assert_eq!(fast.size, [width, height]);
+        assert_eq!(fast.pixels.len(), reference.pixels.len());
+        for (a, b) in fast.pixels.iter().zip(&reference.pixels) {
+            assert!(a.r().abs_diff(b.r()) <= 3);
+            assert!(a.g().abs_diff(b.g()) <= 3);
+            assert!(a.b().abs_diff(b.b()) <= 3);
+            assert_eq!(a.a(), 255);
+        }
+        let rotated = remote_decoded_image(&decoded, (160, 120), 1);
+        assert_eq!(rotated.size, [120, 160]);
     }
 
     /// A grainy frame: a gradient under a layer of noise, which costs an encoder what a real

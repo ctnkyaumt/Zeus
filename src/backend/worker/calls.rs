@@ -174,6 +174,10 @@ impl Worker {
                 .is_some_and(|runtime| runtime.call.generation() == update.generation)
             && let Some(runtime) = self.call.take()
         {
+            self.call_frames.clear();
+            if let Some(handle) = self.device_discovery.take() {
+                handle.abort();
+            }
             self.file_finished_call(&runtime.call, &update);
         }
     }
@@ -720,7 +724,7 @@ impl Worker {
         }
     }
 
-    /// One video frame from the current call, straight to the UI.
+    /// One video frame from the current call, coalesced into the latest-frame mailbox.
     pub(super) fn call_frame(&mut self, tick: VideoTick) {
         match tick {
             VideoTick::Lost => {
@@ -729,11 +733,9 @@ impl Worker {
                 }
             }
             VideoTick::Local(image) => {
-                self.emit(Event::CallVideo {
-                    local: Some(image),
-                    remote: None,
-                    from: None,
-                });
+                if self.call_frames.push_local(image) {
+                    self.waker.wake();
+                }
             }
             VideoTick::RemoteFrom { sender, image } => {
                 // A group member's picture, for their own tile, under the id their tile has.
@@ -744,11 +746,10 @@ impl Worker {
                 else {
                     return;
                 };
-                self.emit(Event::CallVideo {
-                    local: None,
-                    remote: Some(image),
-                    from: Some(self.canonical_str(&id)),
-                });
+                let member = self.canonical_str(&id);
+                if self.call_frames.push_member(member, image) {
+                    self.waker.wake();
+                }
                 // Their tile turns from their photo to their picture.
                 if first && let Some(runtime) = self.call.as_ref() {
                     let update = self.canonical_call(runtime.call.update());
@@ -767,12 +768,8 @@ impl Worker {
                     .call
                     .as_ref()
                     .is_none_or(|runtime| runtime.call.peer_video_visible());
-                if still_sending {
-                    self.emit(Event::CallVideo {
-                        local: None,
-                        remote: Some(image),
-                        from: None,
-                    });
+                if still_sending && self.call_frames.push_remote(image) {
+                    self.waker.wake();
                 }
                 if first && let Some(runtime) = self.call.as_ref() {
                     let update = self.canonical_call(runtime.call.update());
@@ -959,6 +956,10 @@ impl Worker {
 
     /// Releases the call on the way out, so quitting leaves no child process or task behind.
     pub(super) async fn shutdown_call(&mut self) {
+        self.call_frames.clear();
+        if let Some(handle) = self.device_discovery.take() {
+            handle.abort();
+        }
         if let Some(mut runtime) = self.call.take() {
             let update = runtime.call.hangup(self.client.as_ref()).await;
             let update = self.canonical_call(update);
@@ -968,17 +969,12 @@ impl Worker {
         }
     }
 
-    /// Keeps a live call's picture of the machine honest.
+    /// Keeps a live call's picture of the machine honest without blocking the worker loop.
     ///
-    /// A device the user picked can disappear mid-call — a Bluetooth headset switching off, a camera
-    /// unplugged, a sound card taken over by another app — and nothing here ends the call over it.
-    /// The stream behind it is rebound to the system default, a camera that stopped is stopped for
-    /// the peer as well, and the snapshot carries the reason, so the picker stops claiming a device
-    /// that is not there.
-    ///
-    /// The fresh list is also published when it changed, so a device that came or went shows up in
-    /// the pickers without anyone pressing anything.
-    pub(super) async fn reconcile_call(&mut self) {
+    /// Runs fast queue/FEC/stat checks synchronously and spawns background device discovery into
+    /// `self.device_discovery` when none is already in flight; the completion arm calls
+    /// [`Worker::finish_call_reconcile`].
+    pub(super) fn reconcile_call(&mut self) {
         // A ring whose end never arrived goes on the heartbeat too, so its surface does not stay up.
         self.let_lapsed_ring_go();
         if self
@@ -997,9 +993,27 @@ impl Worker {
             runtime.call.log_media_stats();
         }
         // Discovery opens every audio device and asks every camera to name itself, so it runs on a
-        // blocking thread rather than on the worker's async loop: a slow device must not hold up
-        // message handling or the call's own events.
-        let devices = discover_devices().await;
+        // separate task rather than delaying the worker's select! loop.
+        if self.device_discovery.is_none() {
+            self.device_discovery = Some(tokio::spawn(discover_devices()));
+        }
+    }
+
+    /// Applies the results of a background [`discover_devices`] run to the live call.
+    ///
+    /// A device the user picked can disappear mid-call — a Bluetooth headset switching off, a camera
+    /// unplugged, a sound card taken over by another app — and nothing here ends the call over it.
+    /// The stream behind it is rebound to the system default, a camera that stopped is stopped for
+    /// the peer as well, and the snapshot carries the reason, so the picker stops claiming a device
+    /// that is not there.
+    pub(super) async fn finish_call_reconcile(&mut self, devices: calls::DeviceList) {
+        if self
+            .call
+            .as_ref()
+            .is_none_or(|runtime| !runtime.call.phase().is_live())
+        {
+            return;
+        }
         // Read before the fresh list replaces it: a device that just went away is still named in
         // here by the description the user saw.
         let known = self.call_devices.clone();
@@ -1491,12 +1505,9 @@ mod tests {
             sender: "200000000000001:5@lid".parse().unwrap(),
             image,
         });
+        let frames = worker.call_frames.take();
+        assert!(frames.members.contains_key("15550002222@s.whatsapp.net"));
         let events: Vec<Event> = events.try_iter().collect();
-        assert!(events.iter().any(|event| matches!(
-            event,
-            Event::CallVideo { from: Some(id), remote: Some(_), .. }
-                if id == "15550002222@s.whatsapp.net"
-        )));
         assert!(events.iter().any(|event| matches!(
             event,
             Event::Call(update) if update.group.as_ref().is_some_and(|group| group.participants[0].video)
@@ -1775,5 +1786,58 @@ mod tests {
             })
         ));
         assert!(missed_call_stub(StubType::GROUP_CREATE).is_none());
+    }
+
+    #[test]
+    fn call_frame_coalesces_into_mailbox_without_emitting_call_video_events() {
+        let (mut worker, events, _, _) = super::super::receipt_tests::worker();
+        let call = Call::test_answered(crate::calls::test_offers::GROUP);
+        worker.call = Some(CallRuntime::new(call, None));
+
+        let frame = |shade: u8| {
+            std::sync::Arc::new(egui::ColorImage::filled(
+                [2, 2],
+                egui::Color32::from_gray(shade),
+            ))
+        };
+        let l1 = frame(10);
+        let l2 = frame(20);
+        let r1 = frame(30);
+        let r2 = frame(40);
+        worker.call_frame(VideoTick::Local(std::sync::Arc::clone(&l1)));
+        worker.call_frame(VideoTick::Local(std::sync::Arc::clone(&l2)));
+        worker.call_frame(VideoTick::Remote(std::sync::Arc::clone(&r1)));
+        worker.call_frame(VideoTick::Remote(std::sync::Arc::clone(&r2)));
+
+        let drained = worker.call_frames.take();
+        assert!(std::sync::Arc::ptr_eq(drained.local.as_ref().unwrap(), &l2));
+        assert!(std::sync::Arc::ptr_eq(drained.remote.as_ref().unwrap(), &r2));
+        let has_call_video = events
+            .try_iter()
+            .any(|event| matches!(event, Event::CallVideo { .. }));
+        assert!(!has_call_video);
+    }
+
+    #[tokio::test]
+    async fn finish_call_reconcile_publishes_discovered_devices_for_live_call() {
+        let (mut worker, events, _, _) = super::super::receipt_tests::worker();
+        let call = Call::test_answered(crate::calls::test_offers::GROUP);
+        worker.call = Some(CallRuntime::new(call, None));
+        let mut discovered = calls::DeviceList::default();
+        discovered.cameras.push(calls::CameraDevice {
+            id: "cam-0".to_owned(),
+            label: "Built-in Camera".to_owned(),
+        });
+        worker.finish_call_reconcile(discovered.clone()).await;
+        assert_eq!(worker.call_devices, discovered);
+        let mut published = false;
+        for event in events.try_iter() {
+            if let Event::CallDevices(list) = event
+                && *list == discovered
+            {
+                published = true;
+            }
+        }
+        assert!(published);
     }
 }

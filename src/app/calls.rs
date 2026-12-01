@@ -252,6 +252,19 @@ impl App {
     }
 
     /// A video call's newest pictures, from the account the call is on.
+    pub(crate) fn apply_call_frames(&mut self, frames: crate::backend::CallFrames) {
+        if let Some(local) = frames.local {
+            self.handle_call_video(Some(local), None, None);
+        }
+        if let Some(remote) = frames.remote {
+            self.handle_call_video(None, Some(remote), None);
+        }
+        for (member, image) in frames.members {
+            self.handle_call_video(None, Some(image), Some(member));
+        }
+    }
+
+    /// A video call's newest pictures, from the account the call is on.
     pub(crate) fn handle_call_video(
         &mut self,
         local: Option<std::sync::Arc<egui::ColorImage>>,
@@ -1033,6 +1046,58 @@ mod tests {
         assert!(app.call_live(), "a hidden window is still a call");
         assert!(!app.call_fullscreen);
         assert!(sent(&mut commands).is_empty());
+    }
+
+    #[test]
+    fn window_gone_clears_call_and_camera_preview_textures() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, _) = app(directory.path());
+        let ctx = egui::Context::default();
+        let frame = Arc::new(egui::ColorImage::filled([2, 2], egui::Color32::BLACK));
+        let make_texture = |name| crate::app::CallTexture {
+            texture: ctx.load_texture(name, (*frame).clone(), egui::TextureOptions::LINEAR),
+            frame: Arc::clone(&frame),
+        };
+        app.handle_call_update(update(1, CallPhase::Active));
+        app.call_local_frame = Some(Arc::clone(&frame));
+        app.call_remote_frame = Some(Arc::clone(&frame));
+        app.call_member_frames
+            .insert(ADA.to_owned(), Arc::clone(&frame));
+        app.call_local_texture = Some(make_texture("local"));
+        app.call_remote_texture = Some(make_texture("remote"));
+        app.call_member_textures
+            .insert(ADA.to_owned(), make_texture("member"));
+        app.camera_preview.texture = Some(make_texture("preview"));
+
+        app.window_gone();
+
+        assert!(app.call_local_texture.is_none());
+        assert!(app.call_remote_texture.is_none());
+        assert!(app.call_member_textures.is_empty());
+        assert!(app.camera_preview.texture.is_none());
+        assert!(app.call_local_frame.is_some());
+        assert!(app.call_remote_frame.is_some());
+    }
+
+    #[test]
+    fn handle_events_drains_call_frame_mailbox() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, _) = app(directory.path());
+        app.handle_call_update(update(1, CallPhase::Active));
+        let local = Arc::new(egui::ColorImage::filled([2, 2], egui::Color32::from_gray(10)));
+        let remote = Arc::new(egui::ColorImage::filled([2, 2], egui::Color32::from_gray(20)));
+        let member = Arc::new(egui::ColorImage::filled([2, 2], egui::Color32::from_gray(30)));
+        let mailbox = Arc::clone(app.account().backend.call_frames());
+        mailbox.push_local(Arc::clone(&local));
+        mailbox.push_remote(Arc::clone(&remote));
+        mailbox.push_member(ADA.to_owned(), Arc::clone(&member));
+
+        app.handle_events();
+
+        assert!(Arc::ptr_eq(app.call_local_frame.as_ref().unwrap(), &local));
+        assert!(Arc::ptr_eq(app.call_remote_frame.as_ref().unwrap(), &remote));
+        assert!(Arc::ptr_eq(&app.call_member_frames[ADA], &member));
+        assert!(mailbox.take().is_empty());
     }
 
     #[test]

@@ -550,11 +550,12 @@ fn run() -> eframe::Result<()> {
 }
 
 /// Threads that catch their own panics. Each wraps its work in
-/// `catch_unwind` and turns a panic into an "unsupported file" result, so a
-/// malformed image or video cannot close the app. `video-sound` reads a
-/// video's sound track header off the UI thread (the mp4 hang fix);
-/// `fit-pictures` decodes chat photos at their display size; `pdf-render`
-/// and `pdf-text` read a PDF from a chat (`zeus::pdf`).
+/// `catch_unwind` and degrades gracefully instead of closing the app:
+/// media decoders (`animation-decode`, `video-decode`, `video-sound`,
+/// `fit-pictures`, `pdf-render`, `pdf-text`) report an unsupported or
+/// unloaded file, while call video and camera threads (`zapfast-camera`,
+/// `zapfast-remote-video`, `camera-check`) log and keep the session or UI
+/// alive.
 const CONTAINED_THREADS: &[&str] = &[
     "animation-decode",
     "video-decode",
@@ -562,6 +563,9 @@ const CONTAINED_THREADS: &[&str] = &[
     "fit-pictures",
     "pdf-render",
     "pdf-text",
+    "zapfast-camera",
+    "zapfast-remote-video",
+    "camera-check",
 ];
 
 /// egui's own picture loader names its one-picture-per-thread decoders after
@@ -1323,6 +1327,9 @@ mod panic_tests {
         assert!(is_contained(Some("video-decode")));
         assert!(is_contained(Some("video-sound")));
         assert!(is_contained(Some("fit-pictures")));
+        assert!(is_contained(Some("zapfast-camera")));
+        assert!(is_contained(Some("zapfast-remote-video")));
+        assert!(is_contained(Some("camera-check")));
         assert!(is_contained(Some(
             "egui_extras::ImageLoader::load(\"file:///a.png\")"
         )));
@@ -1336,6 +1343,9 @@ mod panic_tests {
         // A renamed thread would silently lose its guard.
         assert!(include_str!("animation.rs").contains(r#".name("animation-decode".into())"#));
         assert!(include_str!("video.rs").contains(r#".name("video-decode".into())"#));
+        assert!(include_str!("calls.rs").contains(r#".name("zapfast-camera".to_owned())"#));
+        assert!(include_str!("calls.rs").contains(r#".name("zapfast-remote-video".to_owned())"#));
+        assert!(include_str!("camera_check.rs").contains(r#".name("camera-check".to_owned())"#));
     }
 }
 

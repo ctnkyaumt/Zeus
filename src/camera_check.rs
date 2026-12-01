@@ -64,7 +64,18 @@ impl CameraCheck {
         let thread = Arc::clone(&shared);
         let spawned = std::thread::Builder::new()
             .name("camera-check".to_owned())
-            .spawn(move || run(saved, &thread, &waker));
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run(saved, &thread, &waker);
+                }))
+                .is_err()
+                {
+                    log::error!("[SETTINGS] the camera check panicked");
+                    fail(&thread, Failure::Stopped);
+                    waker.wake();
+                }
+            });
         if spawned.is_err() {
             fail(&shared, Failure::Unavailable);
         }

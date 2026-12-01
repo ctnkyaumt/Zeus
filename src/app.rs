@@ -2192,6 +2192,11 @@ impl App {
         // The window is gone with the full screen it was in; a new one starts
         // at its normal size.
         self.call_fullscreen = false;
+        // TextureHandles belong to the destroyed window's graphics context.
+        self.call_local_texture = None;
+        self.call_remote_texture = None;
+        self.call_member_textures.clear();
+        self.camera_preview.texture = None;
     }
 
     /// What the conversation shows behind its bubbles, for the chat and the
@@ -3608,16 +3613,19 @@ impl App {
         let real_active = self.active;
         for index in 0..self.accounts.len() {
             let events = self.accounts[index].backend.poll();
-            if events.is_empty() {
+            let call_frames = self.accounts[index].backend.take_call_frames();
+            if events.is_empty() && call_frames.is_empty() {
                 continue;
             }
             let origin = self.accounts[index].id.clone();
             let live = index == real_active;
             let pending_before = self.actions.len();
             self.active = index;
+            let mut account_removed = false;
             for event in events {
                 if matches!(event, Event::AccountRemoved) {
                     removed.push(index);
+                    account_removed = true;
                     continue;
                 }
                 #[cfg(target_os = "macos")]
@@ -3632,6 +3640,11 @@ impl App {
                 }
                 self.events_hidden = !live;
                 self.apply_backend_event(event, live);
+                self.events_hidden = false;
+            }
+            if !account_removed && !call_frames.is_empty() {
+                self.events_hidden = !live;
+                self.apply_call_frames(call_frames);
                 self.events_hidden = false;
             }
             let queued: Vec<_> = self.actions.drain(pending_before..).collect();

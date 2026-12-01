@@ -92,7 +92,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         // The day filter keeps egui's own order among its days.
         && !app.chat_search_calendar
         // The call screen covers the chats.
-        && (app.call.is_none() || app.call_surface_hidden)
+        && !call_occludes_main_view(app)
         // A name typed in the info panel keeps Tab between its fields.
         && !(app.info_visible() && (app.contact_edit.is_some()
                 || app.group_name_edit.is_some()
@@ -115,51 +115,69 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         announce(app, ctx);
         return;
     }
-    let narrow = narrow(ctx);
-    let list_only = narrow && list_pane_only(app);
-    let view = narrow.then_some(if list_only {
-        NarrowView::List
+    let occluded = call_occludes_main_view(app);
+    let floor = if occluded {
+        ui.available_rect_before_wrap().bottom()
     } else {
-        NarrowView::Detail
-    });
-    let slide = narrow_slide(ctx, view);
-    // A call the reader stepped away from keeps a strip along the bottom.
-    call::strip(app, ui);
-    // The status toast sits just above that strip.
-    let floor = ui.available_rect_before_wrap().bottom();
-    match slide {
-        Some(progress) => slide_in(app, ui, list_only, progress),
-        None => main_view(app, ui, list_only),
-    }
-    slide_shield(ctx, narrow, slide.is_some());
-    // The startup placeholders, if the window opened on them, fade out over
-    // the chats that replaced them.
-    skeleton::fade_out(app, ctx);
-    focus::finish(ctx, main_navigation);
+        let narrow = narrow(ctx);
+        let list_only = narrow && list_pane_only(app);
+        let view = narrow.then_some(if list_only {
+            NarrowView::List
+        } else {
+            NarrowView::Detail
+        });
+        let slide = narrow_slide(ctx, view);
+        // A call the reader stepped away from keeps a strip along the bottom.
+        call::strip(app, ui);
+        // The status toast sits just above that strip.
+        let floor = ui.available_rect_before_wrap().bottom();
+        match slide {
+            Some(progress) => slide_in(app, ui, list_only, progress),
+            None => main_view(app, ui, list_only),
+        }
+        slide_shield(ctx, narrow, slide.is_some());
+        // The startup placeholders, if the window opened on them, fade out over
+        // the chats that replaced them.
+        skeleton::fade_out(app, ctx);
+        focus::finish(ctx, main_navigation);
+        floor
+    };
     update::show(app, ctx);
     // Over the picture editor, the picker is drawn after it, so on top.
     // A picker opened from a bubble is drawn in the bubbles' window.
-    if app.picture_edit.is_none() && app.bubbles.picker.is_none() {
+    if !occluded && app.picture_edit.is_none() && app.bubbles.picker.is_none() {
         picker::show(app, ctx);
     }
     dialogs::show(app, ctx);
-    image_preview::show(app, ctx);
-    image_preview::show_sticker(app, ctx);
-    pdf::show(app, ctx);
+    if !occluded {
+        image_preview::show(app, ctx);
+        image_preview::show_sticker(app, ctx);
+        pdf::show(app, ctx);
+    }
     call::show(app, ctx);
     image_editor::show(app, ctx);
     if app.picture_edit.is_some() {
         picker::show(app, ctx);
     }
-    drop_target(app, ctx);
+    if !occluded {
+        drop_target(app, ctx);
+    }
     let status = banner(app, ctx, floor);
     toasts(app, ctx, floor, status);
-    carry::show(app, ctx);
-    split::drag(app, ctx);
+    if !occluded {
+        carry::show(app, ctx);
+        split::drag(app, ctx);
+    }
     split::pop_out(app, ctx);
     bubbles::show(app, ctx);
     focus_ring(app, ctx);
     announce(app, ctx);
+}
+
+/// Whether an active call surface covers the main window, hiding the chat
+/// list, conversation, and glass backdrop behind it.
+pub(crate) fn call_occludes_main_view(app: &App) -> bool {
+    app.call.is_some() && !app.call_surface_hidden
 }
 
 /// Whether a narrow window shows the list pane: the chat list with no chat
@@ -2053,5 +2071,75 @@ mod idle_tests {
             !shown.iter().any(|text| text == "Message 0"),
             "the oldest never flashes: {shown:?}"
         );
+    }
+
+    #[test]
+    fn call_occlusion_follows_call_and_hidden_state() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = App::headless(
+            crate::paths::AppDirs::under(root.path()),
+            crate::settings::Settings::default(),
+        )
+        .0;
+        assert!(!call_occludes_main_view(&app));
+
+        let chat = "123@s.whatsapp.net".to_owned();
+        app.call = Some(crate::calls::CallUpdate::placing(1, chat, false));
+        assert!(call_occludes_main_view(&app));
+
+        app.call_surface_hidden = true;
+        assert!(!call_occludes_main_view(&app));
+    }
+
+    #[test]
+    fn occluded_call_skips_main_view_and_restores_it_when_hidden() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = App::headless(
+            crate::paths::AppDirs::under(root.path()),
+            crate::settings::Settings::default(),
+        )
+        .0;
+        app.link = LinkStatus::Connected;
+        let chat = crate::model::Chat::new("123@s.whatsapp.net".into(), "Alice".into());
+        app.chats.push(chat.clone());
+        app.open_chat = Some(chat.id.clone());
+        app.call_account = Some(app.account().id.clone());
+        app.call = Some(crate::calls::CallUpdate::placing(1, chat.id, false));
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let run = |app: &mut App| {
+            ctx.data_mut(|data| data.remove::<egui::Rect>(chats::panel_rect_id()));
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1180.0, 780.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| show(app, ui),
+            );
+            output.textures_delta.clear();
+            ctx.data(|data| {
+                (
+                    data.get_temp::<egui::Rect>(composer_rect_id()),
+                    data.get_temp::<egui::Rect>(chats::panel_rect_id()),
+                    data.get_temp::<egui::Rect>(tabbar::rect_id()),
+                )
+            })
+        };
+
+        // Occluded by an open call: neither chat list nor composer runs.
+        let (composer, panel, bar) = run(&mut app);
+        assert!(composer.is_none());
+        assert!(panel.is_none());
+        assert!(bar.is_none());
+
+        // Stepped away from the call surface: the main view returns behind the strip.
+        app.call_surface_hidden = true;
+        let (composer, panel, bar) = run(&mut app);
+        assert!(composer.is_some());
+        assert!(panel.is_some());
+        assert!(bar.is_some());
     }
 }

@@ -1193,6 +1193,7 @@ fn spawn_decoder(path: &Path, from: Duration, side: u32, waker: Waker) -> Receiv
     let path = path.to_owned();
     let spawned = std::thread::Builder::new()
         .name("video-decode".into())
+        .stack_size(8 * 1024 * 1024)
         .spawn(move || {
             // A decoder panic reports the video as unsupported.
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1557,40 +1558,72 @@ struct Planes<'a> {
 fn convert(planes: &Planes<'_>, out: (usize, usize), turns: u8) -> ColorImage {
     let (width, height) = planes.size;
     let (out_width, out_height) = out;
+    if width == 0 || height == 0 || out_width == 0 || out_height == 0 {
+        return ColorImage::new([0, 0], Vec::new());
+    }
+    let Some(pixel_count) = out_width.checked_mul(out_height) else {
+        return ColorImage::new([0, 0], Vec::new());
+    };
+    let turns = turns % 4;
     let turned = if turns % 2 == 1 {
         [out_height, out_width]
     } else {
         [out_width, out_height]
     };
+    let (y_stride, u_stride, v_stride) = planes.strides;
+    if y_stride == 0
+        || u_stride == 0
+        || v_stride == 0
+        || planes.y.is_empty()
+        || planes.u.is_empty()
+        || planes.v.is_empty()
+    {
+        return ColorImage::new(turned, vec![egui::Color32::BLACK; pixel_count]);
+    }
+    let y_rows = (planes.y.len() / y_stride).max(1);
+    let u_rows = (planes.u.len() / u_stride).max(1);
+    let v_rows = (planes.v.len() / v_stride).max(1);
     let scaling = out != planes.size;
-    let mut pixels = vec![egui::Color32::BLACK; out_width * out_height];
+    let mut pixels = vec![egui::Color32::BLACK; pixel_count];
     for oy in 0..out_height {
-        let sy = (oy * height / out_height).min(height - 1);
+        let sy = (oy * height / out_height).min(height - 1).min(y_rows - 1);
         let below = if scaling {
-            (sy + 1).min(height - 1)
+            (sy + 1).min(height - 1).min(y_rows - 1)
         } else {
             sy
         };
-        let luma = &planes.y[sy * planes.strides.0..];
-        let luma_below = &planes.y[below * planes.strides.0..];
-        let u = &planes.u[sy / 2 * planes.strides.1..];
-        let v = &planes.v[sy / 2 * planes.strides.2..];
+        let cy_u = (sy / 2).min(u_rows - 1);
+        let cy_v = (sy / 2).min(v_rows - 1);
+        let luma = &planes.y[sy * y_stride..];
+        let luma_below = &planes.y[below * y_stride..];
+        let u = &planes.u[cy_u * u_stride..];
+        let v = &planes.v[cy_v * v_stride..];
+        let max_sx = luma.len().min(luma_below.len()) - 1;
+        let max_u = u.len() - 1;
+        let max_v = v.len() - 1;
         for ox in 0..out_width {
-            let sx = (ox * width / out_width).min(width - 1);
-            let right = if scaling { (sx + 1).min(width - 1) } else { sx };
-            let y = (u32::from(luma[sx])
-                + u32::from(luma[right])
-                + u32::from(luma_below[sx])
-                + u32::from(luma_below[right])
-                + 2)
-                / 4;
+            let sx = (ox * width / out_width).min(width - 1).min(max_sx);
+            let y = if scaling {
+                let right = (sx + 1).min(width - 1).min(max_sx);
+                ((u32::from(luma[sx])
+                    + u32::from(luma[right])
+                    + u32::from(luma_below[sx])
+                    + u32::from(luma_below[right])
+                    + 2)
+                    / 4) as i32
+            } else {
+                i32::from(luma[sx])
+            };
+            let cx = sx / 2;
+            let u_val = i32::from(u[cx.min(max_u)]);
+            let v_val = i32::from(v[cx.min(max_v)]);
             let (tx, ty) = match turns {
                 1 => (out_height - 1 - oy, ox),
                 2 => (out_width - 1 - ox, out_height - 1 - oy),
                 3 => (oy, out_width - 1 - ox),
                 _ => (ox, oy),
             };
-            pixels[ty * turned[0] + tx] = rgb(y as i32, i32::from(u[sx / 2]), i32::from(v[sx / 2]));
+            pixels[ty * turned[0] + tx] = rgb(y, u_val, v_val);
         }
     }
     ColorImage::new(turned, pixels)
@@ -2269,5 +2302,116 @@ mod tests {
             (missing - 1.0).abs() < 0.05,
             "a second in left {missing} s less"
         );
+    }
+
+    #[test]
+    fn conversion_handles_odd_dimensions_and_short_chroma_planes() {
+        for (width, height) in [(5, 3), (7, 5)] {
+            let y = vec![128u8; width * height];
+            let uv_stride = width.div_ceil(2);
+            // OpenH264 slices chroma to `(height * stride) / 2`, shorter than
+            // `ceil(height / 2) * stride`.
+            let chroma = vec![128u8; (height * uv_stride) / 2];
+            let planes = Planes {
+                y: &y,
+                u: &chroma,
+                v: &chroma,
+                strides: (width, uv_stride, uv_stride),
+                size: (width, height),
+            };
+            for turns in 0..4 {
+                let unscaled = convert(&planes, (width, height), turns);
+                let expected = if turns % 2 == 1 {
+                    [height, width]
+                } else {
+                    [width, height]
+                };
+                assert_eq!(unscaled.size, expected);
+                let scaled = convert(&planes, (width - 1, height - 1), turns);
+                let expected_scaled = if turns % 2 == 1 {
+                    [height - 1, width - 1]
+                } else {
+                    [width - 1, height - 1]
+                };
+                assert_eq!(scaled.size, expected_scaled);
+            }
+            // Even a single-byte chroma tail never panics.
+            let tiny = Planes {
+                y: &y[..width],
+                u: &[128u8],
+                v: &[128u8],
+                strides: (width, uv_stride, uv_stride),
+                size: (width, height),
+            };
+            assert_eq!(convert(&tiny, (width, height), 0).size, [width, height]);
+        }
+    }
+
+    #[test]
+    fn conversion_handles_zero_dimensions_and_zero_strides() {
+        let y = [16u8; 16];
+        let chroma = [128u8; 4];
+        for (size, out) in [
+            ((0, 4), (4, 4)),
+            ((4, 0), (4, 4)),
+            ((4, 4), (0, 2)),
+            ((4, 4), (2, 0)),
+        ] {
+            let planes = Planes {
+                y: &y,
+                u: &chroma,
+                v: &chroma,
+                strides: (4, 2, 2),
+                size,
+            };
+            let image = convert(&planes, out, 1);
+            assert_eq!(image.size, [0, 0]);
+            assert!(image.pixels.is_empty());
+        }
+        for strides in [(0, 2, 2), (4, 0, 2), (4, 2, 0)] {
+            let planes = Planes {
+                y: &y,
+                u: &chroma,
+                v: &chroma,
+                strides,
+                size: (4, 4),
+            };
+            let image = convert(&planes, (4, 2), 1);
+            assert_eq!(image.size, [2, 4]);
+            assert!(image.pixels.iter().all(|&p| p == egui::Color32::BLACK));
+        }
+    }
+
+    #[test]
+    fn conversion_unscaled_matches_bt601_across_all_rotations() {
+        // 4x2 frame with distinct left (red) and right (blue) halves.
+        let y = [81, 81, 41, 41, 81, 81, 41, 41];
+        let u = [90, 240];
+        let v = [240, 110];
+        let planes = Planes {
+            y: &y,
+            u: &u,
+            v: &v,
+            strides: (4, 2, 2),
+            size: (4, 2),
+        };
+        let red = rgb(81, 90, 240);
+        let blue = rgb(41, 240, 110);
+
+        let r0 = convert(&planes, (4, 2), 0);
+        assert_eq!(r0.size, [4, 2]);
+        assert_eq!(r0.pixels, [red, red, blue, blue, red, red, blue, blue]);
+
+        let r1 = convert(&planes, (4, 2), 1);
+        assert_eq!(r1.size, [2, 4]);
+        assert_eq!(r1.pixels, [red, red, red, red, blue, blue, blue, blue]);
+
+        let r2 = convert(&planes, (4, 2), 2);
+        assert_eq!(r2.size, [4, 2]);
+        assert_eq!(r2.pixels, [blue, blue, red, red, blue, blue, red, red]);
+
+        let r3 = convert(&planes, (4, 2), 3);
+        assert_eq!(r3.size, [2, 4]);
+        assert_eq!(r3.pixels, [blue, blue, blue, blue, red, red, red, red]);
     }
 }
