@@ -16,6 +16,7 @@ pub mod backend;
 pub mod benchmark;
 pub mod bidi;
 pub mod blocking;
+pub mod bounded_image;
 pub mod brand;
 pub mod call_access;
 pub mod call_audio;

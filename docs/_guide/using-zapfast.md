@@ -200,6 +200,8 @@ and size. Click **View stickers** to download and look at it, and **Add to my
 stickers** to keep it as a pack here. To share one of your packs, open its tab
 and click the send arrow beside its name: it goes to the open chat as a
 WhatsApp sticker pack of up to 60 stickers, with each sticker's emojis.
+A shared pack or `.wastickers` file is capped at 2 MB per sticker and 64 MB
+in all once unpacked; larger packs are refused.
 
 You can also make packs of your own: type a name under **Make your own** and
 click **Create pack**. Right-click any sticker and choose one of your packs in
@@ -491,7 +493,8 @@ yet.
 ## Voice messages
 
 Voice messages play in the chat with a seekable waveform; audio files show a
-music icon and a seek bar instead. The chip beside the waveform or seek bar
+music icon and a seek bar instead. Audio longer than an hour (less for a file with
+more than two channels or above 48 kHz) does not play in Zeus. The chip beside the waveform or seek bar
 cycles the playback speed between 1x, 1.5x, and 2x. Right-click the
 message for every speed, including 1.25x and 1.75x. The choice is remembered
 for later messages. To give one chat its own speed, right-click the chat in the
@@ -586,8 +589,9 @@ take out and your voice goes out as it is; there is nothing to switch.
 
 Group calls are experimental. A group's header has the same call buttons as
 a person's, a call to one of your groups rings here as any call does, and a
-call link in a message (`call.whatsapp.com/voice/…` or `/video/…`) joins that
-call. Everyone hears everyone, and each person's video gets a tile of its own.
+call link in a message (`call.whatsapp.com/voice/…` or `/video/…`) asks first,
+then joins that call with your microphone on, and your camera too for a
+`/video/` link. Everyone hears everyone, and each person's video gets a tile of its own.
 In testing your own video, as the others see it, still stopped for a moment
 every few seconds: one-to-one calls rebuild lost video from repair packets,
 and group calls do not yet. If WhatsApp has not turned on group calls from a
@@ -694,7 +698,10 @@ stays at the top of the transcript, and fades away a moment after you stop.
 A shared contact message shows the name from its vCard. When the card names a
 WhatsApp account, **Chat** opens a private conversation with it and, if the
 person is not already in Zeus's contacts, **Add** saves them, adding them to
-your phone's contacts if you chose that for the last contact you added. A card with only a local number shows the number.
+your phone's contacts if you chose that for the last contact you added. Under the
+name the card shows the WhatsApp number those buttons use, which is the one
+WhatsApp attached to the card even where the card writes another; a card with
+only a local number shows that number.
 
 The contact or group details, opened from the chat header or by right-clicking
 a chat in the list, show a chat's disappearing-messages timer, or **Off** once
@@ -894,7 +901,9 @@ menu also keeps Zeus linked and hides the window. Messages and notifications
 keep arriving. The macOS Dock icon goes away with the window and comes back
 when the window opens. To end the process, use **Quit completely** in the tray
 menu or the macOS app menu. On Linux, use **Quit Zeus** in the launcher's right-click
-menu (KDE Plasma's task manager and application menu, GNOME's Dash). Opening
+menu (KDE Plasma's task manager and application menu, GNOME's Dash). `Ctrl+Q` (`Command+Q` on macOS) also quits. Adding Alt does
+not quit, so `Ctrl+Alt+Q` / `AltGr+Q` stays available for typing `@` on
+keyboard layouts that use it. Opening
 Zeus again starts on the chat list, with no chat open. **Open the last chat** in
 Settings, under Chats, brings back the chat that was open. On every platform,
 `zeus quit` in a terminal or a script ends the running copy the same way, and

@@ -41,6 +41,10 @@ const PHONE_COOLDOWN: Duration = Duration::from_secs(6);
 pub const EDIT_WINDOW: Duration = Duration::from_secs(15 * 60);
 /// WhatsApp revoke-for-everyone window.
 pub const REVOKE_WINDOW: Duration = Duration::from_secs(2 * 24 * 60 * 60);
+/// Whether the platform tells a window it is fully covered (`occluded`).
+/// winit leaves this unsupported on Windows, so a Zeus window behind
+/// another app still reads as on screen there.
+const WINDOW_COVER_REPORTED: bool = !cfg!(target_os = "windows");
 
 /// Pause, in seconds, after which a trackpad gesture ends and a new one
 /// picks its own pane, as fastframe-scroll ends one. Measured on the frame's
@@ -201,6 +205,9 @@ const FOLLOW_REPLY: usize = 25;
 const ATLAS_SETTLE: Duration = Duration::from_secs(2);
 /// How long the window stays unfocused before the font atlas is rebuilt.
 const ATLAS_IDLE: Duration = Duration::from_secs(60);
+/// How often remembered profile pictures are checked against the disk. The
+/// check runs here, not in the per-frame lookups, so repaints never wait on it.
+pub(crate) const PICTURE_CHECK: Duration = Duration::from_secs(5);
 
 /// What `App::follow_font_atlas` has seen of the scale and of the window's
 /// focus, to know when the font atlas has gathered glyphs nobody draws now.
@@ -567,6 +574,8 @@ pub struct App {
     /// The full-size picture the viewer showed last, let go of once it shows
     /// another or closes ([`App::release_viewer_picture`]).
     viewer_picture: Option<PathBuf>,
+    /// When remembered profile pictures were last checked against the disk.
+    pictures_checked: Instant,
     pub composer: String,
     /// The link preview above the composer.
     pub composer_preview: Option<ComposerPreview>,
@@ -1593,6 +1602,7 @@ impl App {
             scroll_chats_to_top: false,
             stale_images: Vec::new(),
             viewer_picture: None,
+            pictures_checked: Instant::now(),
             composer: String::new(),
             composer_preview: None,
             preview_typed_at: None,
@@ -2425,12 +2435,14 @@ impl App {
         let reading = !self.events_hidden
             && !self.window_hidden
             && !self.window_unseen
+            && (self.window_focused || WINDOW_COVER_REPORTED)
             && self.chat_view()
             && self.on_screen(chat_id);
         // An open, visible chat is on screen even when another window has the
         // focus: its message is already there to see, so nothing pops up. A
         // window minimized, fully covered or hidden with the app (Cmd+H) shows
-        // nothing, so the open chat's messages notify then.
+        // nothing, so the open chat's messages notify then. Where a covered
+        // window goes unreported, only the focused window counts as read.
         if reading {
             return;
         }
@@ -3060,17 +3072,22 @@ impl App {
         // neither is one as `util::phone` grouped it when the chat was filed:
         // that is formatted afresh from the id.
         let phone = crate::model::phone_of(id);
-        let number = |c: char| {
-            c.is_ascii_digit() || (phone.is_some() && matches!(c, '+' | ' ' | '(' | ')' | '-'))
+        let number_only = |name: &str| match phone {
+            Some(_) => crate::model::is_number_only(name),
+            None => name.chars().all(|c| c.is_ascii_digit()),
         };
         if let Some(chat) = self.chat(id)
             && !chat.name.is_empty()
-            && !chat.name.chars().all(number)
+            && !number_only(&chat.name)
         {
             return chat.name.clone();
         }
         match phone {
             Some(digits) => crate::util::phone(digits),
+            // A bot whose profile has not named it yet (#1243).
+            None if crate::model::is_bot(id) => {
+                crate::i18n::gettext(self.locale, "AI assistant").into_owned()
+            }
             None => "Unknown".to_owned(),
         }
     }
@@ -8248,7 +8265,7 @@ impl App {
             Action::OpenUrl(url) => {
                 if let Some((token, video)) = crate::safety::call_link(&url) {
                     if crate::calls::group_calls_enabled() {
-                        self.join_call_link(token, video);
+                        self.dialog = Some(Dialog::ConfirmJoinCallLink { token, video });
                     } else {
                         self.toast(crate::i18n::gettext(
                             self.locale,
@@ -8267,6 +8284,16 @@ impl App {
                 } else {
                     self.toast_error("This link type cannot be opened from Zeus");
                 }
+            }
+            Action::JoinCallLink { token, video } => {
+                let asked = Dialog::ConfirmJoinCallLink {
+                    token: token.clone(),
+                    video,
+                };
+                if self.dialog.as_ref() == Some(&asked) {
+                    self.dialog = None;
+                }
+                self.join_call_link(token, video);
             }
             Action::CopyText(text) => {
                 ctx.copy_text(text);
@@ -10741,6 +10768,7 @@ impl App {
         self.handle_notification_opens();
         self.handle_events();
         self.poll_call_access();
+        self.forget_vanished_pictures(Instant::now());
         for uri in std::mem::take(&mut self.stale_images) {
             crate::image_cache::forget(ctx, &uri);
         }
@@ -10961,6 +10989,23 @@ impl App {
                         .sum(),
                 }),
         );
+    }
+
+    /// Forgets remembered profile pictures whose file is gone, in every
+    /// account, so the next lookup fetches them again. The cache folder can
+    /// be emptied while the app runs (macOS purges it under disk pressure,
+    /// and cleaners delete it), and a forgotten path would draw initials
+    /// until a restart.
+    fn forget_vanished_pictures(&mut self, now: Instant) {
+        if now.duration_since(self.pictures_checked) < PICTURE_CHECK {
+            return;
+        }
+        self.pictures_checked = now;
+        for account in &mut self.accounts {
+            for pictures in [&mut account.avatars, &mut account.avatars_full] {
+                pictures.retain(|_, path| path.as_ref().is_none_or(|path| path.is_file()));
+            }
+        }
     }
 
     /// Answers the system's sleep and wake. Every account reconnects its link
@@ -12241,6 +12286,10 @@ fn compose_name(first: &str, last: &str) -> (Option<String>, Option<String>) {
     } else {
         format!("{first} {last}")
     };
+    // A number-only name would read back as none: see `archive::saved_name`.
+    if crate::model::is_number_only(&full) {
+        return (None, None);
+    }
     let short = (!first.is_empty()).then(|| first.to_owned());
     (Some(full), short)
 }
@@ -23168,6 +23217,51 @@ mod tests {
         assert_eq!(app.avatars.get(group), Some(&Some(path)));
     }
 
+    /// A picture whose file is deleted while the app runs, as when the cache
+    /// folder is emptied, is fetched again instead of drawn as initials until
+    /// a restart. Both sizes are.
+    #[test]
+    fn a_picture_gone_from_the_cache_is_fetched_again() {
+        let mut app = app();
+        let (backend, mut commands, _events) = Backend::recording_with_events();
+        app.backend = backend;
+        let dir = tempfile::tempdir().unwrap();
+        let group = "fixture@g.us";
+        let path = dir.path().join("fixture.jpg");
+        std::fs::write(&path, b"picture").unwrap();
+        app.avatars.insert(group.into(), Some(path.clone()));
+        app.avatars_full.insert(group.into(), Some(path.clone()));
+        assert_eq!(app.avatar(group), Some(path.clone()));
+        assert_eq!(app.avatar_full(group), Some(path.clone()));
+        assert!(
+            commands.try_recv().is_err(),
+            "a picture on disk is not fetched"
+        );
+        std::fs::remove_file(&path).unwrap();
+        let start = app.pictures_checked;
+        app.forget_vanished_pictures(start + PICTURE_CHECK / 2);
+        assert_eq!(
+            app.avatar(group),
+            Some(path.clone()),
+            "lookups never touch the disk; only the periodic check does"
+        );
+        app.forget_vanished_pictures(start + PICTURE_CHECK);
+        assert_eq!(app.avatar(group), None);
+        assert_eq!(app.avatar_full(group), None);
+        for full in [false, true] {
+            assert!(matches!(
+                commands.try_recv(),
+                Ok(Command::FetchAvatar { id, full: asked }) if id == group && asked == full
+            ));
+        }
+        assert_eq!(app.avatar(group), None);
+        assert_eq!(app.avatar_full(group), None);
+        assert!(
+            commands.try_recv().is_err(),
+            "a picture already asked for is not asked for again"
+        );
+    }
+
     /// A picture a listing drops and the next one lists again, before the
     /// panel draws a frame, stays: it is not freed while it is shown.
     #[test]
@@ -25312,6 +25406,8 @@ mod name_tests {
             compose_name("My Dih", ""),
             (Some("My Dih".into()), Some("My Dih".into()))
         );
+        assert_eq!(compose_name("+55 41", "1234"), (None, None));
+        assert_eq!(compose_name("-", ""), (Some("-".into()), Some("-".into())));
     }
 
     #[test]
@@ -25382,6 +25478,20 @@ mod name_tests {
         assert_eq!(app.chat_title_of(&chat.id), app.participant_names(&chat));
         assert_eq!(app.chat_title_of(&chat.id), "Ada, You");
         assert_eq!(app.chat_title_of("gone@g.us"), "Unknown");
+    }
+
+    /// An AI bot's chat is titled by the name its profile gave, and before
+    /// that by a generic label, never "Unknown" or its bare id (#1243).
+    #[test]
+    fn a_bot_chat_is_never_titled_unknown() {
+        let mut app = app();
+        let id = "1807000000000001@bot";
+        app.chats
+            .push(Chat::new(id.into(), "1807000000000001".into()));
+        assert_eq!(app.chat_title_of(id), "AI assistant");
+        assert_eq!(app.display_name("1807000000000002@bot"), "AI assistant");
+        app.chats.last_mut().unwrap().name = "Fixture AI".into();
+        assert_eq!(app.chat_title_of(id), "Fixture AI");
     }
 
     #[test]
@@ -26083,9 +26193,23 @@ mod app_lock_tests {
         let mut app = unlocked_app();
         let message = incoming(&mut app);
         app.open_chat = Some(CHAT.into());
+        app.window_focused = true;
+        app.maybe_notify(CHAT, &message);
+        assert!(
+            app.notifications.shown.is_empty(),
+            "read in the focused window"
+        );
+
         app.window_focused = false;
         app.maybe_notify(CHAT, &message);
-        assert!(app.notifications.shown.is_empty(), "the window shows it");
+        if WINDOW_COVER_REPORTED {
+            assert!(app.notifications.shown.is_empty(), "the window shows it");
+        } else {
+            // Windows never reports a covered window: unfocused, it may be
+            // behind another app, so the message notifies.
+            assert_eq!(app.notifications.shown.len(), 1);
+            app.notifications.shown.clear();
+        }
 
         for viewport in [
             egui::ViewportInfo {
@@ -26153,6 +26277,7 @@ mod app_lock_tests {
         app.chats[0].unread = 1;
         // Read in a visible window, a message has nothing to announce.
         app.window_hidden = false;
+        app.window_focused = true;
         app.maybe_notify(CHAT, &message);
         assert_eq!(
             app.notifications.shown.len(),
