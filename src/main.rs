@@ -339,16 +339,16 @@ fn run() -> eframe::Result<()> {
     // directories have been created and secured successfully.
     dirs.ensure()
         .map_err(|error| eframe::Error::AppCreation(error.into()))?;
-    let logging = fastframe_log::Logging::new(zeus::brand::ID, env!("CARGO_PKG_VERSION"))
+    let logging = zeus::logging::Logging::new(zeus::brand::ID, env!("CARGO_PKG_VERSION"))
         .filter(default_filter)
         .panic_log(dirs.panic_log())
         .redact(redact_protocol);
     // Write desktop-session logs to disk. Demo runs use stderr so they do not
-    // replace a live session's log.
+    // create or touch session log files.
     let logging = if demo {
         logging
     } else {
-        logging.file(dirs.log_file())
+        logging.logs_dir(dirs.logs_dir())
     };
     logging
         .init()

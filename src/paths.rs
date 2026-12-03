@@ -229,14 +229,19 @@ impl AppDirs {
         self.state.join("archive.db")
     }
 
-    /// Current-run log, replaced at startup.
+    /// Folder holding daily log files and the panic log.
+    pub fn logs_dir(&self) -> PathBuf {
+        self.state.join("logs")
+    }
+
+    /// Today's daily log file.
     pub fn log_file(&self) -> PathBuf {
-        self.state.join(format!("{}.log", crate::brand::ID))
+        crate::logging::daily_log_path(&self.logs_dir(), crate::logging::today_local())
     }
 
     /// Panic log written before process exit.
     pub fn panic_log(&self) -> PathBuf {
-        self.state.join("panic.log")
+        self.logs_dir().join("panic.log")
     }
 
     /// Downloaded attachments keyed by message id.
@@ -636,6 +641,21 @@ mod tests {
             b"another history"
         );
         assert!(!account.session_db().exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn logs_dir_log_file_and_panic_log_live_under_state_logs() {
+        let root = root("logs-paths");
+        let dirs = AppDirs::under(&root);
+        let logs = dirs.logs_dir();
+        assert_eq!(logs, dirs.state.join("logs"));
+        assert_eq!(dirs.panic_log(), logs.join("panic.log"));
+        let log = dirs.log_file();
+        assert_eq!(log.parent(), Some(logs.as_path()));
+        let name = log.file_name().unwrap().to_string_lossy();
+        assert!(name.starts_with("zeus-"), "{name}");
+        assert!(name.ends_with(".txt"), "{name}");
         std::fs::remove_dir_all(root).unwrap();
     }
 }
