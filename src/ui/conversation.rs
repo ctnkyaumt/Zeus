@@ -1545,6 +1545,30 @@ fn emoji_suggestions(app: &mut App, ui: &mut egui::Ui, field: egui::Id) {
     }
 }
 
+/// Where the chosen member's row was drawn, for interaction tests.
+#[cfg(test)]
+pub(crate) fn mention_row_test_id() -> egui::Id {
+    egui::Id::new("mention-selected-row")
+}
+
+/// How many members the mention list shows before it scrolls.
+const MENTION_ROWS: usize = 5;
+
+/// The scroll offset that brings row `selected` into a list showing `visible`
+/// rows of `row_height`, moving as little as it can from `offset`.
+fn reveal_row(selected: usize, visible: usize, row_height: f32, offset: f32) -> f32 {
+    let top = selected as f32 * row_height;
+    let bottom = top + row_height;
+    let height = visible as f32 * row_height;
+    if top < offset {
+        top
+    } else if bottom > offset + height {
+        bottom - height
+    } else {
+        offset
+    }
+}
+
 /// Group-member suggestions above the composer.
 fn mention_picker(app: &mut App, ui: &mut egui::Ui, chat: &Chat, field: egui::Id) {
     let cursor = egui::TextEdit::load_state(ui.ctx(), field)
@@ -1574,109 +1598,128 @@ fn mention_picker(app: &mut App, ui: &mut egui::Ui, chat: &Chat, field: egui::Id
     let palette = app.palette;
     let everyone_alias = crate::mentions::everyone_alias(app.locale);
 
+    // The list draws only the rows in view, so a row the keys pick off screen
+    // cannot scroll itself in: the list scrolls to it instead.
+    let offset_id = egui::Id::new("mention-members-offset");
+    let pointer_moved = ui.input(|input| input.pointer.is_moving());
+
     let list = suggestion_frame(&palette).show(ui, |ui| {
         let row_height = 38.0;
-        egui::ScrollArea::vertical()
+        // `show_rows` places the rows with the spacing from outside its
+        // closure: with any gap there, the rows it scrolls to sit lower than
+        // the ones it draws.
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let visible = candidates.len().min(MENTION_ROWS);
+        let mut area = egui::ScrollArea::vertical()
             .id_salt("mention-members")
-            .max_height(row_height * candidates.len().min(5) as f32)
-            .auto_shrink([false, true])
-            .show_rows(ui, row_height, candidates.len(), |ui, range| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                for index in range {
-                    let (id, label) = &candidates[index];
-                    let (rect, response) = ui.allocate_exact_size(
-                        vec2(ui.available_width(), row_height),
-                        Sense::click(),
-                    );
-                    if index == app.mention_selected || response.hovered() {
-                        ui.painter().rect_filled(
-                            rect,
-                            SUGGESTION_ROW_RADIUS,
-                            palette.surface_hover,
-                        );
-                    }
-                    let avatar = Rect::from_center_size(
-                        pos2(rect.left() + 19.0, rect.center().y),
-                        Vec2::splat(28.0),
-                    );
-                    let everyone = id == crate::mentions::ALL_ID;
-                    if everyone {
-                        let hue = crate::util::hue(id);
-                        ui.painter().circle_filled(
-                            avatar.center(),
-                            avatar.width() / 2.0,
-                            palette.avatar(hue),
-                        );
-                        theme::paint_icon(
-                            ui,
-                            Icon::Users,
-                            avatar,
-                            avatar.width() * 0.5,
-                            palette.avatar_glyph(hue),
-                        );
-                    } else {
-                        let picture = app.avatar(id);
-                        widgets::paint_avatar(
-                            ui,
-                            &palette,
-                            avatar,
-                            label.trim_start_matches('~'),
-                            id,
-                            picture.as_deref(),
-                        );
-                    }
-                    let detail = if everyone
-                        && !everyone_alias.eq_ignore_ascii_case(crate::mentions::ALL_USER)
-                    {
-                        everyone_alias.clone()
-                    } else {
-                        crate::model::phone_of(id)
-                            .map(crate::util::phone)
-                            .unwrap_or_default()
-                    };
-                    let detail = widgets::line(
-                        ui,
-                        &detail,
-                        theme::regular(theme::TEXT_CAPTION),
-                        palette.secondary,
-                        (rect.width() * 0.36).min(150.0),
-                        1,
-                    );
-                    let name = widgets::line(
-                        ui,
-                        label,
-                        theme::medium(theme::TEXT_BODY),
-                        palette.text,
-                        rect.width() - detail.size().x - 62.0,
-                        1,
-                    );
-                    name.paint(
-                        ui,
-                        pos2(rect.left() + 40.0, rect.center().y - name.size().y / 2.0),
-                        palette.text,
-                    );
-                    detail.paint(
-                        ui,
-                        pos2(
-                            rect.right() - detail.size().x - 8.0,
-                            rect.center().y - detail.size().y / 2.0,
-                        ),
-                        palette.secondary,
-                    );
-                    if response.hovered() {
-                        app.mention_selected = index;
-                    }
-                    if (down || up) && index == app.mention_selected {
-                        response.scroll_to_me(Some(Align::Center));
-                    }
-                    if response
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .clicked()
-                    {
-                        picked = Some((id.clone(), label.clone()));
-                    }
+            .max_height(row_height * visible as f32)
+            .auto_shrink([false, true]);
+        if down || up {
+            let offset = ui
+                .data(|data| data.get_temp::<f32>(offset_id))
+                .unwrap_or(0.0);
+            area = area.vertical_scroll_offset(reveal_row(
+                app.mention_selected,
+                visible,
+                row_height,
+                offset,
+            ));
+        }
+        let output = area.show_rows(ui, row_height, candidates.len(), |ui, range| {
+            for index in range {
+                let (id, label) = &candidates[index];
+                let (rect, response) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), row_height), Sense::click());
+                #[cfg(test)]
+                if index == app.mention_selected {
+                    ui.data_mut(|data| data.insert_temp(mention_row_test_id(), rect));
                 }
-            });
+                if index == app.mention_selected {
+                    ui.painter()
+                        .rect_filled(rect, SUGGESTION_ROW_RADIUS, palette.surface_hover);
+                }
+                let avatar = Rect::from_center_size(
+                    pos2(rect.left() + 19.0, rect.center().y),
+                    Vec2::splat(28.0),
+                );
+                let everyone = id == crate::mentions::ALL_ID;
+                if everyone {
+                    let hue = crate::util::hue(id);
+                    ui.painter().circle_filled(
+                        avatar.center(),
+                        avatar.width() / 2.0,
+                        palette.avatar(hue),
+                    );
+                    theme::paint_icon(
+                        ui,
+                        Icon::Users,
+                        avatar,
+                        avatar.width() * 0.5,
+                        palette.avatar_glyph(hue),
+                    );
+                } else {
+                    let picture = app.avatar(id);
+                    widgets::paint_avatar(
+                        ui,
+                        &palette,
+                        avatar,
+                        label.trim_start_matches('~'),
+                        id,
+                        picture.as_deref(),
+                    );
+                }
+                let detail = if everyone
+                    && !everyone_alias.eq_ignore_ascii_case(crate::mentions::ALL_USER)
+                {
+                    everyone_alias.clone()
+                } else {
+                    crate::model::phone_of(id)
+                        .map(crate::util::phone)
+                        .unwrap_or_default()
+                };
+                let detail = widgets::line(
+                    ui,
+                    &detail,
+                    theme::regular(theme::TEXT_CAPTION),
+                    palette.secondary,
+                    (rect.width() * 0.36).min(150.0),
+                    1,
+                );
+                let name = widgets::line(
+                    ui,
+                    label,
+                    theme::medium(theme::TEXT_BODY),
+                    palette.text,
+                    rect.width() - detail.size().x - 62.0,
+                    1,
+                );
+                name.paint(
+                    ui,
+                    pos2(rect.left() + 40.0, rect.center().y - name.size().y / 2.0),
+                    palette.text,
+                );
+                detail.paint(
+                    ui,
+                    pos2(
+                        rect.right() - detail.size().x - 8.0,
+                        rect.center().y - detail.size().y / 2.0,
+                    ),
+                    palette.secondary,
+                );
+                // Only a moving pointer takes the choice: one resting
+                // over the list would take it back from the keys.
+                if response.hovered() && pointer_moved {
+                    app.mention_selected = index;
+                }
+                if response
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    picked = Some((id.clone(), label.clone()));
+                }
+            }
+        });
+        ui.data_mut(|data| data.insert_temp(offset_id, output.state.offset.y));
     });
     ui.ctx()
         .data_mut(|data| data.insert_temp(suggestion_list_id(), list.response.rect));
@@ -1974,6 +2017,11 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat) {
             let view_once_width =
                 (COMPOSER_CONTROL + ui.spacing().item_spacing.x) * view_once_shown;
             let field_margin = ((line - line_height) / 2.0).round().max(0.0);
+            // The text edit is at least one unrounded font row tall, a
+            // fraction above the galley's rounded line. Measured in those rows,
+            // the scroll area shows its bar only past six lines.
+            let min_text_height =
+                ui.fonts_mut(|fonts| fonts.row_height(&theme::regular(BODY_SIZE))).max(line_height);
             // Measure this frame's draft at the text column's width, so the
             // field and the panel holding it grow on the keystroke that wraps
             // a line rather than a frame later, which made them jump.
@@ -1991,7 +2039,7 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat) {
                 })
                 .or_else(|| ui.ctx().read_response(id).map(|previous| previous.rect.height()))
                 .unwrap_or(line_height)
-                .clamp(line_height, line_height * 6.0);
+                .clamp(min_text_height, min_text_height * 6.0);
             // The field eases to its new height as lines wrap or go, as the
             // strips over it do, and the messages follow it. Emptied (sent or
             // cleared) it is one line again at once.
@@ -2253,7 +2301,7 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat) {
                                 .0
                                 .size()
                                 .y
-                                .clamp(line_height, line_height * 6.0);
+                                .clamp(min_text_height, min_text_height * 6.0);
                                 ui.ctx().data_mut(|data| {
                                     data.insert_temp(composer_text_id(), painted);
                                 });
@@ -3152,6 +3200,10 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32, over: f32
     let scroll_forced = std::mem::take(&mut app.scroll_to_bottom_forced);
     // Check out the conversation while drawing rows and collecting actions.
     let mut conversation = app.conversations.remove(&chat.id).unwrap_or_default();
+    // The row the reader was looking at when older history was asked for, and
+    // whether that page is still on its way.
+    let keep_place = conversation.keep_place.clone();
+    let awaiting_older = conversation.loading_older || conversation.fetching_phone;
     let typing = app.typing_in(&chat.id);
     let uploads: Vec<crate::model::Upload> = app
         .uploads
@@ -3392,6 +3444,14 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32, over: f32
     let last_top_row = conversation.top_row.take();
     let mut top_row: Option<(String, f32)> = None;
     let mut grew_above = 0.0;
+    // The first row's top this frame, and the row named by `keep_place`, kept
+    // so older history inserted above the reader can be compensated exactly.
+    let mut first_row_top: Option<(String, f32)> = None;
+    let mut keep_top = None;
+    let mut keep_drawn_top = None;
+    // Whether this pass put the reader back on the row older history pushed
+    // down, so the stale offset below must not ask for the next page again.
+    let mut held_place = false;
     // The offset the message list is about to load, the distance a Home
     // scroll still has to cover: the same id the `ScrollArea` below loads.
     // `.id_salt()` hashes its salt into an `IdSalt` before combining it with
@@ -3420,6 +3480,19 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32, over: f32
         state.store(ui.ctx(), scroll_id);
     }
     let scroll_state = egui::scroll_area::State::load(ui.ctx(), scroll_id);
+    // Where the list's first row was drawn last frame, before any older page
+    // this frame put new rows above it.
+    let first_top_id = scroll_id.with("first-row-top");
+    let first_top = ui
+        .ctx()
+        .data(|data| data.get_temp::<(String, f32)>(first_top_id));
+    // Where the row the reader is looking at was drawn last frame. A bubble
+    // is the steadier reference: a day chip above it may come or go with the
+    // page.
+    let keep_before = keep_place.as_ref().and_then(|id| {
+        ui.ctx()
+            .data(|data| data.get_temp::<egui::Rect>(bubble_id(&chat.id, id).with("rect")))
+    });
     // The list has not been shown before, or showed no rows yet while its
     // messages were on their way: it starts at the top.
     let first_show = scroll_state.is_none() || rows.is_empty();
@@ -3747,6 +3820,12 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32, over: f32
                         };
                         let row_is_anchor = view.anchor.is_some_and(row_contains);
                         let before = ui.cursor().top();
+                        if previous.is_none() {
+                            first_row_top = Some((message.id.clone(), before));
+                        }
+                        if keep_place.as_deref() == Some(message.id.as_str()) {
+                            keep_top = Some(before);
+                        }
                         let new_day = previous.is_none_or(|previous| {
                             crate::util::day_key(previous.timestamp)
                                 != crate::util::day_key(message.timestamp)
@@ -4020,6 +4099,15 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32, over: f32
                                 }
                             });
                         }
+                        if keep_place.as_deref() == Some(message.id.as_str())
+                            && let Some(rect) = ui.ctx().data(|data| {
+                                data.get_temp::<egui::Rect>(
+                                    bubble_id(&chat.id, &message.id).with("rect"),
+                                )
+                            })
+                        {
+                            keep_drawn_top = Some(rect.top());
+                        }
                         if let Some((slot, top)) = flash {
                             if row_is_anchor && response.is_some() && !jump_glides {
                                 jump_since.set(Some(time));
@@ -4065,15 +4153,52 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32, over: f32
                                 top..=ui.min_rect().bottom(),
                             )
                             .expand2(vec2(0.0, ui.spacing().item_spacing.y / 2.0));
-                            let pick = ui.interact(
-                                row,
-                                bubble_id(&chat.id, &message.id).with("pick"),
-                                if selectable {
-                                    Sense::click_and_drag()
-                                } else {
-                                    Sense::hover()
-                                },
-                            );
+                            // A voice message's player keeps working, so one can
+                            // be heard without losing the selection (#1054): the
+                            // row picks around its controls, never over them.
+                            // The player drew them earlier this frame and left
+                            // their rect, so where the pick reaches never
+                            // depends on where the pointer was a frame ago, and
+                            // a press arriving with the move onto the controls
+                            // still reaches them.
+                            let controls = ui
+                                .ctx()
+                                .data(|data| {
+                                    data.get_temp::<Rect>(player_controls_id(&chat.id, &message.id))
+                                })
+                                .map(|controls| controls.intersect(row))
+                                .filter(|controls| selectable && controls.is_positive());
+                            let pick_id = bubble_id(&chat.id, &message.id).with("pick");
+                            let sense = if selectable {
+                                Sense::click_and_drag()
+                            } else {
+                                Sense::hover()
+                            };
+                            let pick = match controls {
+                                None => ui.interact(row, pick_id, sense),
+                                Some(controls) => {
+                                    let (left, rest) =
+                                        row.split_left_right_at_x(controls.left());
+                                    let (middle, right) =
+                                        rest.split_left_right_at_x(controls.right());
+                                    let (above, rest) =
+                                        middle.split_top_bottom_at_y(controls.top());
+                                    let (_, below) =
+                                        rest.split_top_bottom_at_y(controls.bottom());
+                                    // The left piece keeps the row's id, so focus,
+                                    // the keyboard and the menu stay on it.
+                                    [right, above, below]
+                                        .into_iter()
+                                        .enumerate()
+                                        .filter(|(_, piece)| piece.is_positive())
+                                        .fold(
+                                            ui.interact(left, pick_id, sense),
+                                            |pick, (i, piece)| {
+                                                pick | ui.interact(piece, pick_id.with(i), sense)
+                                            },
+                                        )
+                                }
+                            };
                             // The band fades in as the row joins the
                             // selection and out as it leaves.
                             let tick = select_motion.tick(&message.id, checked, time);
@@ -4275,6 +4400,7 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32, over: f32
                                     input.smooth_scroll_delta != Vec2::ZERO
                                         || input.events.iter().any(|event| {
                                             matches!(event, egui::Event::MouseWheel { .. })
+                                        })
                                         })
                                         || (input.pointer.is_decidedly_dragging()
                                             && input
@@ -4576,6 +4702,37 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32, over: f32
     let fetching = conversation.fetching_phone;
     let fetching_explicit = conversation.phone_explicit;
     let exhausted = conversation.phone_exhausted;
+    // Older history that landed above the transcript keeps the reader's
+    // place: the page pushed the message they were reading down, so the
+    // offset follows it by the same height. Its bubble is the reference, so
+    // the day chip above it may come or go with the page without moving it;
+    // a row skipped far from the view falls back to its row top, which its
+    // space still places.
+    if app.scroll_anchor.is_some() {
+        // A jump of the reader's own wins over holding the previous place.
+        conversation.keep_place = None;
+    } else if let Some(id) = &keep_place {
+        // The page landed once something came before the row that was first
+        // last frame: a still-waiting request leaves it first.
+        let landed = first_top
+            .as_ref()
+            .is_some_and(|(first_id, _)| first_id == id)
+            && first_row_top
+                .as_ref()
+                .is_some_and(|(first_id, _)| first_id != id);
+        if landed {
+            if let (Some(before), Some(now)) = (keep_before, keep_drawn_top) {
+                grew_above = now - before.top();
+            } else if let (Some((_, was)), Some(now)) = (&first_top, keep_top) {
+                grew_above = now - was;
+            }
+            held_place = grew_above.abs() >= 0.5;
+            conversation.keep_place = None;
+        } else if complete && !awaiting_older {
+            // At the very start of the history there is nothing left to hold.
+            conversation.keep_place = None;
+        }
+    }
     conversation.rows = rows;
     conversation.top_row = top_row;
     conversation.text_ends = text_ends.finish(ui.ctx());
@@ -4611,6 +4768,16 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32, over: f32
         }
         state.store(ui.ctx(), output.id);
     }
+    // Where the first row drew this frame, for the frame older history lands
+    // in: the row the reader was looking at is the one to hold in place.
+    ui.ctx().data_mut(|data| match first_row_top {
+        Some((id, top)) => {
+            data.insert_temp(first_top_id, (id, top));
+        }
+        None => {
+            data.remove::<(String, f32)>(first_top_id);
+        }
+    });
     // A jump to the end moves the offset only after the rows were painted at
     // the old one. On a chat's first showing that is the top of its first
     // page, which would flash for a frame before the end; redo the pass at
@@ -4720,7 +4887,8 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32, over: f32
     let explicit = near_top && !fits && !scroll_to_bottom;
     // A reader reaching the top while an automatic request waits claims it.
     let claim = fetching && explicit && !fetching_explicit;
-    if (near_top || fits)
+    if !held_place
+        && (near_top || fits)
         && ((!complete && !loading) || (complete && (!fetching || claim) && !exhausted))
     {
         actions.push(Action::LoadOlder {
@@ -4935,10 +5103,10 @@ fn typing_dots(ui: &mut egui::Ui, palette: &Palette) {
     if !ui.is_rect_visible(rect) {
         return;
     }
-    // Every frame, paced by vsync like egui's own animations; drawn only
-    // while visible, and a hidden window gets no frames at all. Stepped
-    // while a screen reader is attached: see `motion`.
-    crate::motion::request_frame(ui.ctx());
+    // About 30 frames a second whatever the display's rate (#1149); drawn
+    // only while visible, and a hidden window gets no frames at all.
+    // Stepped while a screen reader is attached: see `motion`.
+    crate::motion::request_loop_frame(ui.ctx());
     let time = ui.input(|input| input.time);
     for index in 0..3 {
         let phase = (time * std::f64::consts::TAU / 1.05 - f64::from(index) * 0.9).sin() as f32;
@@ -5583,6 +5751,12 @@ fn reply_on_double_click(
     }
 }
 
+/// Where a voice or audio player keeps the rect around its controls this
+/// frame, so a selecting row leaves them their clicks and drags (#1054).
+fn player_controls_id(chat: &str, message: &str) -> egui::Id {
+    bubble_id(chat, message).with("player-controls")
+}
+
 /// Stable message-bubble id used by interaction tests.
 pub fn bubble_id(chat: &str, message: &str) -> egui::Id {
     in_window(egui::Id::new(("bubble", chat, message)))
@@ -5833,11 +6007,19 @@ fn bubble_margin(palette: &Palette, message: &Message, over_picture: bool) -> Ma
     } else if over_picture && compact_picture_message(message) {
         // A photo alone keeps an even rim, as in WhatsApp.
         Margin::same(4)
-    } else {
+    } else if over_picture {
         Margin {
-            bottom: if over_picture { 6 } else { 5 },
-            ..WHATSAPP_TEXT_MARGIN
+            left: 10,
+            right: 10,
+            top: 6,
+            bottom: 6,
         }
+    } else {
+        // As much room below the text as above it. WhatsApp's point more on
+        // top read as top-heavy: with equal room a capital sits in the middle
+        // of the bubble in Segoe UI and half a point low in Inter, where 6
+        // above and 5 below left it a point low (#947).
+        WHATSAPP_TEXT_MARGIN
     }
 }
 
@@ -5845,7 +6027,7 @@ fn bubble_margin(palette: &Palette, message: &Message, over_picture: bool) -> Ma
 const WHATSAPP_TEXT_MARGIN: Margin = Margin {
     left: 10,
     right: 10,
-    top: 6,
+    top: 5,
     bottom: 5,
 };
 
@@ -5993,6 +6175,10 @@ fn bubble_frame(
             let settled = album
                 .map(|_| CARD_WIDTH.min(cap))
                 .or_else(|| settled_width(ui, view, message, cap));
+            if ui.input(|input| input.pointer.secondary_clicked()) {
+                ui.ctx()
+                    .data_mut(|data| data.remove::<String>(right_clicked_link_id()));
+            }
             let slot = if let Some(messages) = album {
                 for member in messages {
                     if let Some(quoted) = &member.quoted {
@@ -6000,6 +6186,9 @@ fn bubble_frame(
                     }
                 }
                 tiles = album_content(ui, view, messages, settled.unwrap_or(cap), actions);
+                // The row puts each member's reactions on its tile.
+                ui.ctx()
+                    .data_mut(|data| data.insert_temp(album_tiles_id(bubble_id), tiles.clone()));
                 None
             } else {
                 match settled {
@@ -6229,6 +6418,24 @@ fn bubble_frame(
             egui::PopupCloseBehavior::CloseOnClickOutside
         })
         .width(width);
+    let popup_id = popup.get_id();
+    if right_clicked {
+        let link = ui.ctx().data_mut(|data| {
+            let url = data.get_temp::<String>(right_clicked_link_id());
+            data.remove::<String>(right_clicked_link_id());
+            url
+        });
+        ui.ctx().data_mut(|data| {
+            if let Some(url) = link {
+                data.insert_temp(context_link_id(popup_id), url);
+            } else {
+                data.remove::<String>(context_link_id(popup_id));
+            }
+        });
+    } else if force_menu || keyboard_clicked {
+        ui.ctx()
+            .data_mut(|data| data.remove::<String>(context_link_id(popup_id)));
+    }
     let popup = if reacting {
         // Keep the menu next to the picker, anchored to this message rather
         // than whichever pointer position happened to open the emoji grid.
@@ -6260,6 +6467,10 @@ fn bubble_frame(
     if let Some(menu) = menu {
         ui.ctx()
             .data_mut(|data| data.insert_temp(bubble_id.with("menu-rect"), menu.response.rect));
+    }
+    if !egui::Popup::is_id_open(ui.ctx(), popup_id) {
+        ui.ctx()
+            .data_mut(|data| data.remove::<String>(context_link_id(popup_id)));
     }
     // A photo hides the fill under it, so it darkens under a veil as dark
     // as the fill's shade, in the message layer so the menu stays above it.
@@ -7445,6 +7656,11 @@ fn footer(
     }
 }
 
+/// Where a message's reactions were drawn, for layout tests.
+pub fn reactions_rect_id(chat: &str, message: &str) -> egui::Id {
+    bubble_id(chat, message).with("pill-rect")
+}
+
 /// The message's reactions as one pill: its four most used emoji, with no
 /// counts. Clicking it lists who reacted with what.
 fn reactions(ui: &mut egui::Ui, view: &View<'_>, message: &Message, actions: &mut Vec<Action>) {
@@ -7609,6 +7825,7 @@ fn message_menu_labels(locale: crate::i18n::Locale) -> Vec<String> {
         gettext(locale, "Pin message"),
         gettext(locale, "Unpin message"),
         gettext(locale, "Select"),
+        gettext(locale, "Copy link"),
         gettext(locale, "Copy text"),
         gettext(locale, "Edit"),
         gettext(locale, "Delete"),
@@ -8186,6 +8403,19 @@ fn context_menu(
         }
         actions.push(Action::Edit(message.id.clone()));
     }
+    let context_link = ui
+        .ctx()
+        .data(|data| data.get_temp::<String>(context_link_id(ui.layer_id().id)));
+    if let Some(url) = context_link
+        && widgets::menu_item(
+            ui,
+            &palette,
+            Some(Icon::Copy),
+            &crate::i18n::gettext(view.locale, "Copy link"),
+        )
+    {
+        actions.push(Action::CopyText(url));
+    }
     let text = match &message.content {
         Content::Text { text, .. } | Content::Interactive { text, .. } => Some(text.clone()),
         Content::Image { caption, .. }
@@ -8413,6 +8643,45 @@ fn context_menu(
         widgets::menu_separator(ui, &palette);
     }
     delete_submenu(ui, view, message, can_revoke, actions);
+}
+
+/// Where a message menu's popup records the link that was right-clicked.
+fn context_link_id(popup: egui::Id) -> egui::Id {
+    popup.with("context-link")
+}
+
+/// Where the bubble currently being drawn records a right-clicked link.
+/// Cleared before each bubble draws its contents so nested bodies (album
+/// member captions, carousel cards) report to their enclosing bubble.
+fn right_clicked_link_id() -> egui::Id {
+    egui::Id::new("bubble-right-clicked-link")
+}
+
+/// The address copied by "Copy link". Phone links already have "Copy number";
+/// email links drop their `mailto:` scheme.
+fn copyable_link(url: &str) -> Option<&str> {
+    if url.len() >= 4 && url[..4].eq_ignore_ascii_case("tel:") {
+        None
+    } else if url.len() >= 7 && url[..7].eq_ignore_ascii_case("mailto:") {
+        Some(&url[7..])
+    } else {
+        Some(url)
+    }
+}
+
+/// Returns the link under `pos` inside laid-out message text at `origin`.
+fn link_at_pos(laid: &markup::Text, origin: egui::Pos2, pos: egui::Pos2) -> Option<&str> {
+    if laid.links.is_empty()
+        || !laid
+            .galley
+            .rows
+            .iter()
+            .any(|row| Rect::from_min_size(origin + row.pos.to_vec2(), row.row.size).contains(pos))
+    {
+        return None;
+    }
+    let cursor = laid.galley.cursor_from_pos(pos - origin);
+    laid.link_at(cursor.index.0)
 }
 
 fn mentions_of(view: &View<'_>, message: &Message) -> Vec<markup::Mention> {
@@ -8818,12 +9087,7 @@ fn content(
             pages,
         } => {
             let mut detail = Vec::new();
-            if let Some(pages) = pages {
-                detail.push(format!(
-                    "{pages} page{}",
-                    if *pages == 1 { "" } else { "s" }
-                ));
-            }
+            detail.extend(page_count(view.locale, *pages));
             detail.push(crate::util::bytes(media.size));
             attachment(
                 ui,
@@ -9689,6 +9953,15 @@ pub fn album_tile_id(chat: &str, message: &str) -> egui::Id {
     bubble_id(chat, message).with("album-tile")
 }
 
+/// This frame's tiles of the album drawn in the bubble `bubble`, each with
+/// its member's id.
+fn album_tiles_id(bubble: egui::Id) -> egui::Id {
+    bubble.with("album-tiles")
+}
+
+/// How far a member's reactions sit inside its album tile's corner.
+const TILE_REACTION_INSET: f32 = 6.0;
+
 /// A carousel uses a short image preview; opening it shows the full picture.
 fn carousel_picture(
     ui: &mut egui::Ui,
@@ -9754,11 +10027,11 @@ fn carousel_picture(
                     .paint_at(ui, rect);
             } else if media.path.is_some() {
                 theme::paint_icon(ui, Icon::CircleAlert, rect, 24.0, view.palette.danger);
-                ui.painter().text(
-                    rect.center() + vec2(0.0, 24.0),
-                    Align2::CENTER_CENTER,
+                paint_tile_notice(
+                    ui,
+                    rect,
+                    rect.center().y + 24.0,
                     "Could not display this picture. Click to open it.",
-                    theme::regular(theme::TEXT_CAPTION),
                     view.palette.secondary,
                 );
             }
@@ -9771,11 +10044,11 @@ fn carousel_picture(
                 MediaState::Downloading => theme::paint_spinner(ui, disc, 20.0, Color32::WHITE),
                 MediaState::Failed(_) => {
                     theme::paint_icon(ui, Icon::CircleAlert, disc, 20.0, Color32::WHITE);
-                    ui.painter().text(
-                        rect.center() + vec2(0.0, 34.0),
-                        Align2::CENTER_CENTER,
-                        "Download failed. Click to retry.",
-                        theme::regular(theme::TEXT_CAPTION),
+                    paint_tile_notice(
+                        ui,
+                        rect,
+                        rect.center().y + 34.0,
+                        crate::i18n::gettext(view.locale, "Download failed. Click to retry."),
                         Color32::WHITE,
                     );
                 }
@@ -10277,27 +10550,38 @@ fn rich_body(
                 });
         }
     }
-    if !laid.links.is_empty()
-        && let Some(pos) = response.hover_pos()
-        && laid
-            .galley
-            .rows
-            .iter()
-            .any(|row| Rect::from_min_size(origin + row.pos.to_vec2(), row.row.size).contains(pos))
+    if let Some(pos) = response.hover_pos()
+        && let Some(url) = link_at_pos(&laid, origin, pos)
     {
-        let cursor = laid.galley.cursor_from_pos(pos - origin);
-        if let Some(url) = laid.link_at(cursor.index.0) {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            if !url.starts_with("tel:") && response.clicked() {
-                actions.push(Action::OpenUrl(url.to_owned()));
-            }
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        if !url.starts_with("tel:") && response.clicked() {
+            actions.push(Action::OpenUrl(url.to_owned()));
         }
+    }
+    if ui.input(|input| input.pointer.secondary_clicked())
+        && let Some(pos) = ui.input(|input| input.pointer.interact_pos())
+        && ui.clip_rect().contains(pos)
+        && let Some(url) = link_at_pos(&laid, origin, pos).and_then(copyable_link)
+    {
+        ui.ctx().data_mut(|data| {
+            data.insert_temp(right_clicked_link_id(), url.to_owned());
+        });
     }
     inline.map(|reserve| {
         Rect::from_min_max(
             pos2(rect.right() - reserve, rect.bottom() - 15.0),
             rect.right_bottom(),
         )
+    })
+}
+
+/// A document's page count as its bubble and the media panel show it. Files
+/// without pages, such as archives, arrive from some phones with a count of 0
+/// and show none, as on the phone.
+pub(super) fn page_count(locale: crate::i18n::Locale, pages: Option<u32>) -> Option<String> {
+    pages.filter(|&pages| pages > 0).map(|pages| {
+        crate::i18n::ngettext(locale, "{} page", "{} pages", pages)
+            .replace("{}", &pages.to_string())
     })
 }
 
@@ -10337,6 +10621,16 @@ fn preview_card(
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     if response.clicked() {
         actions.push(Action::OpenUrl(preview.url.clone()));
+    }
+    if ui.input(|input| input.pointer.secondary_clicked())
+        && let Some(pos) = ui.input(|input| input.pointer.interact_pos())
+        && ui.clip_rect().contains(pos)
+        && response.rect.contains(pos)
+        && let Some(url) = copyable_link(&preview.url)
+    {
+        ui.ctx().data_mut(|data| {
+            data.insert_temp(right_clicked_link_id(), url.to_owned());
+        });
     }
 }
 
@@ -10477,6 +10771,61 @@ fn location_card(
             actions.push(Action::OpenUrl(crate::geo::map_url(spot)));
         }
     });
+}
+
+/// Paints a picture over `rect` as a photo fills its tile: scaled to cover
+/// it and cut to the middle, never stretched to another shape. A video's
+/// poster can have another shape than the video it stands for (#1191).
+/// Until the picture has loaded and its shape is known, nothing is painted.
+fn paint_cover(ui: &egui::Ui, uri: String, rect: Rect, radius: f32) {
+    let image = egui::Image::new(uri);
+    let Ok(egui::load::TexturePoll::Ready { texture }) = image.load_for_size(ui.ctx(), rect.size())
+    else {
+        return;
+    };
+    image
+        .uv(wallpaper::cover_uv(texture.size, rect.size()))
+        .fit_to_exact_size(rect.size())
+        .corner_radius(radius)
+        .paint_at(ui, rect);
+}
+
+/// Where a tile's notice is laid out: centred, wrapped to the tile less a
+/// margin on each side, so a narrow picture keeps it inside (#1191).
+fn tile_notice(
+    ui: &egui::Ui,
+    rect: Rect,
+    text: impl Into<String>,
+    color: Color32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple(
+        text.into(),
+        theme::regular(theme::TEXT_CAPTION),
+        color,
+        (rect.width() - 2.0 * TILE_NOTICE_MARGIN).max(1.0),
+    );
+    job.halign = Align::Center;
+    ui.painter().layout_job(job)
+}
+
+/// The room a tile's notice keeps from each side of its tile.
+const TILE_NOTICE_MARGIN: f32 = 8.0;
+
+/// Paints a tile's notice with its first line centred on `line_middle`.
+fn paint_tile_notice(
+    ui: &egui::Ui,
+    rect: Rect,
+    line_middle: f32,
+    text: impl Into<String>,
+    color: Color32,
+) {
+    let galley = tile_notice(ui, rect, text, color);
+    let first = galley.rows.first().map_or(0.0, |row| row.height());
+    ui.painter().galley(
+        pos2(rect.center().x, line_middle - first / 2.0),
+        galley,
+        color,
+    );
 }
 
 pub(crate) fn thumbnail_uri(ctx: &egui::Context, chat: &str, id: &str, bytes: &[u8]) -> String {
@@ -10765,11 +11114,11 @@ fn picture(
                 if ui.is_rect_visible(rect) {
                     ui.painter().rect_filled(rect, radius, palette.surface);
                     theme::paint_icon(ui, Icon::CircleAlert, rect, 24.0, palette.danger);
-                    ui.painter().text(
-                        rect.center() + vec2(0.0, 24.0),
-                        Align2::CENTER_CENTER,
+                    paint_tile_notice(
+                        ui,
+                        rect,
+                        rect.center().y + 24.0,
                         "Could not display this picture. Click to open it.",
-                        theme::regular(theme::TEXT_CAPTION),
                         palette.secondary,
                     );
                 }
@@ -10790,10 +11139,7 @@ fn picture(
             .map(|bytes| thumbnail_uri(ui.ctx(), &message.chat, &message.id, bytes));
         match thumbnail {
             Some(uri) => {
-                egui::Image::new(uri)
-                    .fit_to_exact_size(size)
-                    .corner_radius(radius)
-                    .paint_at(ui, rect);
+                paint_cover(ui, uri, rect, radius);
                 ui.painter()
                     .rect_filled(rect, radius, Color32::from_black_alpha(60));
             }
@@ -10816,11 +11162,11 @@ fn picture(
                 ui.painter()
                     .circle_filled(disc.center(), 22.0, Color32::from_black_alpha(120));
                 theme::paint_icon(ui, Icon::CircleAlert, disc, 22.0, palette.danger);
-                ui.painter().text(
-                    rect.center() + vec2(0.0, 34.0),
-                    Align2::CENTER_CENTER,
-                    "Download failed. Click to retry.",
-                    theme::regular(theme::TEXT_CAPTION),
+                paint_tile_notice(
+                    ui,
+                    rect,
+                    rect.center().y + 34.0,
+                    crate::i18n::gettext(view.locale, "Download failed. Click to retry."),
                     Color32::WHITE,
                 );
             }
@@ -11070,10 +11416,7 @@ fn video(
                 (Some(thumbnail), _) => {
                     // Registering the poster decodes it, so it waits for the row to show.
                     let uri = thumbnail_uri(ui.ctx(), &message.chat, &message.id, thumbnail);
-                    egui::Image::new(uri)
-                        .fit_to_exact_size(size)
-                        .corner_radius(radius)
-                        .paint_at(ui, rect);
+                    paint_cover(ui, uri, rect, radius);
                 }
                 (None, Some(path)) => {
                     ui.painter().rect_filled(rect, radius, Color32::BLACK);
@@ -11983,6 +12326,9 @@ fn voice_player(
     };
     // Force left-to-right layout at the player's width inside own bubbles.
     let mut duration = None;
+    // The play button, waveform and speed chip, which keep their clicks
+    // while messages are being selected (#1054).
+    let mut controls = Rect::NOTHING;
     let row = ui.allocate_ui_with_layout(
         vec2(width.max(0.0), button),
         Layout::left_to_right(Align::Center),
@@ -12037,6 +12383,7 @@ fn voice_player(
                                 tooltip,
                             )
                         };
+                        controls = controls.union(played.rect);
                         if played.clicked() {
                             actions.push(Action::PlayVoice {
                                 message: message.id.clone(),
@@ -12048,6 +12395,12 @@ fn voice_player(
             }
             let mut wave_middle = None;
             ui.vertical(|ui| {
+                // The waveform's column may be narrower than the row: an audio
+                // file keeps room for its music badge on the right. A failure
+                // notice as wide as the row would otherwise push the bubble
+                // past its settled card width, out to the right, and the whole
+                // transcript with it.
+                ui.set_width(wave_width.max(0.0));
                 ui.spacing_mut().item_spacing.y = 2.0;
                 let sense = if media.path.is_some() {
                     Sense::click_and_drag()
@@ -12152,6 +12505,7 @@ fn voice_player(
                     );
                 }
                 if let Some(path) = &media.path {
+                    controls = controls.union(rect);
                     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
                     if response.dragged() {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
@@ -12238,6 +12592,7 @@ fn voice_player(
                 ui.ctx().data_mut(|data| {
                     data.insert_temp(speed_chip_id(&view.chat.id, &message.id), response.rect);
                 });
+                controls = controls.union(response.rect);
                 if response.clicked() {
                     actions.push(speed_action(
                         view.chat,
@@ -12260,6 +12615,16 @@ fn voice_player(
             data.insert_temp(card, row.response.rect);
         });
     }
+    // Only this frame's rect: one left from an earlier frame, before the row
+    // scrolled or the controls went, would keep its clicks from the row.
+    let controls_id = player_controls_id(&view.chat.id, &message.id);
+    ui.ctx().data_mut(|data| {
+        if controls.is_positive() {
+            data.insert_temp(controls_id, controls);
+        } else {
+            data.remove::<Rect>(controls_id);
+        }
+    });
     let auto = media.path.is_none()
         && matches!(media.state, MediaState::Idle)
         && auto_download_allowed(media, AutoDownloadKind::Audio, view.auto_download);
@@ -14432,6 +14797,15 @@ END:VCARD"
     }
 
     #[test]
+    fn documents_without_pages_show_no_page_count() {
+        let locale = crate::i18n::Locale::English;
+        assert_eq!(page_count(locale, Some(0)), None, "an archive has no pages");
+        assert_eq!(page_count(locale, None), None);
+        assert_eq!(page_count(locale, Some(1)).as_deref(), Some("1 page"));
+        assert_eq!(page_count(locale, Some(12)).as_deref(), Some("12 pages"));
+    }
+
+    #[test]
     fn only_the_newest_message_after_a_pause_says_its_time_below() {
         // A line above the first message loaded, and after a long pause.
         assert!(time_line_above(None, 1_000));
@@ -14604,15 +14978,25 @@ END:VCARD"
         }
     }
 
-    /// The typing dots animate at the display's rate, not a fixed timer.
+    /// The typing dots animate at a fixed rate, not every frame of a
+    /// high-refresh display (#1149).
     #[test]
-    fn typing_dots_repaint_every_frame() {
-        let ctx = egui::Context::default();
+    fn typing_dots_repaint_at_a_fixed_rate() {
+        let ctx = crate::motion::tests::reading(false);
         let palette = crate::theme::Palette::dark();
-        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| typing_dots(ui, &palette));
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                predicted_dt: 1.0 / 144.0,
+                ..Default::default()
+            },
+            |ui| typing_dots(ui, &palette),
+        );
         output.textures_delta.clear();
         let delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
-        assert_eq!(delay, std::time::Duration::ZERO);
+        assert!(
+            delay.abs_diff(crate::motion::LOOP_FRAME) < std::time::Duration::from_millis(1),
+            "{delay:?}"
+        );
     }
 
     /// With a screen reader attached the dots ask for a frame a step later,
@@ -14647,7 +15031,11 @@ END:VCARD"
             let time = 5.0 + f64::from(step) * 0.1;
             let (plain_delay, plain) = draw(false, time);
             let (stepped_delay, stepped) = draw(true, time);
-            assert_eq!(plain_delay, std::time::Duration::ZERO);
+            assert!(
+                plain_delay.abs_diff(crate::motion::LOOP_FRAME)
+                    < std::time::Duration::from_millis(1),
+                "{plain_delay:?}"
+            );
             assert!(
                 stepped_delay > std::time::Duration::from_millis(75)
                     && stepped_delay <= crate::motion::STEP,
@@ -14671,6 +15059,18 @@ END:VCARD"
         assert_eq!(standalone_trigger("hello @", 7, '@'), Some(6));
         assert_eq!(standalone_trigger("19:30", 3, ':'), None);
         assert_eq!(standalone_trigger("mail@example.com", 5, '@'), None);
+    }
+
+    #[test]
+    fn keys_scroll_the_mention_list_to_the_chosen_member() {
+        // Up from the first of eight members wraps to the last, below the
+        // five rows in view.
+        assert_eq!(reveal_row(7, 5, 38.0, 0.0), 3.0 * 38.0);
+        // Down from the last wraps to the first, above them.
+        assert_eq!(reveal_row(0, 5, 38.0, 3.0 * 38.0), 0.0);
+        // A row already in view leaves the list where it is.
+        assert_eq!(reveal_row(4, 5, 38.0, 2.0 * 38.0), 2.0 * 38.0);
+        assert_eq!(reveal_row(2, 5, 38.0, 0.0), 0.0);
     }
 
     #[test]
@@ -15222,6 +15622,544 @@ mod reaction_tests {
         output.textures_delta.clear();
     }
 
+    /// #947: a capital's ink sits in the middle of a one-line bubble, to
+    /// half a point. With 6 above and 5 below it sat a point low.
+    #[test]
+    fn a_capital_is_centred_in_a_text_bubble() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut msg = with_reactions(Vec::new());
+        msg.content = Content::text("H");
+        let margin = bubble_margin(&Palette::dark(), &msg, false);
+        let mut job = egui::text::LayoutJob::default();
+        job.append(
+            "H",
+            0.0,
+            egui::TextFormat::simple(theme::regular(BODY_SIZE), Color32::WHITE),
+        );
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let galley = ui.painter().layout_job(job.clone());
+            let ink = margin.top as f32 + widgets::cap_middle(&galley).expect("H has ink");
+            let bubble = (margin.top + margin.bottom) as f32 / 2.0 + galley.rect.height() / 2.0;
+            assert!(
+                (ink - bubble).abs() <= 0.5,
+                "the ink centres at {ink}, the bubble at {bubble}"
+            );
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn right_clicking_a_link_in_a_message_offers_copy_link() {
+        let message = |content| Message {
+            content,
+            ..crate::archive::tests::message("1@s.whatsapp.net", "m1", 0, false)
+        };
+        let run_bubble = |ctx: &egui::Context,
+                          msg: &Message,
+                          events: Vec<egui::Event>|
+         -> (egui::FullOutput, Vec<Action>) {
+                let mut actions = Vec::new();
+                let mut output = None;
+                with_still_view(|view| {
+                    let mut out = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(Rect::from_min_size(
+                                egui::Pos2::ZERO,
+                                vec2(600.0, 400.0),
+                            )),
+                            events,
+                            ..Default::default()
+                        },
+                        |ui| {
+                            bubble(
+                                ui,
+                                view,
+                                msg,
+                                None,
+                                RunPlace {
+                                    show_sender: false,
+                                    show_avatar: false,
+                                    tailed: false,
+                                    first_in_run: false,
+                                    last_in_run: false,
+                                    last_outgoing: false,
+                                    shows_time: false,
+                                },
+                                true,
+                                &mut actions,
+                            );
+                        },
+                    );
+                    out.textures_delta.clear();
+                    output = Some(out);
+                });
+                (output.unwrap(), actions)
+            };
+
+        fn menu_button_rect(output: &egui::FullOutput, label: &str) -> Option<Rect> {
+            let tree = output.platform_output.accesskit_update.as_ref()?;
+            tree.nodes.iter().find_map(|(_, node)| {
+                if node.label() == Some(label) {
+                    let b = node.bounds()?;
+                    Some(Rect::from_min_max(
+                        pos2(b.x0 as f32, b.y0 as f32),
+                        pos2(b.x1 as f32, b.y1 as f32),
+                    ))
+                } else {
+                    None
+                }
+            })
+        }
+
+        fn click_events(pos: egui::Pos2, button: egui::PointerButton) -> Vec<egui::Event> {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        }
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        crate::theme::install(&ctx);
+
+        let text = "See https://example.com/docs and https://rust-lang.org today";
+        let msg = message(Content::text(text));
+
+        // Initial layout pass so body rect and link positions exist.
+        run_bubble(&ctx, &msg, Vec::new());
+        let body = ctx
+            .data(|data| data.get_temp::<Rect>(bubble_id("1@s.whatsapp.net", &msg.id).with("body")))
+            .expect("body rect");
+        let mid_y = body.center().y;
+        let laid = {
+            let mut result = None;
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(600.0, 400.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    let style = markup::Style {
+                        size: BODY_SIZE,
+                        color: Color32::WHITE,
+                        secondary: Color32::GRAY,
+                        link: Color32::LIGHT_BLUE,
+                        mention: Color32::GREEN,
+                    };
+                    result = Some(markup::layout(ui, text, &[], &style, body.width() + 2.0));
+                },
+            );
+            result.unwrap()
+        };
+        let point_for = |target: Option<&str>| {
+            (0..=(body.width() as i32))
+                .map(|dx| pos2(body.left() + dx as f32, mid_y))
+                .find(|&p| link_at_pos(&laid, body.min, p) == target)
+                .unwrap_or_else(|| panic!("no point found for {target:?}"))
+        };
+        let plain_pos = point_for(None);
+        let first_link_pos = point_for(Some("https://example.com/docs"));
+        let second_link_pos = point_for(Some("https://rust-lang.org"));
+
+        let open_menu_at = |msg: &Message, pos: egui::Pos2| {
+            run_bubble(&ctx, msg, click_events(pos, egui::PointerButton::Secondary));
+            run_bubble(&ctx, msg, Vec::new()).0
+        };
+
+        let click_menu_item = |msg: &Message, pos: egui::Pos2| {
+            let (_, actions) =
+                run_bubble(&ctx, msg, click_events(pos, egui::PointerButton::Primary));
+            // Let the closed popup's layer clear before the next right-click.
+            run_bubble(&ctx, msg, Vec::new());
+            actions
+        };
+
+        // 1. Right-click first link -> "Copy link" appears and copies only the first URL.
+        let out = open_menu_at(&msg, first_link_pos);
+        let copy_link_rect = menu_button_rect(&out, "Copy link")
+            .expect("Copy link should appear when right-clicking a link");
+        let actions = click_menu_item(&msg, copy_link_rect.center());
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                Action::CopyText(copied) if copied == "https://example.com/docs"
+            )),
+            "expected CopyText for first link, got {actions:?}"
+        );
+
+        // 2. Right-click second link -> copies only the second URL.
+        let out = open_menu_at(&msg, second_link_pos);
+        let copy_link_rect =
+            menu_button_rect(&out, "Copy link").expect("Copy link should appear for second link");
+        let actions = click_menu_item(&msg, copy_link_rect.center());
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                Action::CopyText(copied) if copied == "https://rust-lang.org"
+            )),
+            "expected CopyText for second link, got {actions:?}"
+        );
+
+        // 3. Right-click surrounding plain text -> "Copy link" must NOT appear.
+        let out = open_menu_at(&msg, plain_pos);
+        assert!(
+            menu_button_rect(&out, "Copy text").is_some(),
+            "Copy text should still appear on plain text"
+        );
+        assert!(
+            menu_button_rect(&out, "Copy link").is_none(),
+            "Copy link must not appear when right-clicking plain text"
+        );
+
+        // 4. Right-click a link preview card -> "Copy link" copies preview.url.
+        // Use a fresh context so the menu still open from step 3 does not cover the card.
+        let preview_ctx = egui::Context::default();
+        preview_ctx.enable_accesskit();
+        crate::theme::install(&preview_ctx);
+        let preview_msg = message(Content::Text {
+            text: "Read this article".to_owned(),
+            preview: Some(LinkPreview {
+                url: "https://example.com/article".to_owned(),
+                title: Some("Example Article".to_owned()),
+                description: Some("Summary".to_owned()),
+            }),
+        });
+        run_bubble(&preview_ctx, &preview_msg, Vec::new());
+        let preview_rect = preview_ctx
+            .data(|data| {
+                data.get_temp::<Rect>(
+                    bubble_id("1@s.whatsapp.net", &preview_msg.id).with("preview"),
+                )
+            })
+            .expect("preview rect");
+        run_bubble(
+            &preview_ctx,
+            &preview_msg,
+            click_events(preview_rect.center(), egui::PointerButton::Secondary),
+        );
+        let (out, _) = run_bubble(&preview_ctx, &preview_msg, Vec::new());
+        let copy_link_rect = menu_button_rect(&out, "Copy link")
+            .expect("Copy link should appear when right-clicking a preview card");
+        let (_, actions) = run_bubble(
+            &preview_ctx,
+            &preview_msg,
+            click_events(copy_link_rect.center(), egui::PointerButton::Primary),
+        );
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                Action::CopyText(copied) if copied == "https://example.com/article"
+            )),
+            "expected CopyText for preview link, got {actions:?}"
+        );
+    }
+
+    #[test]
+    fn copyable_link_handles_web_email_and_phone_urls() {
+        assert_eq!(
+            copyable_link("https://example.com/path"),
+            Some("https://example.com/path")
+        );
+        assert_eq!(
+            copyable_link("mailto:hello@example.com"),
+            Some("hello@example.com")
+        );
+        assert_eq!(
+            copyable_link("MAILTO:hello@example.com"),
+            Some("hello@example.com")
+        );
+        assert_eq!(copyable_link("tel:+15550109999"), None);
+    }
+
+    #[test]
+    fn right_clicking_a_link_in_album_caption_and_carousel_card_offers_copy_link() {
+        let message = |content| Message {
+            content,
+            ..crate::archive::tests::message("1@s.whatsapp.net", "m1", 0, false)
+        };
+        fn menu_button_rect(output: &egui::FullOutput, label: &str) -> Option<Rect> {
+            let tree = output.platform_output.accesskit_update.as_ref()?;
+            tree.nodes.iter().find_map(|(_, node)| {
+                if node.label() == Some(label) {
+                    let b = node.bounds()?;
+                    Some(Rect::from_min_max(
+                        pos2(b.x0 as f32, b.y0 as f32),
+                        pos2(b.x1 as f32, b.y1 as f32),
+                    ))
+                } else {
+                    None
+                }
+            })
+        }
+
+        fn click_events(pos: egui::Pos2, button: egui::PointerButton) -> Vec<egui::Event> {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        }
+
+        fn link_point(ctx: &egui::Context, body: Rect, text: &str, target: &str) -> egui::Pos2 {
+            let mut laid = None;
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(600.0, 500.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    let style = markup::Style {
+                        size: BODY_SIZE,
+                        color: Color32::WHITE,
+                        secondary: Color32::GRAY,
+                        link: Color32::LIGHT_BLUE,
+                        mention: Color32::GREEN,
+                    };
+                    laid = Some(markup::layout(ui, text, &[], &style, body.width() + 2.0));
+                },
+            );
+            let laid = laid.unwrap();
+            let mid_y = body.center().y;
+            (0..=(body.width() as i32))
+                .map(|dx| pos2(body.left() + dx as f32, mid_y))
+                .find(|&p| link_at_pos(&laid, body.min, p) == Some(target))
+                .unwrap_or_else(|| panic!("no point found for {target:?}"))
+        }
+
+        // 1. Non-first album member caption with a link.
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        crate::theme::install(&ctx);
+        let caption_text = "See https://example.com/album";
+        let first = Message {
+            id: "alb-1".into(),
+            ..message(Content::Image {
+                media: media(Some(400), Some(300)),
+                caption: None,
+                motion: None,
+            })
+        };
+        let second = Message {
+            id: "alb-2".into(),
+            ..message(Content::Image {
+                media: media(Some(400), Some(300)),
+                caption: Some(caption_text.into()),
+                motion: None,
+            })
+        };
+        let members = [first, second];
+        let run_album = |events: Vec<egui::Event>| {
+            let mut actions = Vec::new();
+            let mut output = None;
+            with_still_view(|view| {
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            vec2(600.0, 500.0),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        bubble(
+                            ui,
+                            view,
+                            &members[0],
+                            Some(&members),
+                            RunPlace {
+                                show_sender: false,
+                                show_avatar: false,
+                                tailed: false,
+                                first_in_run: false,
+                                last_in_run: false,
+                                last_outgoing: false,
+                                shows_time: false,
+                            },
+                            true,
+                            &mut actions,
+                        );
+                    },
+                );
+                out.textures_delta.clear();
+                output = Some(out);
+            });
+            (output.unwrap(), actions)
+        };
+        run_album(Vec::new());
+        let body = ctx
+            .data(|data| data.get_temp::<Rect>(bubble_id("1@s.whatsapp.net", "alb-2").with("body")))
+            .expect("second album member caption rect");
+        let link_pos = link_point(&ctx, body, caption_text, "https://example.com/album");
+        run_album(click_events(link_pos, egui::PointerButton::Secondary));
+        let (out, _) = run_album(Vec::new());
+        let copy_link_rect = menu_button_rect(&out, "Copy link")
+            .expect("Copy link should appear for a non-first album member caption");
+        let (_, actions) = run_album(click_events(
+            copy_link_rect.center(),
+            egui::PointerButton::Primary,
+        ));
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                Action::CopyText(copied) if copied == "https://example.com/album"
+            )),
+            "expected CopyText for album caption link, got {actions:?}"
+        );
+
+        // 2. Multi-card carousel: visible card link offers Copy link, while
+        // clipped text from the next card extending into the bubble margin does not.
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        crate::theme::install(&ctx);
+        let card_text = "Visit https://example.com/card";
+        let clipped_text = "https://example.com/clipped-card";
+        let carousel_msg = Message {
+            id: "car-parent".into(),
+            ..message(Content::Interactive {
+                text: String::new(),
+                card: Some(Box::new(crate::model::InteractiveCard {
+                    body: String::new(),
+                    buttons: Vec::new(),
+                    image: None,
+                    needs_phone: false,
+                    carousel: vec![
+                        crate::model::InteractiveCard {
+                            body: card_text.into(),
+                            buttons: Vec::new(),
+                            image: None,
+                            needs_phone: false,
+                            carousel: Vec::new(),
+                            thumbnail: None,
+                        },
+                        crate::model::InteractiveCard {
+                            body: clipped_text.into(),
+                            buttons: Vec::new(),
+                            image: None,
+                            needs_phone: false,
+                            carousel: Vec::new(),
+                            thumbnail: None,
+                        },
+                    ],
+                    thumbnail: None,
+                })),
+            })
+        };
+        let run_carousel = |events: Vec<egui::Event>| {
+            let mut actions = Vec::new();
+            let mut output = None;
+            let mut bubble_rect = Rect::NOTHING;
+            with_still_view(|view| {
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            vec2(600.0, 500.0),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        bubble(
+                            ui,
+                            view,
+                            &carousel_msg,
+                            None,
+                            RunPlace {
+                                show_sender: false,
+                                show_avatar: false,
+                                tailed: false,
+                                first_in_run: false,
+                                last_in_run: false,
+                                last_outgoing: false,
+                                shows_time: false,
+                            },
+                            true,
+                            &mut actions,
+                        );
+                        bubble_rect = ui.min_rect();
+                    },
+                );
+                out.textures_delta.clear();
+                output = Some(out);
+            });
+            (output.unwrap(), actions, bubble_rect)
+        };
+        let (_, _, bubble_rect) = run_carousel(Vec::new());
+        let card_body = ctx
+            .data(|data| {
+                data.get_temp::<Rect>(
+                    bubble_id("1@s.whatsapp.net", "car-parent-card-0").with("body"),
+                )
+            })
+            .expect("carousel card 0 body rect");
+        let card_link_pos = link_point(&ctx, card_body, card_text, "https://example.com/card");
+        run_carousel(click_events(card_link_pos, egui::PointerButton::Secondary));
+        let (out, _, _) = run_carousel(Vec::new());
+        let copy_link_rect = menu_button_rect(&out, "Copy link")
+            .expect("Copy link should appear for a visible carousel card link");
+        let (_, actions, _) = run_carousel(click_events(
+            copy_link_rect.center(),
+            egui::PointerButton::Primary,
+        ));
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                Action::CopyText(copied) if copied == "https://example.com/card"
+            )),
+            "expected CopyText for carousel card link, got {actions:?}"
+        );
+        // Settle frame after menu closes.
+        run_carousel(Vec::new());
+
+        // Right-click in the bubble's right margin where card 1's link is laid
+        // out beyond the horizontal ScrollArea's clip rect.
+        let clipped_body = ctx
+            .data(|data| {
+                data.get_temp::<Rect>(
+                    bubble_id("1@s.whatsapp.net", "car-parent-card-1").with("body"),
+                )
+            })
+            .expect("carousel card 1 body rect");
+        let clipped_pos = pos2(bubble_rect.right() - 3.0, clipped_body.center().y);
+        assert!(
+            clipped_body.contains(clipped_pos),
+            "expected clipped point {clipped_pos:?} inside card 1 body {clipped_body:?}"
+        );
+        run_carousel(click_events(clipped_pos, egui::PointerButton::Secondary));
+        let (out, _, _) = run_carousel(Vec::new());
+        assert!(
+            menu_button_rect(&out, "Copy text").is_some(),
+            "bubble context menu should open when right-clicking the bubble margin"
+        );
+        assert!(
+            menu_button_rect(&out, "Copy link").is_none(),
+            "clipped carousel link outside ScrollArea clip_rect must not offer Copy link"
+        );
+    }
+
     #[test]
     fn only_lone_pictures_stand_without_a_bubble_in_messages() {
         let photo = |caption: Option<&str>| Message {
@@ -15473,14 +16411,15 @@ mod reaction_tests {
             assert!(measured.contains(label), "menu width leaves out {label}");
         }
         // The fixtures reach every entry a list row's menu can show. A private
-        // reply starts from the group on screen, so only the chat offers it.
+        // reply starts from the group on screen, and Copy link only appears
+        // when right-clicking a link inside a chat bubble.
         // Delete's choices are its submenu's, which sizes itself.
         let undrawn: Vec<&str> = measured
             .iter()
             .map(String::as_str)
             .filter(|label| !labels.iter().any(|drawn| drawn == label))
             .collect();
-        assert_eq!(undrawn, ["Reply privately"]);
+        assert_eq!(undrawn, ["Reply privately", "Copy link"]);
         // Hover texts are not in the accessibility tree.
         labels.extend(["React with any emoji".into(), "Remove your reaction".into()]);
         labels.sort();

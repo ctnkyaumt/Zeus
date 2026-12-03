@@ -451,6 +451,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 preview.path()
             }
             .map(Path::to_path_buf);
+            // The picture on screen, and the part of the stage a click beside
+            // it closes the viewer from.
             let drawn = if clip {
                 video(
                     app,
@@ -463,6 +465,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     flight,
                     &mut actions,
                 )
+                .map(|drawn| (drawn, stage))
             } else {
                 still(
                     app,
@@ -478,11 +481,14 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     &mut actions,
                 )
             };
+            if let Some((drawn, field)) = drawn {
+                field_click(&mut body, field, drawn, &mut actions);
+            }
             if strip {
                 navigation_overlay(
                     ui,
                     stage,
-                    drawn.unwrap_or(stage),
+                    drawn.map_or(stage, |(drawn, _)| drawn),
                     &palette,
                     app.locale,
                     clip,
@@ -527,6 +533,56 @@ fn panes(window: Rect, strip: bool) -> (Rect, Rect, Rect) {
     (header, stage, strip_rect)
 }
 
+/// Closes the viewer on a click on the field the picture leaves uncovered:
+/// the pan area under it holds the whole stage, so the strip beside a picture
+/// would otherwise swallow the click. The controls laid over the picture are
+/// added after this, so they keep their own clicks. `field` is the stage less
+/// the scroll bars a zoomed picture shows, which keep theirs (#1268); the
+/// panels only take clicks, so a drag on them still pans the picture.
+fn field_click(ui: &mut egui::Ui, field: Rect, drawn: Rect, actions: &mut Vec<Action>) {
+    for (index, panel) in field_panels(field, drawn).into_iter().enumerate() {
+        if ui
+            .interact(
+                panel,
+                egui::Id::new(("image-preview-field", index)),
+                // Not a stop in the modal's Tab order.
+                Sense::CLICK,
+            )
+            .clicked()
+        {
+            actions.push(Action::CloseImagePreview);
+        }
+    }
+}
+
+/// The stage less the strips along its right and bottom edges where the
+/// scroll area draws a bar: one for each axis its content overflows.
+fn without_scroll_bars(
+    stage: Rect,
+    overflows: [bool; 2],
+    style: &egui::style::ScrollStyle,
+) -> Rect {
+    let bar = style.bar_width + style.bar_outer_margin;
+    let mut field = stage;
+    if overflows[0] {
+        field.max.y = (field.max.y - bar).max(field.min.y);
+    }
+    if overflows[1] {
+        field.max.x = (field.max.x - bar).max(field.min.x);
+    }
+    field
+}
+
+/// The four parts of the stage around the picture, empty where it covers them.
+fn field_panels(stage: Rect, drawn: Rect) -> [Rect; 4] {
+    let drawn = drawn.intersect(stage);
+    [
+        Rect::from_x_y_ranges(stage.x_range(), stage.min.y..=drawn.min.y),
+        Rect::from_x_y_ranges(stage.x_range(), drawn.max.y..=stage.max.y),
+        Rect::from_x_y_ranges(stage.min.x..=drawn.min.x, drawn.y_range()),
+        Rect::from_x_y_ranges(drawn.max.x..=stage.max.x, drawn.y_range()),
+    ]
+}
 /// Title, the actions that reach the message, and the zoom controls.
 fn header(
     app: &mut App,
@@ -1005,7 +1061,7 @@ fn still(
     stage: Rect,
     flight: Option<Flight>,
     actions: &mut Vec<Action>,
-) -> Option<Rect> {
+) -> Option<(Rect, Rect)> {
     let palette = app.palette;
     let canvas = stage.size();
     // An item whose attachment is not here yet is shown for what it is, with
@@ -1042,7 +1098,7 @@ fn still(
                     radius * (1.0 - progress).max(0.0),
                     egui::Color32::WHITE,
                 );
-                return Some(to);
+                return Some((to, stage));
             }
             let scroll_id = ui.make_persistent_id(egui::IdSalt::new("image-preview-scroll"));
             let trackpad = app.scrolling.from_trackpad();
@@ -1186,8 +1242,14 @@ fn still(
                     preview.fit();
                 }
             }
-            // The part of the picture the scroll area leaves on screen.
-            Some(picture.intersect(output.inner_rect))
+            // The part of the picture the scroll area leaves on screen, and the
+            // field around it that is not a scroll bar.
+            let overflows = [
+                output.content_size.x > output.inner_rect.width(),
+                output.content_size.y > output.inner_rect.height(),
+            ];
+            let field = without_scroll_bars(stage, overflows, &ui.spacing().scroll);
+            Some((picture.intersect(output.inner_rect), field))
         }
         Ok(egui::load::TexturePoll::Pending { .. }) => {
             theme::paint_spinner(ui, stage, 28.0, palette.accent);
@@ -2188,5 +2250,45 @@ mod tests {
         // because the row is wider than the strip.
         assert_eq!(pad(40), 0.0);
         assert!(row(40) > inner.width());
+    }
+    /// A zoomed picture's scroll bars keep their clicks: the field stops
+    /// short of the edge each overflowing axis draws its bar along.
+    #[test]
+    fn the_field_leaves_the_scroll_bars_their_clicks() {
+        let stage = Rect::from_min_size(pos2(0.0, 56.0), vec2(800.0, 400.0));
+        let style = egui::style::ScrollStyle::default();
+        let bar = style.bar_width + style.bar_outer_margin;
+        assert_eq!(without_scroll_bars(stage, [false, false], &style), stage);
+        let tall = without_scroll_bars(stage, [false, true], &style);
+        assert_eq!(tall.max, pos2(800.0 - bar, 456.0));
+        let wide = without_scroll_bars(stage, [true, false], &style);
+        assert_eq!(wide.max, pos2(800.0, 456.0 - bar));
+        assert_eq!(tall.min, stage.min);
+    }
+
+    /// The parts of the stage the picture leaves uncovered are the viewer's:
+    /// one click there closes it, and none of them covers the picture.
+    #[test]
+    fn the_field_beside_the_picture_takes_the_click_that_closes_it() {
+        let stage = Rect::from_min_size(pos2(0.0, 56.0), vec2(800.0, 400.0));
+        let picture = Rect::from_min_size(pos2(300.0, 156.0), vec2(200.0, 200.0));
+        let panels = field_panels(stage, picture);
+        for panel in panels {
+            assert_eq!(
+                panel.intersect(picture).area(),
+                0.0,
+                "{panel:?} covers the picture"
+            );
+            assert!(stage.contains_rect(panel), "{panel:?} leaves the stage");
+        }
+        let in_field = |pos: egui::Pos2| panels.iter().any(|panel| panel.contains(pos));
+        assert!(in_field(pos2(100.0, 200.0)), "the margin beside it");
+        assert!(!in_field(picture.center()), "the picture keeps its clicks");
+        // A picture as big as the stage leaves no field at all.
+        assert!(
+            field_panels(stage, stage)
+                .iter()
+                .all(|panel| panel.area() == 0.0)
+        );
     }
 }

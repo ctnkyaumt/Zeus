@@ -1143,6 +1143,12 @@ pub fn chat_row_id(chat: &str) -> egui::Id {
     egui::Id::new(("chat-row", chat))
 }
 
+/// Stable id of the menu `App::open_chat_menu` keeps open, for tests.
+#[cfg(any(test, feature = "demo"))]
+pub fn chat_menu_id(chat: &str) -> egui::Id {
+    egui::Id::new(("chat-menu", chat))
+}
+
 /// Stable filter-chip id used by interaction tests.
 pub fn filter_chip_id(filter: ChatFilter) -> egui::Id {
     egui::Id::new(("chat-filter", filter as u8))
@@ -1280,7 +1286,6 @@ fn starred_list(app: &mut App, ui: &mut egui::Ui) {
                     ui,
                     &palette,
                     &entry.message,
-                    entry.starred_at,
                     conversation::Marks { starred: true },
                     &mut actions,
                 );
@@ -1292,7 +1297,7 @@ fn starred_list(app: &mut App, ui: &mut egui::Ui) {
     app.actions.append(&mut actions);
 }
 
-/// One starred message: where it is, when it was starred, and the message's own
+/// One starred message: where it is, when it was sent, and the message's own
 /// words inside a bubble drawn from its side and fill. Clicking opens its chat
 /// at the message; right-clicking the bubble opens the chat's own menu.
 fn starred_row(
@@ -1300,7 +1305,6 @@ fn starred_row(
     ui: &mut egui::Ui,
     palette: &Palette,
     message: &Message,
-    marked_at: i64,
     marks: conversation::Marks,
     actions: &mut Vec<Action>,
 ) {
@@ -1350,7 +1354,8 @@ fn starred_row(
             palette.surface_hover.gamma_multiply(0.5),
         );
     }
-    let when = crate::util::moment_stamp(app.locale, marked_at);
+    // The message's own date, as the phone shows it, not the star's (#882).
+    let when = crate::util::moment_stamp(app.locale, message.timestamp);
     let name_line = widgets::line(
         ui,
         &name,
@@ -3005,19 +3010,21 @@ fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
                 icon.image(color, PREVIEW_ICON).paint_at(ui, icon_rect);
                 x += PREVIEW_ICON + PREVIEW_ICON_GAP;
             }
+            // The row runs the message's lines together, as WhatsApp and
+            // Telegram do, so a short first line reads on to an ellipsis
+            // instead of looking like the whole message.
+            let text =
+                crate::markup::plain(&app.resolve_mention_tokens(&last.full_in(app.locale)), &[]);
             let words = widgets::line(
                 ui,
-                &crate::markup::plain(
-                    &app.resolve_mention_tokens(&last.summary_in(app.locale)),
-                    &[],
-                ),
+                &text.split_whitespace().collect::<Vec<_>>().join(" "),
                 theme::regular(theme::TEXT_CONTROL),
                 preview_color,
                 (badge_right - x).max(0.0),
                 1,
             );
-            // The row shows one line: offer the whole message when that line
-            // was cut short or the message has more lines than it.
+            // Offer the whole message when the row cut it short or ran its
+            // lines together.
             if words.galley.elided || last.full.trim_end() != last.summary {
                 let area = Rect::from_min_max(
                     pos2(left, line_y - 4.0),
@@ -3069,8 +3076,9 @@ fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
     }
     swipe(app, ui, chat, rect, shapes);
     let menu_palette = palette;
-    // The favorite item is translated, so its width counts in the reader's
-    // language.
+    // Every row is measured in the reader's language, so the menu is as wide
+    // as its longest label there. Labels measured in English cut a longer
+    // translation short (#1162).
     let favorite_label = if chat.favorite {
         crate::i18n::gettext(app.locale, "Remove from favorites")
     } else {
@@ -3079,15 +3087,20 @@ fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
     let menu_width = widgets::menu_width(
         ui,
         &[
-            "Mark as read",
-            "Mark as unread",
-            "Pin to top",
+            &crate::i18n::gettext(app.locale, "Mark as read"),
+            &crate::i18n::gettext(app.locale, "Mark as unread"),
+            &crate::i18n::gettext(app.locale, "Pin to top"),
+            &crate::i18n::gettext(app.locale, "Unpin"),
             favorite_label.as_ref(),
-            "Unarchive",
+            &crate::i18n::gettext(app.locale, "Archive"),
+            &crate::i18n::gettext(app.locale, "Unarchive"),
             &crate::i18n::gettext(app.locale, "Leave group"),
             &crate::i18n::gettext(app.locale, "Leave channel"),
+            &crate::i18n::gettext(app.locale, "Unmute"),
+            &crate::i18n::gettext(app.locale, "Lock chat"),
+            &crate::i18n::gettext(app.locale, "Unlock chat"),
+            &crate::i18n::gettext(app.locale, "Info"),
             &crate::i18n::gettext(app.locale, "Delete chat"),
-            "Unlock chat",
         ],
         true,
     )
@@ -3096,7 +3109,7 @@ fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
         widgets::menu_width(
             ui,
             &[
-                "Mute",
+                &crate::i18n::gettext(app.locale, "Mute"),
                 &crate::i18n::gettext(app.locale, "More"),
                 &crate::i18n::gettext(app.locale, "Labels"),
             ],
@@ -3113,6 +3126,7 @@ fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
     #[cfg(any(test, feature = "demo"))]
     let popup = if app.open_chat_menu.as_deref() == Some(chat.id.as_str()) {
         popup
+            .id(chat_menu_id(&chat.id))
             .open_memory(Some(egui::SetOpenCommand::Bool(true)))
             .at_position(response.rect.left_top() + vec2(12.0, 8.0))
     } else {
@@ -3721,7 +3735,7 @@ fn more_menu(app: &mut App, ui: &mut egui::Ui, palette: &Palette, chat: &Chat) {
     // Wide enough for the longest of its rows, a submenu's chevron included.
     let rows = [
         crate::i18n::gettext(app.locale, "Notification sound"),
-        "Voice message speed".into(),
+        crate::i18n::gettext(app.locale, "Voice message speed"),
         crate::i18n::gettext(app.locale, "Copy number"),
         crate::i18n::gettext(app.locale, "Open beside"),
         crate::i18n::gettext(app.locale, "Pop out chat"),
@@ -3855,7 +3869,8 @@ fn voice_speed_menu(app: &mut App, ui: &mut egui::Ui, palette: &Palette, chat: &
     )
     .collect();
     let items: Vec<&str> = options.iter().map(|(_, label)| label.as_str()).collect();
-    widgets::submenu_inset(ui, palette, "Voice message speed", &items, |ui| {
+    let label = crate::i18n::gettext(app.locale, "Voice message speed");
+    widgets::submenu_inset(ui, palette, &label, &items, |ui| {
         for (speed, label) in &options {
             let speed = *speed;
             let checked = chat.voice_speed == speed;

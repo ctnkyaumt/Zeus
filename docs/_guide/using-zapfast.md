@@ -18,7 +18,8 @@ to make Enter add a line and send with Ctrl+Enter (Command+Enter on macOS).
 like WhatsApp, and a message of nothing but emoji shows large.
 Paste text with Ctrl+V (Command+V on macOS) or Shift+Insert, as in other
 Linux applications.
-Mentions in a group are written with `@`. Choose **all** to mention
+Mentions in a group are written with `@`. Suggestions ignore accents and
+case, so `@jose` offers José. Choose **all** to mention
 everyone when the group's member list is available: the message shows `@all`,
 highlighted like any other mention.
 Portuguese also accepts `@todos`, and each other language accepts its own
@@ -34,7 +35,9 @@ the oldest unread mention. The smiley opens emoji
 including the stickers used on the phone.
 
 Right-click a message to react with any emoji, edit it, copy its text, star or
-pin it, save its attachment, or delete it. The message darkens a little while
+pin it, save its attachment, or delete it. Right-click a web or email link
+inside a message, or its link preview card, and choose **Copy link** to copy
+just that address. The message darkens a little while
 its menu is open, so you can see which one the menu acts on. The reaction row
 has a **+** that opens the full emoji picker. Hover over a reaction to see who added it. When
 someone reacts to one of your messages, the chat moves to the top of the list.
@@ -45,7 +48,8 @@ edit, the message keeps its earlier text.
 you click its time or ticks, as on WhatsApp, or the **Delivered** or **Read**
 under it. Hover any message to see when it was sent.
 
-Forwarding opens a recipient picker. Select up to five writable chats, as on
+Forwarding opens a recipient picker. Its search finds chats by name or number,
+ignoring case and accents. Select up to five writable chats, as on
 WhatsApp; a message labelled as forwarded many times goes to one chat at a
 time. With one chat selected, **Forward** sends it straight away. With
 several, **Review recipients** lists them for you to confirm, and **Back**
@@ -114,9 +118,12 @@ deleted for you stay deleted.
 
 ## Selecting messages
 
-Choose **Select messages** in the chat's menu (the three dots at the top), or
-Ctrl-click (Command-click on macOS) a message. As in WhatsApp Web, every message then gets a check box on the left.
-Click anywhere on a message's row, its box included, to add or remove it.
+Choose **Select messages** in the chat's menu (the three dots at the top),
+**Select** in a message's menu, or Ctrl-click (Command-click on macOS) a
+message. As in WhatsApp Web, every message then gets a check box on the left.
+Click anywhere on a message's row, its box included, to add or remove it. A
+voice message's play button, waveform and speed button keep working, so you
+can listen before choosing.
 Shift-click adds every message up to the one you click, and a drag adds every
 message it passes, scrolling when you hold the pointer at the top or bottom
 edge. A drag that starts beside the bubbles, off the text, starts a selection
@@ -138,7 +145,7 @@ by sender, time, and a short summary.
 time. Stars made on your phone or another linked device show up here too, and
 the other way round. The title at the top of the chat list is a menu: choose **Starred** in it to open
 **Starred**, which lists every starred message, newest star first, with its
-chat's name and when it was starred. Text shows as written; a photo, video,
+chat's name and when it was sent. Text shows as written; a photo, video,
 document, or voice message shows the same label the chat list uses. Clicking a
 row opens the chat at that message, and right-clicking it offers the chat's own
 menu, including **Unstar**. Messages from locked chats stay out of the list.
@@ -185,7 +192,8 @@ if it is animated, with **Add to favorites** or **Remove from favorites** below
 it. Click the sticker or outside it, or press Escape, to close it.
 
 Type in the search field to find stickers by emoji (😂), by a word that names
-an emoji ("laugh", "duck"), or by pack name. Stickers carry the emojis they
+an emoji ("laugh", "duck"), or by pack name, ignoring case and accents (`cafe`
+finds Café). Stickers carry the emojis they
 express in their metadata, as WhatsApp's own stickers do.
 
 Under **+**, paste a `signal.art` link from
@@ -453,7 +461,7 @@ videos and interactive-card images run along the bottom: click one, press the
 Left and Right arrow keys, or hover over the picture and click the previous and
 next arrows at its sides to move between them. The header replies, reacts,
 forwards, saves or downloads, and shows the message in the chat. A click on the
-empty space around the picture, or Escape, closes the viewer. It also closes
+empty space around the picture, at any zoom, or Escape, closes the viewer. It also closes
 when its chat is removed, becomes locked outside the unlocked folder, or when
 you close the locked folder. **Save as…** in a downloaded attachment's
 right-click menu keeps a copy wherever you choose.
@@ -511,6 +519,8 @@ wake, and anything said before then is not recorded. Press Enter or the send
 button to send the recording, or Escape or
 the delete button to discard it. Zeus raises the volume of quiet recordings.
 Starting a reply before recording includes the quoted message.
+A voice message or audio file whose download fails says why in its player and
+retries when clicked, and the message keeps its width.
 
 ## Calls
 
@@ -660,9 +670,11 @@ a failed check can be retried. Add a name instead to save the contact.
 To make a group, open **New chat** and choose **New group**. Each contact gets a
 check box: search for a name, check the person, and search for the next; the
 people you pick appear above the list, and clicking one there takes them off
-again. Choose **Next**, type the group's name (WhatsApp allows up to 100
-characters), optionally choose **Add group photo** (cropped to a centred
-square, as the group details' photo is), and choose **Create**. You are the
+again; when they fill several rows, they scroll. Choose **Next**, type the
+group's name (WhatsApp allows up to 100 characters), optionally choose **Add
+group photo** (cropped to a centred square, as the group details' photo is),
+and choose **Create**. In a short window the form scrolls, and **Next**,
+**Create** and **Back** stay in view below it. You are the
 group's admin, and the new group opens straight away. Some people's privacy
 settings only let certain contacts add them to groups: when WhatsApp does not
 add someone, Zeus names them after the group is created, and you can send
@@ -671,7 +683,9 @@ contact list, and Escape closes the dialog.
 
 The search bar finds chats by name, number, or latest message; searches all
 messages stored on this computer; and finds contacts without an existing chat.
-Use `↑`/`↓` to select a matching chat and Enter to open it ready for typing.
+Names match as they do in **New chat**: each word you type can start a word of
+the name, in order, so `will shak` finds William Shakespeare. Case and accents in
+names do not matter: `angela` finds Ângela. Use `↑`/`↓` to select a matching chat and Enter to open it ready for typing.
 Click a message result to jump to it, or a contact to start a chat. Use
 `Alt+↑/↓`, or `Ctrl+Shift+[` and `Ctrl+Shift+]` as in WhatsApp, to switch chats
 without leaving the composer (Command instead of Ctrl on macOS), and
@@ -713,7 +727,8 @@ The chips under the search bar narrow the list to **Unread**, **Private**
 (one-to-one chats), **Favorites** (in your phone's order), or **Groups**.
 Followed channels have their own **Channels** chip. **Archived**, in the menu on the
 list's title, opens the archived chats in the list, and
-shows how many of them are unread. A chip with unread chats shows how many it
+shows how many of them are unread; with no chat open, Escape goes back to
+the chats. A chip with unread chats shows how many it
 has. Click the active chip again, or **All**, to see every chat. The
 filter applies only to this list: search and the archive still show everything.
 Zeus remembers the chip or label each account last showed and comes back
@@ -750,7 +765,8 @@ which lies over the right of the chat as a rounded card of its own. The chat
 underneath keeps its width, and the window does not grow. A narrow window
 shows it as a page over the chat. The card shows the picture, the number or
 the members (ten, with **Show
-all** and a search for a large group), and the chat's actions. When WhatsApp
+all** and a search for a large group), and the chat's actions. Links in a
+group's description open when clicked, as they do in messages. When WhatsApp
 lets you edit a group's info, rename it with the pencil beside its name and
 click its photo to change it. Clicking a `chat.whatsapp.com` invite link shows
 the group and joins it without leaving Zeus.

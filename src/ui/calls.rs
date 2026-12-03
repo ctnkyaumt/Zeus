@@ -349,6 +349,7 @@ fn history_row(app: &mut App, ui: &mut egui::Ui, row: &[Message], actions: &mut 
         label = format!("{label} ({})", row.len());
     }
     let summary = summary(&entry, locale);
+    let (kind, detail) = summary_parts(&entry, locale);
     let stamp = crate::util::chat_stamp(locale, message.timestamp);
     let spoken = format!("{label}, {summary}, {stamp}");
     response.widget_info(|| {
@@ -471,23 +472,74 @@ fn history_row(app: &mut App, ui: &mut egui::Ui, row: &[Message], actions: &mut 
             palette.accent
         },
     );
-    let detail = widgets::line(
+    paint_summary(
         ui,
-        &summary,
-        theme::regular(theme::TEXT_CONTROL),
-        palette.secondary,
+        &palette,
+        pos2(left + 21.0, rect.top() + 38.0),
         (right - left - 21.0).max(0.0),
-        1,
+        &summary,
+        &kind,
+        detail.as_deref(),
     );
-    detail.paint(ui, pos2(left + 21.0, rect.top() + 38.0), palette.secondary);
 }
 
 /// What a call was and how it went, on one line: "Video call · 12 min 34 s".
 fn summary(entry: &Entry, locale: Locale) -> String {
-    match entry.detail(locale) {
-        Some(detail) => format!("{} · {detail}", entry.title(locale)),
-        None => entry.title(locale),
+    let (title, detail) = summary_parts(entry, locale);
+    match detail {
+        Some(detail) => format!("{title} · {detail}"),
+        None => title,
     }
+}
+
+/// [`summary`] in its two pieces: the call's kind, and how it went after the
+/// separator, its length or outcome.
+fn summary_parts(entry: &Entry, locale: Locale) -> (String, Option<String>) {
+    (entry.title(locale), entry.detail(locale))
+}
+
+/// Draws a history row's summary at `at`, in `width`. A row too narrow for
+/// the whole line cuts the kind of call short and keeps what follows it whole:
+/// how long a call was is what its row is read for (#1162).
+fn paint_summary(
+    ui: &egui::Ui,
+    palette: &theme::Palette,
+    at: egui::Pos2,
+    width: f32,
+    summary: &str,
+    kind: &str,
+    detail: Option<&str>,
+) {
+    let font = theme::regular(theme::TEXT_CONTROL);
+    let measure = |text: &str| {
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), font.clone(), palette.secondary)
+            .size()
+            .x
+    };
+    let line =
+        |text: &str, width: f32| widgets::line(ui, text, font.clone(), palette.secondary, width, 1);
+    // Right-to-left text stays one line, laid out in its own order, and so
+    // does a row with no room for the kind but its ellipsis.
+    let split = detail.filter(|detail| {
+        !summary.chars().any(crate::bidi::is_strong_rtl)
+            && measure(summary) > width
+            && measure(&format!("· {detail}")) + measure(" ") + measure("…") <= width
+    });
+    let Some(detail) = split else {
+        line(summary, width).paint(ui, at, palette.secondary);
+        return;
+    };
+    let detail = line(&format!("· {detail}"), width);
+    let space = measure(" ");
+    let room = width - detail.galley.size().x - space;
+    let kind = line(kind, room);
+    kind.paint(ui, at, palette.secondary);
+    detail.paint(
+        ui,
+        pos2(at.x + kind.galley.size().x + space, at.y),
+        palette.secondary,
+    );
 }
 
 /// How many people the new-call list offers as frequently contacted.
@@ -980,6 +1032,87 @@ mod tests {
         }
     }
 
+    /// Every line one frame of the history drew, in a list `width` points
+    /// wide, each with the width it was drawn at. A galley keeps its whole
+    /// text when its end is cut off, so a line's width is what tells.
+    fn drawn_lines(app: &mut App, ctx: &egui::Context, width: f32) -> Vec<(String, f32)> {
+        fn texts(shape: &egui::Shape, out: &mut Vec<(String, f32)>) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    out.push((text.galley.text().to_owned(), text.galley.size().x));
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| texts(shape, out)),
+                _ => {}
+            }
+        }
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 600.0))),
+                ..Default::default()
+            },
+            |ui| list(app, ui),
+        );
+        output.textures_delta.clear();
+        let mut out = Vec::new();
+        for clipped in &output.shapes {
+            texts(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    /// How wide `text` is in a history row's font, laid out whole.
+    fn whole_width(ctx: &egui::Context, text: &str) -> f32 {
+        let mut width = 0.0;
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            width = ui
+                .painter()
+                .layout_no_wrap(
+                    text.to_owned(),
+                    crate::theme::regular(crate::theme::TEXT_CONTROL),
+                    egui::Color32::WHITE,
+                )
+                .size()
+                .x;
+        });
+        output.textures_delta.clear();
+        width
+    }
+
+    /// A row too narrow for its whole summary cuts the kind of call short and keeps how long the
+    /// call was whole (#1162).
+    #[test]
+    fn a_narrow_history_row_keeps_how_long_the_call_was() {
+        let (_directory, mut app, ctx) = calls_app();
+        let group = "120363000000000009@g.us";
+        let mut entry = call(group, "g", true, 60, CallStatus::Answered);
+        entry.content = Content::Call {
+            video: true,
+            status: CallStatus::Answered,
+            duration: 754,
+            group: true,
+        };
+        app.call_log.insert(0, entry);
+        frame(&mut app, &ctx, vec![]);
+        let drawn = drawn_lines(&mut app, &ctx, 270.0);
+        let drawn_width = |text: &str| {
+            drawn
+                .iter()
+                .find(|(drawn, _)| drawn == text)
+                .map(|(_, width)| *width)
+        };
+        let rest = "· 12 min 34 s";
+        let rest_width = drawn_width(rest).expect("the length is drawn");
+        assert!(
+            (rest_width - whole_width(&ctx, rest)).abs() < 0.5,
+            "the length is drawn whole, {rest_width} of {}: {drawn:?}",
+            whole_width(&ctx, rest)
+        );
+        let kind = drawn_width("Group video call").expect("the kind is drawn");
+        assert!(
+            kind < whole_width(&ctx, "Group video call") - 1.0,
+            "the kind of call gives way: {drawn:?}"
+        );
+    }
     #[test]
     fn the_states_a_reader_tells_apart_have_different_glyphs() {
         let glyphs = [

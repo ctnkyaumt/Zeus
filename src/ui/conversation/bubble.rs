@@ -530,10 +530,33 @@ pub(super) fn bubble_row(
                     actions,
                 ));
             }
-            // An album row carries every member's reactions, each set
-            // reacting to its own item.
+            // In an album each member's reactions sit on its own tile, as on
+            // the phone, so a reader can tell which photo they belong to
+            // (#1067); any without a tile drawn keep the row under the
+            // bubble.
             let members = album.unwrap_or(std::slice::from_ref(message));
-            if members.iter().any(|member| !member.reactions.is_empty()) {
+            let tiles: Vec<(Rect, String)> = if album.is_some() {
+                ui.ctx()
+                    .data(|data| data.get_temp(album_tiles_id(id)))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let mut below = Vec::new();
+            for member in members.iter().filter(|member| !member.reactions.is_empty()) {
+                match tiles.iter().find(|(_, tile)| *tile == member.id) {
+                    Some((tile, _)) => {
+                        let mut on_tile = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(tile.shrink(TILE_REACTION_INSET))
+                                .layout(Layout::left_to_right(Align::Max)),
+                        );
+                        reactions(&mut on_tile, view, member, actions);
+                    }
+                    None => below.push(member),
+                }
+            }
+            if !below.is_empty() {
                 // Off the spacing scale on purpose: the chips overlap the
                 // bubble's lower edge.
                 ui.add_space(-5.0);
@@ -555,14 +578,10 @@ pub(super) fn bubble_row(
                 };
                 ui.allocate_ui_with_layout(vec2(lead + bubble_width, 0.0), layout, |ui| {
                     // A right-to-left row lays its first item last.
-                    let mut shown = members
-                        .iter()
-                        .filter(|member| !member.reactions.is_empty())
-                        .collect::<Vec<_>>();
                     if !right {
-                        shown.reverse();
+                        below.reverse();
                     }
-                    for member in shown {
+                    for member in below {
                         reactions(ui, view, member, actions);
                     }
                 });

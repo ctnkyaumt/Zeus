@@ -252,8 +252,8 @@ impl<'a> Field<'a> {
                 .layout(Layout::left_to_right(Align::Center)),
         );
         let format = egui::TextFormat::simple(theme::regular(theme::TEXT_BODY), palette.text);
-        let mut layouter = |ui: &egui::Ui, buffer: &dyn egui::TextBuffer, wrap: f32| {
-            crate::bidi::layout_field(ui, buffer.as_str(), &format, wrap)
+        let mut layouter = |ui: &egui::Ui, buffer: &dyn egui::TextBuffer, _: f32| {
+            crate::bidi::layout_field(ui, buffer.as_str(), &format)
         };
         let align = if crate::bidi::base_rtl(self.text) {
             Align::RIGHT

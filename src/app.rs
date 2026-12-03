@@ -257,6 +257,10 @@ pub struct Conversation {
     /// and that top's distance from the start of the transcript, which the
     /// list keeps in place when rows above it change height or arrive.
     pub(crate) top_row: Option<(String, f32)>,
+    /// The message that was first when older history was asked for, so the
+    /// transcript can keep it where the reader was looking when the page
+    /// lands rather than jumping up to the new rows above it.
+    pub(crate) keep_place: Option<String>,
     /// Messages just deleted from this chat while it was open, drawn
     /// leaving for a moment where they were.
     pub(crate) leaving: Vec<crate::ui::leaving::Leaving>,
@@ -3196,7 +3200,8 @@ impl App {
         if !chat.is_group() {
             return Vec::new();
         }
-        let needle = query.trim().to_lowercase();
+        let typed = query.trim();
+        let needle = crate::util::search_key(typed);
         let digits: String = query.chars().filter(char::is_ascii_digit).collect();
         let mut found: Vec<(String, String)> = self
             .participant_list(chat)
@@ -3205,12 +3210,11 @@ impl App {
                 if self.me.as_deref() == Some(id) {
                     return false;
                 }
-                if needle.is_empty() {
+                if typed.is_empty() {
                     return true;
                 }
-                name.trim_start_matches('~')
-                    .to_lowercase()
-                    .contains(&needle)
+                // A query of accents alone folds to nothing and must not match everyone.
+                (!needle.is_empty() && self.text_matches(name.trim_start_matches('~'), &needle))
                     || (!digits.is_empty()
                         && id
                             .split('@')
@@ -5952,8 +5956,6 @@ impl App {
     }
 
     pub fn load_older(&mut self, chat: &str, explicit: bool) {
-        // The account's fields directly, so the window's scroll anchor can
-        // change while its conversation is borrowed.
         let account = &mut self.accounts[self.active];
         let Some(conversation) = account.conversations.get_mut(chat) else {
             return;
@@ -5970,7 +5972,7 @@ impl App {
         }
         conversation.loading_older = true;
         let before = (oldest.timestamp, oldest.id.clone());
-        self.scroll_anchor = Some(oldest.id.clone());
+        conversation.keep_place = Some(oldest.id.clone());
         account.backend.send(Command::LoadChat {
             chat: chat.to_owned(),
             before: Some(before),
@@ -6014,7 +6016,7 @@ impl App {
         }
         conversation.fetching_phone = true;
         conversation.phone_explicit = explicit;
-        self.scroll_anchor = conversation
+        conversation.keep_place = conversation
             .messages
             .first()
             .map(|oldest| oldest.id.clone());
@@ -8169,24 +8171,9 @@ impl App {
                     preview.show_album_item(path, item.id.clone(), item.card);
                 }
             }
-            Action::OpenFile(path) => {
-                if crate::safety::can_open_attachment(&path) && path.is_file() {
-                    if let Err(error) = open::that_detached(&path) {
-                        log::warn!("could not open an attachment: {error}");
-                        self.toast_error_offering(
-                            crate::util::no_app_opens(&path),
-                            path.parent().map(|folder| {
-                                (crate::util::REVEAL, Action::OpenFolder(folder.to_owned()))
-                            }),
-                        );
-                    }
-                } else {
-                    self.toast("For safety, open this file yourself from its folder");
-                    if let Some(folder) = path.parent() {
-                        self.actions.push(Action::OpenFolder(folder.to_owned()));
-                    }
-                }
-            }
+            Action::OpenFile(path) => self.open_in_another_app(path, |path| {
+                open::that_detached(path).map_err(|error| error.to_string())
+            }),
             Action::ViewDocument {
                 path,
                 title,
@@ -10628,6 +10615,36 @@ impl App {
         }
     }
 
+    /// Opens a file in another app. A clip of ours that is playing pauses
+    /// once that app has the file, so the two do not play it at once. A file
+    /// that is gone, or that no app could open, leaves the clip playing.
+    ///
+    /// `open` is passed in, so a test hands a file over without starting
+    /// another program.
+    fn open_in_another_app(
+        &mut self,
+        path: PathBuf,
+        open: impl FnOnce(&std::path::Path) -> Result<(), String>,
+    ) {
+        if crate::safety::can_open_attachment(&path) && path.is_file() {
+            if let Err(error) = open(&path) {
+                log::warn!("could not open an attachment: {error}");
+                self.toast_error_offering(
+                    crate::util::no_app_opens(&path),
+                    path.parent()
+                        .map(|folder| (crate::util::REVEAL, Action::OpenFolder(folder.to_owned()))),
+                );
+            } else {
+                self.video.hand_over(&path);
+            }
+        } else {
+            self.toast("For safety, open this file yourself from its folder");
+            if let Some(folder) = path.parent() {
+                self.actions.push(Action::OpenFolder(folder.to_owned()));
+            }
+        }
+    }
+
     pub fn toast_error(&mut self, message: impl Into<String>) {
         self.toast_error_offering(message, None);
     }
@@ -12143,6 +12160,13 @@ impl App {
         }
         ctx.data_mut(|data| data.insert_temp(frame_id, (frame, false)));
         let requested = ctx.input(|input| self.paste_keys.read(input));
+        if !requested && self.paste_keys.repeating_staged() {
+            ctx.input_mut(|input| {
+                input
+                    .events
+                    .retain(|event| !matches!(event, egui::Event::Paste(_)))
+            });
+        }
         // A message or button may retain keyboard focus after clicking it.
         // Other text fields still own their clipboard input.
         let editing_text = ctx.text_edit_focused();
@@ -12171,6 +12195,7 @@ impl App {
             && let Some(contents) = read_clipboard()
         {
             ctx.data_mut(|data| data.insert_temp(frame_id, (frame, true)));
+            self.paste_keys.staged();
             // A browser can offer both pixels and its source URL, and a file
             // manager both paths and their text. Consume the text before the
             // composer sees it, keeping any existing caption.
@@ -12364,6 +12389,11 @@ struct PasteKeys {
     /// This shortcut's `Paste` event was handled, so its release must not
     /// read the clipboard again, including after a plain-text paste.
     handled: bool,
+    /// A `Paste` arrived with Ctrl/Cmd held and V has not been released:
+    /// further ones are the keyboard repeating that press (#1144).
+    held: bool,
+    /// The held press staged an attachment, so its repeats' text is dropped.
+    staged: bool,
 }
 
 impl PasteKeys {
@@ -12391,6 +12421,12 @@ impl PasteKeys {
                 egui::Event::WindowFocused(_) => *self = Self::default(),
                 egui::Event::ModifiersChanged(modifiers) => self.set_modifiers(*modifiers, now),
                 egui::Event::Paste(_) => {
+                    // egui-winit turns every repeat of a held Ctrl/Cmd+V
+                    // into another `Paste`; only the first one asks.
+                    if self.held {
+                        continue;
+                    }
+                    self.held = self.command;
                     // egui-winit supplies text for Ctrl/Cmd+Shift+V too.
                     // Leave it for the text field instead of staging pixels.
                     requested |= !(self.command && self.shift);
@@ -12419,6 +12455,7 @@ impl PasteKeys {
                     self.typed_v = false;
                     self.handled = false;
                     self.plain_at = None;
+                    self.release_held();
                     if !self.command {
                         // The next release needs a Ctrl/Cmd of its own.
                         self.command_at = None;
@@ -12444,8 +12481,28 @@ impl PasteKeys {
                 self.plain_at = Some(now);
             }
         }
+        if !down {
+            // Nothing repeats once Ctrl/Cmd is up.
+            self.release_held();
+        }
         self.command = down;
         self.shift = modifiers.shift;
+    }
+
+    fn release_held(&mut self) {
+        self.held = false;
+        self.staged = false;
+    }
+
+    /// The held press staged an attachment.
+    fn staged(&mut self) {
+        self.staged = self.held;
+    }
+
+    /// A repeat of a press that staged an attachment: its text must not
+    /// reach the composer either.
+    fn repeating_staged(&self) -> bool {
+        self.held && self.staged
     }
 }
 
@@ -16098,6 +16155,28 @@ mod tests {
         assert_eq!(app.pending.len(), 2);
     }
 
+    /// Holding Ctrl+V past the keyboard's repeat delay sends the press again,
+    /// and egui-winit turns each repeat into another `Paste` (#1144).
+    #[test]
+    fn a_held_paste_shortcut_stages_a_file_once() {
+        let (mut app, ctx) = clipboard_app();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("clip.mp4");
+        std::fs::write(&path, b"fixture").unwrap();
+        let file = Some(vec![path]);
+        let paste = || egui::Event::Paste("file:///clip.mp4".into());
+        clipboard_frame_with_files(&mut app, &ctx, vec![paste()], file.clone(), false);
+        // Key repeat: the shortcut is still held, V was never released.
+        clipboard_frame_with_files(&mut app, &ctx, vec![paste()], file.clone(), false);
+        clipboard_frame_with_files(&mut app, &ctx, vec![paste(), paste()], file.clone(), false);
+        clipboard_frame_with_files(&mut app, &ctx, vec![paste_release()], file.clone(), false);
+        assert_eq!(app.pending.len(), 1, "one press, one attachment");
+        assert_eq!(app.composer, "caption", "repeats must not type the path");
+        // The next press is a paste of its own.
+        clipboard_frame_with_files(&mut app, &ctx, vec![paste()], file.clone(), false);
+        assert_eq!(app.pending.len(), 2);
+    }
+
     /// A keyboard paste remains owned until V-up even if Control went up first.
     #[test]
     fn a_paste_after_modifier_up_is_not_repeated_on_v_up() {
@@ -17807,6 +17886,163 @@ mod tests {
         app.apply(Action::ShowWindow, &ctx);
         assert!(!app.reopen, "elsewhere the window is only focused");
         assert_ne!(app.closed(), Closed::Reopen);
+    }
+
+    /// #1164: a clip playing here pauses, keeping its place, when another
+    /// program has opened its file, so the two do not play it at once. Another
+    /// file leaves it playing.
+    #[test]
+    fn opening_a_playing_clip_elsewhere_pauses_it_here() {
+        let ctx = egui::Context::default();
+        let mut app = app();
+        app.video.silence();
+        app.open_chat = Some("fixture@s.whatsapp.net".into());
+        let clip = PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/video/sample.mp4"
+        ));
+        app.apply(
+            Action::PlayVideo {
+                message: "clip".into(),
+                path: clip.clone(),
+            },
+            &ctx,
+        );
+        assert!(app.video.is_active());
+
+        app.open_in_another_app(
+            PathBuf::from(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/assets/demo/avatars/ada.jpg"
+            )),
+            |_| Ok(()),
+        );
+        assert!(
+            app.video.is_active(),
+            "another file leaves the clip playing"
+        );
+
+        app.open_in_another_app(clip, |_| Ok(()));
+        assert!(
+            !app.video.is_active(),
+            "the program that took the clip plays it alone"
+        );
+        assert_eq!(
+            app.video.message(),
+            Some("clip"),
+            "the clip waits here, paused, with its place kept"
+        );
+    }
+
+    /// #1164: a clip plays on when no other program could open its file,
+    /// since nothing else plays it.
+    #[test]
+    fn a_clip_plays_on_when_no_program_could_open_it() {
+        let ctx = egui::Context::default();
+        let mut app = app();
+        app.video.silence();
+        app.open_chat = Some("fixture@s.whatsapp.net".into());
+        // Gone from disk: nothing is opened in another program.
+        let gone = PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/video/gone.mp4"
+        ));
+        app.apply(
+            Action::PlayVideo {
+                message: "clip".into(),
+                path: gone.clone(),
+            },
+            &ctx,
+        );
+        assert!(app.video.is_active());
+        app.open_in_another_app(gone, |_| panic!("a missing file is not opened elsewhere"));
+        assert!(app.video.is_active(), "the file being gone stops nothing");
+
+        let clip = PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/video/sample.mp4"
+        ));
+        app.apply(
+            Action::PlayVideo {
+                message: "clip".into(),
+                path: clip.clone(),
+            },
+            &ctx,
+        );
+        assert!(app.video.is_active());
+        app.open_in_another_app(clip.clone(), |_| Err("no program for it".into()));
+        assert!(
+            app.video.is_active(),
+            "a program that could not open the file leaves the clip playing"
+        );
+        let expected = crate::util::no_app_opens(&clip);
+        assert!(
+            app.toasts.iter().any(|toast| toast.message == expected),
+            "and says so"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn switching_transparency_reopens_the_window_without_losing_the_chat() {
+        use fastframe_shell::{Closed, Resident};
+        let ctx = egui::Context::default();
+        let mut app = app();
+        app.open_chat = Some("test-chat".into());
+        app.palette = crate::theme::Palette::messages();
+        app.match_window_transparency(&ctx, false);
+        assert_eq!(app.closed(), Closed::Reopen);
+        assert_eq!(app.open_chat.as_deref(), Some("test-chat"));
+
+        app.reopen = false;
+        app.match_window_transparency(&ctx, true);
+        assert!(!app.reopen, "a matching window stays open");
+        app.palette = crate::theme::Palette::dark();
+        app.match_window_transparency(&ctx, true);
+        assert_eq!(app.closed(), Closed::Reopen);
+        assert_eq!(app.open_chat.as_deref(), Some("test-chat"));
+
+        app.reopen = false;
+        app.window_hidden = true;
+        app.palette = crate::theme::Palette::messages();
+        app.match_window_transparency(&ctx, false);
+        assert!(!app.reopen, "a hidden window needs no replacement");
+    }
+
+    #[test]
+    fn attaching_a_new_window_releases_call_textures_but_keeps_frames() {
+        let mut app = app();
+        let old_ctx = egui::Context::default();
+        let image = std::sync::Arc::new(egui::ColorImage::example());
+        app.call_local_frame = Some(image.clone());
+        app.call_local_texture = Some(CallTexture {
+            texture: old_ctx.load_texture("old-call", image.clone(), egui::TextureOptions::LINEAR),
+            frame: image.clone(),
+        });
+        app.call_member_frames
+            .insert("member".into(), image.clone());
+        app.call_member_textures.insert(
+            "member".into(),
+            CallTexture {
+                texture: old_ctx.load_texture(
+                    "old-member",
+                    image.clone(),
+                    egui::TextureOptions::LINEAR,
+                ),
+                frame: image.clone(),
+            },
+        );
+        app.attach(&egui::Context::default());
+        assert!(app.call_local_texture.is_none());
+        assert!(app.call_member_textures.is_empty());
+        assert!(std::sync::Arc::ptr_eq(
+            app.call_local_frame.as_ref().unwrap(),
+            &image
+        ));
+        assert!(std::sync::Arc::ptr_eq(
+            &app.call_member_frames["member"],
+            &image
+        ));
     }
 
     #[test]
@@ -25025,6 +25261,39 @@ mod tests {
 
         let direct = Chat::new("1@s.whatsapp.net".into(), "Ada".into());
         assert!(app.mention_candidates(&direct, "").is_empty());
+    }
+
+    #[test]
+    fn mention_search_ignores_accents_and_case() {
+        let mut app = app();
+        for (id, name) in [
+            ("0@s.whatsapp.net", "José Guilherme"),
+            ("1@s.whatsapp.net", "Begoña Núñez"),
+        ] {
+            let contact = crate::model::Contact {
+                id: id.into(),
+                full_name: Some(name.into()),
+                first_name: None,
+                push_name: None,
+            };
+            app.contacts.insert(id.into(), contact);
+        }
+        let chat = group_chat(2);
+        for (query, name) in [
+            ("Jose", "José Guilherme"),
+            ("josé", "José Guilherme"),
+            ("JOSE", "José Guilherme"),
+            ("begona", "Begoña Núñez"),
+            ("nunez", "Begoña Núñez"),
+        ] {
+            let found = app.mention_candidates(&chat, query);
+            assert_eq!(found.len(), 1, "{query}");
+            assert_eq!(found[0].1, name);
+        }
+        assert!(
+            app.mention_candidates(&chat, "\u{301}").is_empty(),
+            "a lone accent offers nobody"
+        );
     }
 
     #[test]

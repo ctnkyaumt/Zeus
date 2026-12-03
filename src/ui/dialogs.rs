@@ -48,6 +48,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 Dialog::ConfirmLeaveGroup(_) => 380.0,
                 Dialog::PairWithPhone => 380.0,
                 Dialog::NewContact => 380.0,
+                Dialog::NewChat | Dialog::AddGroupMembers(_) if app.new_group.is_some() => {
+                    420.0_f32.min((ui.ctx().content_rect().width() - 48.0).max(1.0))
+                }
                 Dialog::NewChat => 420.0,
                 Dialog::UnlockLockedChats | Dialog::ConfirmLockChat(_) => 380.0,
                 Dialog::ConfirmBlock { .. } => 380.0,
@@ -746,16 +749,12 @@ fn forward(app: &mut App, ui: &mut egui::Ui, messages: &[String]) {
     }
     ui.add_space(crate::theme::SPACE_S);
 
-    let needle = app.forward_search.trim().to_lowercase();
+    let needle = crate::util::search_key(app.forward_search.trim());
     let mut chats: Vec<_> = app
         .chats
         .iter()
         .filter(|chat| forwardable(chat))
-        .filter(|chat| {
-            needle.is_empty()
-                || app.chat_title(chat).to_lowercase().contains(&needle)
-                || chat.phone().is_some_and(|phone| phone.contains(&needle))
-        })
+        .filter(|chat| forward_matches(&app.chat_title(chat), chat.phone(), &needle))
         .cloned()
         .collect();
     chats.sort_by_key(|chat| std::cmp::Reverse(chat.last_activity));
@@ -1071,6 +1070,14 @@ fn check_circle(
         ui.painter()
             .circle_stroke(center, radius - 0.75, Stroke::new(1.5, colour));
     }
+}
+
+/// Whether the forward search `needle` (a `search_key`) finds a chat by
+/// its title, ignoring case and accents, or by its number.
+fn forward_matches(title: &str, phone: Option<&str>, needle: &str) -> bool {
+    needle.is_empty()
+        || crate::util::search_key(title).contains(needle)
+        || phone.is_some_and(|phone| phone.contains(needle))
 }
 
 /// Uses the model's send permissions to reject unavailable forwarding destinations.
@@ -2196,8 +2203,8 @@ fn new_contact(app: &mut App, ui: &mut egui::Ui) {
             let half = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0 - 24.0;
             let format =
                 egui::TextFormat::simple(theme::regular(theme::TEXT_SECTION), palette.text);
-            let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, wrap: f32| {
-                crate::bidi::layout_field(ui, text.as_str(), &format, wrap)
+            let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, _: f32| {
+                crate::bidi::layout_field(ui, text.as_str(), &format)
             };
             let first_align = if crate::bidi::base_rtl(&app.new_contact_name) {
                 Align::RIGHT
@@ -2414,6 +2421,29 @@ pub(super) fn danger_button(ui: &mut egui::Ui, app: &mut App, label: &str) -> eg
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn forward_search_ignores_case_and_accents() {
+        for query in ["debora", "DÉB", "De\u{301}bora"] {
+            let needle = crate::util::search_key(query);
+            assert!(super::forward_matches("Débora", None, &needle), "{query}");
+            assert!(
+                super::forward_matches("De\u{301}bora", None, &needle),
+                "{query}"
+            );
+        }
+        let needle = crate::util::search_key("5511");
+        assert!(super::forward_matches(
+            "Ada",
+            Some("5511999990000"),
+            &needle
+        ));
+        assert!(!super::forward_matches(
+            "Ada",
+            None,
+            &crate::util::search_key("bob")
+        ));
+    }
+
     #[test]
     fn chinese_delete_body_is_neutral_for_one_or_multiple_selected_messages() {
         for count in [1, 2] {

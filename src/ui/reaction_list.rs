@@ -98,6 +98,18 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, chat: &str, id: &str) {
         }
     });
     ui.add_space(crate::theme::SPACE_S);
+    // Each row names its emoji only when the list mixes several: with one,
+    // the tab above already says it. The emoji line up at the right, clear of
+    // the scroll bar when the list scrolls (#1270).
+    let mixed = counts.len() > 1;
+    let scroll = ui.spacing().scroll;
+    let bar_room = if message.reactions.len() > MAX_ROWS {
+        scroll.bar_width + scroll.bar_outer_margin
+    } else {
+        0.0
+    };
+    #[cfg(test)]
+    let mut emoji_rects = Vec::new();
     let height = list_height(ui.ctx(), message.reactions.len());
     egui::ScrollArea::vertical()
         .id_salt(("reaction-list", chat, id))
@@ -137,12 +149,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, chat: &str, id: &str) {
                     &reaction.sender,
                     picture.as_deref(),
                 );
+                let name_room = if mixed { 90.0 + bar_room } else { 54.0 };
                 let name_line = widgets::line(
                     ui,
                     &name,
                     theme::regular(theme::TEXT_CONTROL),
                     palette.text,
-                    rect.width() - 90.0,
+                    (rect.width() - name_room).max(0.0),
                     1,
                 );
                 let x = avatar.right() + 10.0;
@@ -152,7 +165,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, chat: &str, id: &str) {
                         &gettext(locale, "Tap to remove"),
                         theme::regular(theme::TEXT_MICRO),
                         palette.secondary,
-                        rect.width() - 90.0,
+                        (rect.width() - name_room).max(0.0),
                         1,
                     );
                     let top = rect.center().y - (name_line.size().y + hint.size().y) / 2.0;
@@ -169,22 +182,23 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, chat: &str, id: &str) {
                         palette.text,
                     );
                 }
-                let glyph = widgets::line(
-                    ui,
-                    &reaction.emoji,
-                    theme::regular(theme::TEXT_SECTION),
-                    palette.text,
-                    60.0,
-                    1,
-                );
-                glyph.paint(
-                    ui,
-                    egui::pos2(
-                        rect.right() - 8.0 - glyph.size().x,
+                if mixed {
+                    let glyph = widgets::line(
+                        ui,
+                        &reaction.emoji,
+                        theme::regular(theme::TEXT_SECTION),
+                        palette.text,
+                        60.0,
+                        1,
+                    );
+                    let pos = egui::pos2(
+                        rect.right() - 8.0 - bar_room - glyph.size().x,
                         rect.center().y - glyph.size().y / 2.0,
-                    ),
-                    palette.text,
-                );
+                    );
+                    glyph.paint(ui, pos, palette.text);
+                    #[cfg(test)]
+                    emoji_rects.push(egui::Rect::from_min_size(pos, glyph.size()));
+                }
                 if own {
                     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
                     if response.clicked() {
@@ -197,6 +211,15 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, chat: &str, id: &str) {
                 }
             }
         });
+    #[cfg(test)]
+    ui.ctx()
+        .data_mut(|data| data.insert_temp(reaction_list_emoji_id(chat, id), emoji_rects));
+}
+
+/// Where the reaction list drew each row's emoji, for layout tests.
+#[cfg(test)]
+pub(crate) fn reaction_list_emoji_id(chat: &str, message: &str) -> egui::Id {
+    egui::Id::new(("reaction-list-emoji", chat, message))
 }
 
 /// A chip: the add button (no label), or one emoji with its count, which is
