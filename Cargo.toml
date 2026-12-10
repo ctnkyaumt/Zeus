@@ -89,11 +89,16 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 # closed: a stale stored primary identity is recovered (#1864, #1866, #1868),
 # kept across PN/LID migration (#1869), and an unverifiable companion message
 # asks for a retry instead of being dropped (#1870, #1880, #1883), so chats no
-# longer stick on "Waiting for this message" (ZapFast #1052). Back to
-# crates.io once released. `voip` is the call stack:
-# signaling, the sans-IO media engine with MLOW and libopus codecs, and the
-# native UDP relay transport.
-whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "719f29498124acaede51c555c8f1c7a1c423fb3d", default-features = false, features = ["sqlite-storage", "tokio-transport", "tokio-runtime", "ureq-client", "tokio-native", "voip"] }
+# longer stick on "Waiting for this message" (ZapFast #1052). Updated to
+# 0.8.0 main (`8d17998`): MLow low-rate frames (#2067), peer video rotation and
+# depacketizer fixes (#2161, #2162), Bot reply placeholders (#2163), `Timestamp`
+# replacing chrono (#1926), `waproto::protobuf` replacing Buffa (#2122), group
+# send identity IQ recovery from 400 bad-request (#2233, #2234), 420/421 group
+# ack recovery (#2243), and `ring` for the rustls crypto provider (#2203). Back
+# to crates.io once released. `voip` is the call stack: signaling, the sans-IO
+# media engine with MLOW and libopus codecs, and the native UDP relay
+# transport.
+whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "8d17998a49e08ffbc3d7ff24ba0df88819928572", default-features = false, features = ["sqlite-storage", "tokio-transport", "tokio-runtime", "ureq-client", "tokio-native", "voip", "ring"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "fs", "net", "io-util"] }
 # Queue between the call's audio streams and the engine.
 async-channel = "2.5"

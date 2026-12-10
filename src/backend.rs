@@ -60,6 +60,12 @@ impl LinkStatus {
         matches!(self, Self::Connected)
     }
 
+    /// Dialing, or dropped with the library's automatic reconnection active:
+    /// a linked account that should be connected again soon.
+    pub fn is_recovering(&self) -> bool {
+        matches!(self, Self::Connecting | Self::Disconnected { .. })
+    }
+
     /// Stable, non-sensitive description suitable for the desktop log.
     pub(crate) fn log_label(&self) -> &'static str {
         match self {
@@ -846,6 +852,20 @@ pub enum Command {
     SaveAttachmentAs {
         source: std::path::PathBuf,
         name: String,
+    },
+    /// The reader tried to open this message's attachment and its file is
+    /// gone: finds it again or lets it download again.
+    AttachmentMissing {
+        chat: ChatId,
+        message: String,
+        card: Option<usize>,
+        path: PathBuf,
+    },
+    /// Shows a downloaded attachment in its folder off the interface thread.
+    ShowFileInFolder {
+        chat: ChatId,
+        message: String,
+        path: PathBuf,
     },
     /// Opens the log, or shows it in its folder, off the interface thread;
     /// only a failure reports back.

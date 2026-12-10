@@ -34,7 +34,7 @@ use whatsapp_rust::wacore::history_sync::{HistorySyncStream, MAX_DECOMPRESSED};
 use whatsapp_rust::wacore::iq::abprops;
 use whatsapp_rust::wacore::store::DevicePropsOverride;
 use whatsapp_rust::wacore_binary::jid::JidExt;
-use whatsapp_rust::waproto::buffa::Message as _;
+use whatsapp_rust::waproto::protobuf::Message as _;
 use whatsapp_rust::{MediaRetryResult, MediaReuploadRequest};
 
 mod archived_sync;
@@ -138,6 +138,12 @@ const SHELF_REFRESH_EVERY: usize = 4;
 const STARRED_LIMIT: usize = 200;
 const ATTACHMENT_LIMIT_ERROR: &str =
     "This attachment is larger than the 64 MiB automatic download limit";
+/// The phone answered a re-upload request but no longer has the file.
+const REUPLOAD_REFUSED_ERROR: &str = "No longer available on WhatsApp's servers";
+/// A re-upload request went unanswered: the phone may be offline, so the
+/// file is not called gone and a tap tries again.
+const REUPLOAD_UNANSWERED_ERROR: &str =
+    "Your phone did not send this file again. Keep it online and tap to retry";
 /// The deadline of a download of unknown or small size.
 const ATTACHMENT_TIMEOUT: Duration = Duration::from_secs(120);
 /// The slowest transfer the deadline allows for beyond that: 128 KiB/s, so a
@@ -220,6 +226,39 @@ async fn download_attachment(
     fetch_attachment(client, downloadable, dir, path, limit, false).await
 }
 
+/// A failed attachment fetch, and whether the phone re-uploading the file
+/// could bring it back.
+struct FetchFailure {
+    text: String,
+    /// The CDN refused the reference, served something that did not decrypt,
+    /// or there was no usable reference at all: what an old file from history
+    /// sync looks like once its link has expired (#162). Not a transfer that
+    /// lost its network, a local write, or the size limit.
+    stale: bool,
+}
+
+/// Whether `error` is the kind of failure a media re-upload can fix.
+fn reupload_may_help(error: &whatsapp_rust::download::ClientDownloadError) -> bool {
+    use whatsapp_rust::ErrorChainExt;
+    use whatsapp_rust::download::{ClientDownloadError as E, MediaDecryptionError};
+    match error {
+        E::ReferenceRejected(_) | E::NoHosts | E::NoHostsAfterRefresh(_) | E::Preparation(_) => {
+            true
+        }
+        // Every host failed: with an HTTP answer or a file that did not
+        // verify, the reference is stale; with only a broken connection, a
+        // re-upload request would fail the same way and count toward the
+        // server's limit for nothing.
+        E::HostsUnreachable(_) => {
+            error.http_status().is_some_and(|status| status < 500)
+                || error
+                    .sources()
+                    .any(|cause| cause.is::<MediaDecryptionError>())
+        }
+        _ => false,
+    }
+}
+
 /// [`download_attachment`], and with `keep_others` a file already at `path`
 /// stays: the download takes the first free `name (n).ext` instead, as in
 /// the reader's own download folder. Returns where the file landed.
@@ -231,13 +270,29 @@ async fn fetch_attachment(
     limit: u64,
     keep_others: bool,
 ) -> Result<PathBuf, String> {
+    fetch_attachment_checked(client, downloadable, dir, path, limit, keep_others)
+        .await
+        .map_err(|failure| failure.text)
+}
+
+/// [`fetch_attachment`], saying whether a failure looks like an expired
+/// reference that a re-upload could replace.
+async fn fetch_attachment_checked(
+    client: &Client,
+    downloadable: &dyn Downloadable,
+    dir: &Path,
+    path: &Path,
+    limit: u64,
+    keep_others: bool,
+) -> Result<PathBuf, FetchFailure> {
+    let plain = |text: String| FetchFailure { text, stale: false };
     if downloadable.file_length().is_some_and(|size| size > limit) {
-        return Err(ATTACHMENT_LIMIT_ERROR.to_owned());
+        return Err(plain(ATTACHMENT_LIMIT_ERROR.to_owned()));
     }
     tokio::fs::create_dir_all(dir)
         .await
-        .map_err(|error| error.to_string())?;
-    let (temporary, file) = temporary_attachment_file(path)?;
+        .map_err(|error| plain(error.to_string()))?;
+    let (temporary, file) = temporary_attachment_file(path).map_err(plain)?;
     let _staged = Staged(temporary.clone());
     let result = client
         .download_to_writer(
@@ -255,19 +310,21 @@ async fn fetch_attachment(
             if keep_others {
                 publish_beside(&temporary, path)
                     .await
-                    .map_err(|error| error.to_string())
+                    .map_err(|error| plain(error.to_string()))
             } else {
                 publish_attachment(&temporary, path)
                     .await
                     .map(|()| path.to_path_buf())
+                    .map_err(plain)
             }
         }
         Err(error) => {
-            let error = error.to_string();
-            if error.contains(ATTACHMENT_LIMIT_ERROR) {
-                Err(ATTACHMENT_LIMIT_ERROR.to_owned())
+            let stale = reupload_may_help(&error);
+            let text = error.to_string();
+            if text.contains(ATTACHMENT_LIMIT_ERROR) {
+                Err(plain(ATTACHMENT_LIMIT_ERROR.to_owned()))
             } else {
-                Err(error)
+                Err(FetchFailure { text, stale })
             }
         }
     }
@@ -958,6 +1015,9 @@ pub async fn run(
         receipts_pruned: Instant::now(),
         early: Default::default(),
         link_watch: Default::default(),
+        last_resume_reconnect: None,
+        recovering_since: None,
+        last_watch: None,
         forward_queue: None,
     };
     worker.load_state();
@@ -1401,6 +1461,16 @@ struct Worker {
     early: early_events::EarlyEvents,
     /// Notices a link that stays open after a sleep but carries nothing.
     link_watch: link_watch::LinkWatch,
+    /// Debounces back-to-back wake and network-online reconnect nudges.
+    last_resume_reconnect: Option<Instant>,
+    /// When the link last entered `Connecting` or `Disconnected`, or was
+    /// last nudged there, so a reconnect stuck in the library's backoff
+    /// (up to 15 minutes) is retried at once.
+    recovering_since: Option<Instant>,
+    /// The previous link check, so a tick that arrives far too late reads as
+    /// a sleep: on Windows `Instant` keeps counting while the process is
+    /// frozen, including Modern Standby wakes the system never reports.
+    last_watch: Option<Instant>,
     /// Serial background phone-history prefetch.
     prefetch: prefetch::State,
     /// Numbers phone-history requests, so a send result or a late answer is
@@ -1773,6 +1843,9 @@ struct HistoryDiagnostics {
     encrypted_edits: usize,
     other_protocol: usize,
     unclassified: usize,
+    standalone_pins: usize,
+    pin_metadata: usize,
+    pin_add_ons: usize,
 }
 
 struct HistoryPollUpdate {
@@ -2066,7 +2139,7 @@ impl Worker {
         let chat = self.canonical(&update.chat_jid);
         let id = update.message_id.clone();
         let starred = update.action.starred.unwrap_or(false);
-        let at = update.timestamp.timestamp();
+        let at = update.timestamp.as_secs();
         // An older event loses to the stored time and must not cancel a
         // request that is still in flight. Only a row that actually changed
         // retires that request.
@@ -2408,7 +2481,7 @@ impl Worker {
         let Some(at) = ack.timestamp.filter(|_| ack.error.is_none()) else {
             return;
         };
-        match self.archive.restamp_sent(&chat, &ack.id, at.timestamp()) {
+        match self.archive.restamp_sent(&chat, &ack.id, at.as_secs()) {
             Ok(changed) => {
                 self.awaiting_ack.remove(&ack.id);
                 if changed {
@@ -2446,6 +2519,7 @@ impl Worker {
                     blocks_changed |= self.blocklist.ids.take().is_some();
                 }
             }
+            self.recovering_since = status.is_recovering().then(Instant::now);
             self.status = status.clone();
             self.emit(Event::Link(status));
             if blocks_changed {
@@ -2454,19 +2528,28 @@ impl Worker {
         }
     }
 
-    /// Reconnects a connected link after the machine woke up, as the system
-    /// reports it (fastframe-power's `Resumed`, on Linux and Windows). See
-    /// `link_watch`.
+    /// Reconnects at once after the machine woke up, as the system reports it
+    /// (fastframe-power's `Resumed`, on Linux and Windows), or the network
+    /// came back. A link already dropped or still dialing is redialed too, so
+    /// it does not wait out the library's backoff. Back-to-back nudges within
+    /// `link_watch::RESUME_DEBOUNCE` dial once. See `link_watch`.
     fn resumed(&mut self) {
-        let Some(client) = self
-            .client
-            .clone()
-            .filter(|_| matches!(self.status, LinkStatus::Connected))
-        else {
+        let recoverable = self.status.is_connected() || self.status.is_recovering();
+        let Some(client) = self.client.clone().filter(|_| recoverable) else {
             return;
         };
-        log::info!("link: the machine woke up, reconnecting");
+        let now = Instant::now();
+        if self
+            .last_resume_reconnect
+            .is_some_and(|last| now.saturating_duration_since(last) < link_watch::RESUME_DEBOUNCE)
+        {
+            return;
+        }
+        self.last_resume_reconnect = Some(now);
+        self.link_watch.reset();
+        log::info!("link: the machine woke up or the network returned, reconnecting");
         self.set_status(LinkStatus::Connecting);
+        self.recovering_since = Some(now);
         tokio::spawn(async move { client.reconnect_immediately().await });
     }
 
@@ -2475,6 +2558,34 @@ impl Worker {
     /// for longer than a working one can, or whose socket was lost without a
     /// matching disconnect event. See `link_watch`.
     fn watch_link(&mut self) {
+        let now = Instant::now();
+        let paused = self
+            .last_watch
+            .replace(now)
+            .map(|then| now.saturating_duration_since(then))
+            .filter(|gap| *gap >= link_watch::CHECK_INTERVAL + link_watch::SLEEP_GAP);
+        if self.status.is_recovering() {
+            if let Some(gap) = paused {
+                log::info!(
+                    "link: checks resumed after {} s (sleep), reconnecting",
+                    gap.as_secs()
+                );
+                self.resumed();
+                return;
+            }
+            if let Some(since) = self.recovering_since
+                && now.saturating_duration_since(since) >= link_watch::RECOVERY_LIMIT
+                && let Some(client) = self.client.clone()
+            {
+                log::warn!(
+                    "link: not connected for {} s, retrying immediately",
+                    now.saturating_duration_since(since).as_secs()
+                );
+                self.recovering_since = Some(now);
+                tokio::spawn(async move { client.reconnect_immediately().await });
+                return;
+            }
+        }
         let client = self
             .client
             .clone()
@@ -2631,10 +2742,38 @@ impl Worker {
         });
     }
 
+    /// The file of this name in the media cache, if the attachment has one.
+    fn cached_copy(&self, path: &Path) -> Option<PathBuf> {
+        let name = path.file_name()?;
+        Some(self.dirs.media_cache_dir().join(name)).filter(|copy| copy.exists())
+    }
+
+    /// Mends one attachment the reader failed to open, as `relocate_media`
+    /// does for all of them at startup. Only the file the archive still names
+    /// counts, and only if it is really gone: a newer download stays.
+    fn attachment_missing(&mut self, chat: &str, id: &str, card: Option<usize>, path: &Path) {
+        if !self.privacy_ready
+            || !matches!(path.try_exists(), Ok(false))
+            || !matches!(
+                self.archive.message(chat, id),
+                Ok(Some(row)) if row.content.place_of_file(path) == Some(card)
+            )
+        {
+            return;
+        }
+        let copy = self.cached_copy(path);
+        if matches!(
+            self.archive
+                .put_media_path_at(chat, id, card, copy.as_deref()),
+            Ok(Some(_))
+        ) {
+            self.emit_message(chat, id);
+        }
+    }
+
     /// Re-derives archived rows from raw protobufs after parser changes. Also
     /// repairs moved attachment paths or clears missing files for redownload.
     fn relocate_media(&mut self) {
-        let dir = self.dirs.media_cache_dir();
         let rows = match self.archive.media_paths().and_then(|rows| {
             let mut all: Vec<_> = rows
                 .into_iter()
@@ -2665,8 +2804,7 @@ impl Worker {
             if path.exists() {
                 continue;
             }
-            let candidate = path.file_name().map(|name| dir.join(name));
-            match candidate.filter(|candidate| candidate.exists()) {
+            match self.cached_copy(&path) {
                 Some(candidate) => {
                     if self
                         .archive
@@ -2690,7 +2828,7 @@ impl Worker {
         if moved + forgotten > 0 {
             log::info!(
                 "attachments: {moved} re-pointed to {}, {forgotten} to fetch again",
-                dir.display()
+                self.dirs.media_cache_dir().display()
             );
         }
     }
@@ -2722,7 +2860,7 @@ impl Worker {
                 let Ok(message) = wa::Message::decode_from_slice(&raw) else {
                     continue;
                 };
-                if !message.get_base_message().lottie_sticker_message.is_set() {
+                if !message.base_message().lottie_sticker_message.is_set() {
                     continue;
                 }
                 let Some(content @ Content::Sticker { .. }) = classify(&message) else {
@@ -2796,7 +2934,7 @@ impl Worker {
                 let Ok(message) = wa::Message::decode_from_slice(&raw) else {
                     continue;
                 };
-                let base = message.get_base_message();
+                let base = message.base_message();
                 let Some(mut content) = classify(&message) else {
                     continue;
                 };
@@ -2943,7 +3081,7 @@ impl Worker {
                     continue;
                 };
                 let album =
-                    album_media(message.get_base_message(), media(None, None, None, None)).album;
+                    album_media(message.base_message(), media(None, None, None, None)).album;
                 let Some(album) = album else { continue };
                 let existing = match self.archive.message(&chat, &id) {
                     Ok(Some(existing)) => existing,
@@ -3037,7 +3175,7 @@ impl Worker {
                 let Ok(message) = wa::Message::decode_from_slice(&raw) else {
                     continue;
                 };
-                let base = message.get_base_message();
+                let base = message.base_message();
                 if base.video_message.as_option().is_some()
                     || base.ptv_message.as_option().is_none()
                 {
@@ -3109,7 +3247,7 @@ impl Worker {
                 let Ok(message) = wa::Message::decode_from_slice(&raw) else {
                     continue;
                 };
-                let base = message.get_base_message();
+                let base = message.base_message();
                 if !motion_photo_child(base) {
                     continue;
                 }
@@ -3211,7 +3349,7 @@ impl Worker {
                 let Ok(message) = wa::Message::decode_from_slice(&raw) else {
                     continue;
                 };
-                if !hidden(message.get_base_message()) {
+                if !hidden(message.base_message()) {
                     continue;
                 }
                 match self.archive.delete_message(&chat, &id) {
@@ -4394,7 +4532,7 @@ impl Worker {
                 self.emit(Event::Presence {
                     id: self.canonical(&presence.from),
                     online: presence.status != PresenceStatus::Unavailable,
-                    last_seen: presence.last_seen.map(|when| when.timestamp()),
+                    last_seen: presence.last_seen.map(|when| when.as_secs()),
                 });
             }
             E::ContactUpdate(update) => self.on_contact_update(update),
@@ -4405,12 +4543,12 @@ impl Worker {
                 // message arrives; without a row the metadata has nowhere to land.
                 // The row is dated by the notice, or it would sort last.
                 if matches!(&*update.action, GroupNotificationAction::Create { .. })
-                    && !self.predates_removal(&chat, update.timestamp.timestamp())
+                    && !self.predates_removal(&chat, update.timestamp.as_secs())
                 {
                     self.ensure_chat(&chat, None);
                     let _ = self
                         .archive
-                        .touch_activity(&chat, update.timestamp.timestamp());
+                        .touch_activity(&chat, update.timestamp.as_secs());
                     self.emit_chat(&chat);
                 }
                 if let GroupNotificationAction::Description { description, .. } = &*update.action {
@@ -4426,7 +4564,7 @@ impl Worker {
                 }
                 if let GroupNotificationAction::Ephemeral { expiration, .. } = &*update.action {
                     self.ensure_chat(&chat, None);
-                    let timestamp = update.timestamp.timestamp();
+                    let timestamp = update.timestamp.as_secs();
                     let accepted = self
                         .archive
                         .set_ephemeral(&chat, *expiration, timestamp)
@@ -4511,6 +4649,22 @@ impl Worker {
                 {
                     self.emit_chat(&chat);
                 }
+                // An admin removing us is a leave, as our own is: the notice
+                // names us, and nothing else marks the group left.
+                if let GroupNotificationAction::Remove { participants, .. } = &*update.action
+                    && participants.iter().any(|participant| {
+                        [
+                            Some(&participant.jid),
+                            participant.phone_number.as_ref(),
+                            participant.lid.as_ref(),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .any(|jid| self.is_me(&self.canonical(jid)))
+                    })
+                {
+                    self.finish_leave(&chat, false);
+                }
                 self.request_group_info(&chat, true);
             }
             E::ArchiveUpdate(update) => {
@@ -4520,7 +4674,7 @@ impl Worker {
                 let _ = self.archive.set_archived_at(
                     &chat,
                     update.action.archived.unwrap_or(false),
-                    update.timestamp.timestamp_millis(),
+                    update.timestamp.as_millis(),
                 );
                 self.emit_chat(&chat);
             }
@@ -4530,7 +4684,7 @@ impl Worker {
                 let _ = self.archive.set_pinned_at(
                     &chat,
                     update.action.pinned.unwrap_or(false),
-                    update.timestamp.timestamp_millis(),
+                    update.timestamp.as_millis(),
                 );
                 self.emit_chat(&chat);
             }
@@ -4548,9 +4702,9 @@ impl Worker {
                 } else {
                     None
                 };
-                let _ =
-                    self.archive
-                        .set_muted_at(&chat, until, update.timestamp.timestamp_millis());
+                let _ = self
+                    .archive
+                    .set_muted_at(&chat, until, update.timestamp.as_millis());
                 self.emit_chat(&chat);
             }
             E::RemoveRecentStickerUpdate(update) => self.recent_sticker_removed(update),
@@ -4561,9 +4715,9 @@ impl Worker {
                 let chat = self.canonical(&update.jid);
                 self.ensure_chat(&chat, None);
                 let locked = update.action.locked.unwrap_or(false);
-                let _ =
-                    self.archive
-                        .set_locked_at(&chat, locked, update.timestamp.timestamp_millis());
+                let _ = self
+                    .archive
+                    .set_locked_at(&chat, locked, update.timestamp.as_millis());
                 self.emit_chat(&chat);
             }
             E::DeleteChatUpdate(update) => {
@@ -4575,7 +4729,7 @@ impl Worker {
                         .message_range
                         .as_option()
                         .and_then(|range| range.last_message_timestamp),
-                    update.timestamp.timestamp(),
+                    update.timestamp.as_secs(),
                 );
                 self.remove_chat(&chat, through, update.delete_media);
             }
@@ -4588,7 +4742,7 @@ impl Worker {
                         .message_range
                         .as_option()
                         .and_then(|range| range.last_message_timestamp),
-                    update.timestamp.timestamp(),
+                    update.timestamp.as_secs(),
                 );
                 let _ = self.empty_chat(&chat, through, update.delete_media);
             }
@@ -4625,7 +4779,7 @@ impl Worker {
                 // timer change in an existing chat. Per-chat changes arrive
                 // as EPHEMERAL_SETTING or a typed group Ephemeral action.
                 let id = self.canonical(&update.from);
-                let timestamp = update.setting_timestamp.timestamp();
+                let timestamp = update.setting_timestamp.as_secs();
                 if self.is_me(&id) {
                     let stored = self
                         .archive
@@ -4657,7 +4811,7 @@ impl Worker {
             E::UnarchiveChatsSettingUpdate(update) => {
                 match self.archive.set_unarchive_chats_at(
                     update.unarchive_chats,
-                    update.timestamp.timestamp_millis(),
+                    update.timestamp.as_millis(),
                 ) {
                     Ok(unarchive) => {
                         self.phone_unarchive_chats = Some(unarchive);
@@ -4674,7 +4828,7 @@ impl Worker {
                 self.link_previews_unknown = false;
                 match self.archive.set_link_previews_disabled_at(
                     update.previews_disabled,
-                    update.timestamp.timestamp_millis(),
+                    update.timestamp.as_millis(),
                 ) {
                     Ok(disabled) => {
                         self.link_previews_disabled = disabled;
@@ -4936,7 +5090,7 @@ impl Worker {
             ReceiptType::Sender if chat == self.me() => Delivery::Read,
             _ => return,
         };
-        let at = receipt.timestamp.timestamp();
+        let at = receipt.timestamp.as_secs();
         // A receipt for an edit is about the message that was edited.
         let mut message_ids: Vec<String> = Vec::with_capacity(receipt.message_ids.len());
         for id in &receipt.message_ids {
@@ -5215,7 +5369,7 @@ impl Worker {
             self.canonical(&info.source.sender)
         };
         let push_name = (!info.push_name.is_empty()).then(|| info.push_name.clone());
-        let base = message.get_base_message();
+        let base = message.base_message();
         if let Some(expiration) = base.get_ephemeral_expiration()
             && self
                 .archive
@@ -5234,7 +5388,7 @@ impl Worker {
                 if let Some(expiration) = protocol.ephemeral_expiration {
                     let timestamp = protocol
                         .ephemeral_setting_timestamp
-                        .unwrap_or_else(|| info.timestamp.timestamp());
+                        .unwrap_or_else(|| info.timestamp.as_secs());
                     let used_fallback = protocol.ephemeral_setting_timestamp.is_none();
                     self.ensure_chat(&chat, push_name.as_deref());
                     let accepted = self
@@ -5289,7 +5443,7 @@ impl Worker {
                         && let Some(mut content) = classify(edited)
                     {
                         let mentions =
-                            self.mentions_of(&recorded_mention_ids(edited.get_base_message()));
+                            self.mentions_of(&recorded_mention_ids(edited.base_message()));
                         // Preserve downloaded media when updating a caption.
                         let existing = self.archive.message(&chat, &target).ok().flatten();
                         if let Some(existing) = &existing {
@@ -5319,18 +5473,12 @@ impl Worker {
                 &sender,
                 from_me,
                 reaction,
-                info.timestamp.timestamp_millis(),
+                info.timestamp.as_millis(),
             );
             return;
         }
         if base.enc_reaction_message.is_set() {
-            self.store_enc_reaction(
-                &chat,
-                &sender,
-                from_me,
-                base,
-                info.timestamp.timestamp_millis(),
-            );
+            self.store_enc_reaction(&chat, &sender, from_me, base, info.timestamp.as_millis());
             return;
         }
         if let Some(update) = base.poll_update_message.as_option() {
@@ -5339,20 +5487,13 @@ impl Worker {
                 &info.id,
                 &info.source.sender.to_non_ad_string(),
                 from_me,
-                info.timestamp.timestamp(),
+                info.timestamp.as_secs(),
                 update,
             );
             return;
         }
         if let Some(pin) = base.pin_in_chat_message.as_option() {
-            self.ingest_pin(
-                &chat,
-                pin,
-                base,
-                info.timestamp.timestamp(),
-                &sender,
-                from_me,
-            );
+            self.ingest_pin(&chat, pin, base, info.timestamp.as_secs(), &sender, from_me);
             return;
         }
         if self.update_live_location(&chat, &sender, base, info) {
@@ -5389,7 +5530,7 @@ impl Worker {
                 push_name.as_ref().map(ToString::to_string)
             },
             from_me,
-            timestamp: info.timestamp.timestamp(),
+            timestamp: info.timestamp.as_secs(),
             content,
             status: if from_me {
                 Delivery::Sent
@@ -5451,7 +5592,7 @@ impl Worker {
         let Some((mut content, reference)) = live_location_of(base) else {
             return false;
         };
-        let now = info.timestamp.timestamp();
+        let now = info.timestamp.as_secs();
         if let Content::LiveLocation { updated, .. } = &mut content {
             *updated = now;
         }
@@ -5492,7 +5633,7 @@ impl Worker {
         id: &str,
         info: &MessageInfo,
     ) -> bool {
-        let now = info.timestamp.timestamp();
+        let now = info.timestamp.as_secs();
         if self.mark_share_on_the_phone(chat, sender, now) {
             return true;
         }
@@ -5513,7 +5654,7 @@ impl Worker {
                         live_location: true,
                         ..
                     }
-                ) && info.timestamp.timestamp() - message.timestamp <= LIVE_LOCATION_LIMIT
+                ) && info.timestamp.as_secs() - message.timestamp <= LIVE_LOCATION_LIMIT
             })
     }
 
@@ -5861,7 +6002,7 @@ impl Worker {
                 push_name.as_ref().map(ToString::to_string)
             },
             from_me,
-            timestamp: info.timestamp.timestamp(),
+            timestamp: info.timestamp.as_secs(),
             content: match unavailable {
                 // A live location keeps moving on the phone only, so say
                 // where to follow it rather than that it is on its way.
@@ -6071,7 +6212,7 @@ impl Worker {
             .quoted_message
             .as_option()
             .map(|quoted| {
-                let base = quoted.get_base_message();
+                let base = quoted.base_message();
                 let content = classify(quoted);
                 (
                     content.as_ref().map(Content::summary).unwrap_or_default(),
@@ -6214,6 +6355,22 @@ impl Worker {
             let parsed = tokio::task::spawn_blocking(move || parse_history(&compressed)).await;
             match parsed {
                 Ok(Ok(mut parsed)) => {
+                    let (standalone, metadata, add_ons, parsed_pins) = parsed.chats.iter().fold(
+                        (0, 0, 0, 0),
+                        |(standalone, metadata, add_ons, pins), chat| {
+                            (
+                                standalone + chat.diagnostics.standalone_pins,
+                                metadata + chat.diagnostics.pin_metadata,
+                                add_ons + chat.diagnostics.pin_add_ons,
+                                pins + chat.pins.len(),
+                            )
+                        },
+                    );
+                    if announced || standalone + metadata + add_ons > 0 {
+                        log::info!(
+                            "history pins: standalone={standalone}, metadata={metadata}, add_ons={add_ons}, parsed={parsed_pins}"
+                        );
+                    }
                     if !on_demand {
                         let deferred = self.defer_archived_history(&mut parsed);
                         if deferred > 0 {
@@ -7044,6 +7201,7 @@ impl Worker {
             // the reader made reports the silence, once per chat; later
             // retries back off quietly.
             if explicit && self.older_warned.insert(chat) {
+                log::info!("older history: no matching reply before timeout");
                 self.emit(Event::Error(
                     "Your phone did not send older messages. Check that it is online".to_owned(),
                 ));
@@ -8136,6 +8294,41 @@ impl Worker {
                     };
                     let _ = events.send(event);
                     waker.wake();
+                });
+            }
+            Command::AttachmentMissing {
+                chat,
+                message,
+                card,
+                path,
+            } => self.attachment_missing(&chat, &message, card, &path),
+            Command::ShowFileInFolder {
+                chat,
+                message,
+                path,
+            } => {
+                let events = self.events.clone();
+                let waker = self.waker.clone();
+                let commands = self.commands.clone();
+                tokio::task::spawn_blocking(move || match crate::opener::show_in_folder(&path) {
+                    Ok(()) => {}
+                    Err(crate::opener::RevealError::Missing) => {
+                        let _ = commands.send(Command::AttachmentMissing {
+                            chat,
+                            message,
+                            card: None,
+                            path,
+                        });
+                        let _ = events.send(Event::Error(
+                            "This file is no longer on this computer. Download it again."
+                                .to_owned(),
+                        ));
+                        waker.wake();
+                    }
+                    Err(crate::opener::RevealError::Other(error)) => {
+                        let _ = events.send(Event::Error(error));
+                        waker.wake();
+                    }
                 });
             }
             Command::OpenLog(path) => {
@@ -9889,7 +10082,7 @@ impl Worker {
                 .ok()
                 .flatten()
                 .and_then(|raw| wa::Message::decode_from_slice(&raw).ok())
-                .is_some_and(|message| frequently_forwarded(message.get_base_message()))
+                .is_some_and(|message| frequently_forwarded(message.base_message()))
         }))
     }
 
@@ -10120,7 +10313,7 @@ impl Worker {
         // The forward goes without the people it mentions, so nobody is
         // tagged again; their tokens become names, in it and in our copy, or
         // both would show a bare number or privacy id (#1048).
-        let names = self.forward_mention_names(original.get_base_message());
+        let names = self.forward_mention_names(original.base_message());
         spell_out_body(&mut message, &names);
         let mut source = source;
         spell_out_content(&mut source.content, &names);
@@ -10360,7 +10553,7 @@ impl Worker {
             );
             return;
         };
-        let original = message.get_base_message();
+        let original = message.base_message();
         let base = match interactive::image_at(original, card) {
             Some(image) => {
                 let mut proto = wa::Message::default();
@@ -10580,14 +10773,22 @@ impl Worker {
                         }
                     }
                 }
-                match fetch_attachment(&client, &*downloadable, &dir, &path, limit, keep_others)
-                    .await
+                match fetch_attachment_checked(
+                    &client,
+                    &*downloadable,
+                    &dir,
+                    &path,
+                    limit,
+                    keep_others,
+                )
+                .await
                 {
                     Ok(path) => Ok(path),
-                    Err(error) => {
-                        let text = error.to_string();
-                        let expired = ["403", "404", "410"].iter().any(|code| text.contains(code));
-                        match (&jid, expired && reupload && !media_key.is_empty()) {
+                    Err(FetchFailure { text, stale }) => {
+                        // Old media from history sync usually fails this way:
+                        // its CDN link expired weeks ago. Only the phone can
+                        // put it back, so it is asked to re-upload, once.
+                        match (&jid, stale && reupload && !media_key.is_empty()) {
                             (Some(jid), true) => {
                                 // Ask the phone to re-upload expired media, then retry once.
                                 let target = whatsapp_rust::MessageId::new(&id).and_then(|id| {
@@ -10605,7 +10806,7 @@ impl Worker {
                                 };
                                 let request = MediaReuploadRequest { target, media_key };
                                 match client.media_reupload().request(&request).await {
-                                    Ok(MediaRetryResult::Success { direct_path }) => {
+                                    Ok(MediaRetryResult::Success { direct_path, .. }) => {
                                         match refreshed(direct_path) {
                                             Some(again) => {
                                                 fetch_attachment(
@@ -10621,12 +10822,17 @@ impl Worker {
                                             None => Err(text),
                                         }
                                     }
-                                    Ok(_) => {
-                                        Err("No longer available on WhatsApp's servers".to_owned())
+                                    Ok(outcome) => {
+                                        log::info!("media re-upload refused: {outcome:?}");
+                                        Err(REUPLOAD_REFUSED_ERROR.to_owned())
                                     }
-                                    Err(_error) => {
-                                        log::info!("media re-upload was not granted");
-                                        Err("No longer available on WhatsApp's servers".to_owned())
+                                    Err(error) => {
+                                        // Usually the phone is offline or
+                                        // slow to answer: a later try can
+                                        // still work, so it is not called gone.
+                                        let _ = error;
+                                        log::info!("media re-upload got no answer");
+                                        Err(REUPLOAD_UNANSWERED_ERROR.to_owned())
                                     }
                                 }
                             }
@@ -12405,7 +12611,7 @@ impl Worker {
 // --- free helpers ----------------------------------------------------------
 
 fn outgoing_forward(original: &wa::Message, expiration: Option<u32>) -> (wa::Message, Option<u32>) {
-    let mut message = original.get_base_message().prepare_for_forward();
+    let mut message = original.base_message().prepare_for_forward();
     if let Some(mut context) = context_of(&message).cloned() {
         // A forward belongs to the destination chat. The library retains the
         // source timer, including when the destination has no timer at all.
@@ -12660,16 +12866,30 @@ fn extension_for(mime: &str, file_name: Option<&str>) -> String {
     })
 }
 
+/// The most bytes a media file's name keeps before its extension. Linux and
+/// macOS allow 255 bytes in one name (Windows 255 UTF-16 units, which a name
+/// never has more of than UTF-8 bytes), and it must still fit with a `.` and
+/// a validated extension (17 bytes at most), a ` (999)` copy number from
+/// `publish_beside` (6), and the hidden staging file's `.` and
+/// `.{16 hex digits}.part` (23).
+const MAX_STEM_BYTES: usize = 200;
+
+/// Cuts `text` to at most `max` bytes, never inside a character.
+fn cut_to_bytes(text: &mut String, max: usize) {
+    text.truncate(text.floor_char_boundary(max));
+}
+
 /// A document's own name in the reader's download folder, made safe for
 /// every platform's file system: no path, no characters Windows refuses, no
-/// device names, no leading dot, at most 120 characters before a validated
-/// extension. `None` when nothing of the name is left.
+/// device names, no leading dot, at most 120 characters and
+/// `MAX_STEM_BYTES` bytes before a validated extension. `None` when nothing
+/// of the name is left.
 fn named_media_path(dir: &Path, mime: &str, file_name: &str) -> Option<PathBuf> {
     let extension = extension_for(mime, Some(file_name));
     // Only the last component of whatever path the sender's name holds.
     let name = file_name.rsplit(['/', '\\']).next().unwrap_or_default();
     let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
-    let stem: String = stem
+    let mut stem: String = stem
         .chars()
         .map(|c| {
             if c.is_control()
@@ -12683,6 +12903,9 @@ fn named_media_path(dir: &Path, mime: &str, file_name: &str) -> Option<PathBuf> 
         })
         .take(120)
         .collect();
+    // Chinese, Japanese and Korean characters take three bytes each and emoji
+    // four, so 120 of them would not fit.
+    cut_to_bytes(&mut stem, MAX_STEM_BYTES);
     let stem = stem
         .trim_start_matches(['.', ' '])
         .trim_end_matches(['.', ' ']);
@@ -12705,7 +12928,14 @@ fn named_media_path(dir: &Path, mime: &str, file_name: &str) -> Option<PathBuf> 
 fn media_path(dir: &Path, chat: &str, id: &str, mime: &str, file_name: Option<&str>) -> PathBuf {
     let extension = extension_for(mime, file_name);
     let stem = match file_name.and_then(|name| Path::new(name).file_stem()?.to_str()) {
-        Some(name) => format!("{}-{}", sanitize(id), sanitize(name)),
+        Some(name) => {
+            // A sender's document name can be any length, so only it is cut:
+            // the id stays whole and keeps every message's file its own.
+            let id = sanitize(id);
+            let mut name = sanitize(name);
+            cut_to_bytes(&mut name, MAX_STEM_BYTES.saturating_sub(id.len() + 1));
+            format!("{id}-{name}")
+        }
         None => format!("{}-{}", sanitize(chat), sanitize(id)),
     };
     // The stem contains only ASCII alphanumerics, '_' and '-', and the validated
@@ -12912,7 +13142,7 @@ fn silence_everyone(context: &mut wa::ContextInfo) {
     };
     // Quotes may retain protocol wrappers, while set_context_info operates on
     // the core body. Keep that body when replacing the quoted copy.
-    let mut base = quoted.get_base_message().clone();
+    let mut base = quoted.base_message().clone();
     let Some(mut inner) = context_of(&base).cloned() else {
         return;
     };
@@ -12953,7 +13183,7 @@ fn group_mentioned(base: &wa::Message) -> Option<&wa::Message> {
     base.group_mentioned_message
         .as_option()
         .and_then(|wrapper| wrapper.message.as_option())
-        .map(|inner| inner.get_base_message())
+        .map(|inner| inner.base_message())
         .filter(|inner| inner.text_content().is_some())
 }
 
@@ -13233,8 +13463,44 @@ fn sticker_of(base: &wa::Message) -> Option<&wa::message::StickerMessage> {
 /// traffic. Takes the whole message, wrappers included: view-once media
 /// arrives wrapped, and WhatsApp keeps it for the phone, so a linked device
 /// shows a placeholder instead of an attachment that cannot be fetched.
+/// The message inside the wrappers that only carry another copy of it: the
+/// device-sent copy, then the disappearing, view-once, document-with-caption
+/// and edit wrappers, peeled once each in that order. whatsapp-rust's
+/// `get_base_message` peels every future-proof wrapper since its #2076,
+/// among them the associated child that makes a message a motion photo's clip
+/// or an HD copy, a group status mention, and a bot invocation, all of which
+/// are read from the message holding the wrapper here.
+pub(crate) trait BaseMessage {
+    fn base_message(&self) -> &wa::Message;
+}
+
+impl BaseMessage for wa::Message {
+    fn base_message(&self) -> &wa::Message {
+        let mut current = self;
+        macro_rules! peel {
+            ($field:ident) => {
+                if let Some(inner) = current
+                    .$field
+                    .as_option()
+                    .and_then(|wrapper| wrapper.message.as_option())
+                {
+                    current = inner;
+                }
+            };
+        }
+        peel!(device_sent_message);
+        peel!(ephemeral_message);
+        peel!(view_once_message);
+        peel!(view_once_message_v2);
+        peel!(view_once_message_v2_extension);
+        peel!(document_with_caption_message);
+        peel!(edited_message);
+        current
+    }
+}
+
 fn classify(message: &wa::Message) -> Option<Content> {
-    let content = classify_base(message.get_base_message())?;
+    let content = classify_base(message.base_message())?;
     // Interactive messages travel in the same wrapper, so only media turns
     // into a placeholder.
     if message.is_view_once()
@@ -13951,9 +14217,9 @@ async fn upload_media(
     media_type: MediaType,
 ) -> anyhow::Result<whatsapp_rust::upload::UploadResponse> {
     let Ok(reporter) = UPLOAD.try_with(UploadReporter::clone) else {
-        return client
+        return Ok(client
             .upload(data.clone(), media_type, UploadOptions::default())
-            .await;
+            .await?);
     };
     let file_length = data.len() as u64;
     // Lend the buffer to the blocking task and take it back, so the caller's
@@ -13979,7 +14245,7 @@ async fn upload_media(
         bytes: SharedBytes(Arc::new(encrypted.data_to_upload)),
         reporter,
     };
-    client.upload_stream(source, info, media_type).await
+    Ok(client.upload_stream(source, info, media_type).await?)
 }
 
 /// Uploads a recording and builds a push-to-talk message with waveform.
@@ -14702,6 +14968,7 @@ fn parse_conversation(conversation: wa::Conversation) -> ParsedChat {
             continue;
         };
         let Some(original) = info.message.as_option() else {
+            read_attached_history_pins(info, &id, &mut diagnostics, &mut pins);
             // A missed call the phone filed as a bare notice.
             if let Some(content) = info.message_stub_type.and_then(calls::missed_call_stub) {
                 let from_me = key.from_me.unwrap_or(false);
@@ -14742,7 +15009,7 @@ fn parse_conversation(conversation: wa::Conversation) -> ParsedChat {
         let from_me = key.from_me.unwrap_or(false);
         let timestamp = info.message_timestamp.unwrap_or(0) as i64;
         newest = newest.max(timestamp);
-        let base = original.get_base_message();
+        let base = original.base_message();
         if let Some(protocol) = base.protocol_message.as_option()
             && protocol.r#type == Some(wa::message::protocol_message::Type::MESSAGE_EDIT)
         {
@@ -14789,7 +15056,8 @@ fn parse_conversation(conversation: wa::Conversation) -> ParsedChat {
         });
         let edited = snapshot.is_some() || original.edited_message.is_set();
         diagnostics.edit_snapshots += usize::from(snapshot.is_some());
-        let base = message.get_base_message();
+        read_attached_history_pins(info, &id, &mut diagnostics, &mut pins);
+        let base = message.base_message();
         if let Some(protocol) = base.protocol_message.as_option() {
             if protocol.r#type == Some(wa::message::protocol_message::Type::MESSAGE_EDIT) {
                 diagnostics.invalid_edits += 1;
@@ -14851,6 +15119,7 @@ fn parse_conversation(conversation: wa::Conversation) -> ParsedChat {
             continue;
         }
         if let Some(pin) = base.pin_in_chat_message.as_option() {
+            diagnostics.standalone_pins += 1;
             let duration = base
                 .message_context_info
                 .as_option()
@@ -15010,7 +15279,7 @@ fn parse_conversation(conversation: wa::Conversation) -> ParsedChat {
                     .and_then(|context| context.message_secret.clone())
                     .or_else(|| {
                         original
-                            .get_base_message()
+                            .base_message()
                             .message_context_info
                             .as_option()
                             .and_then(|context| context.message_secret.clone())
@@ -15086,6 +15355,110 @@ fn pin_action(pin: &wa::message::PinInChatMessage, duration: u32) -> Option<(Str
     Some((id, pinned, duration))
 }
 
+/// A history snapshot can attach a pin to the message it affects. Use the
+/// message's archive id, which may differ from the outer key for an edit.
+/// The add-on key, when present, names the action and its author.
+fn read_attached_history_pins(
+    info: &wa::WebMessageInfo,
+    target: &str,
+    diagnostics: &mut HistoryDiagnostics,
+    pins: &mut Vec<HistoryPin>,
+) {
+    let snapshot_pin = |pinned, server_ms, sender_ms, duration, actor: Option<&wa::MessageKey>| {
+        // Use the action's time to order replays and calculate expiry. The
+        // parent may be months older than its pin and cannot supply this time.
+        let at = [server_ms, sender_ms]
+            .into_iter()
+            .flatten()
+            .map(|ms: i64| ms / 1000)
+            .find(|&at| at > 0)?;
+        let actor = actor.filter(|key| {
+            key.id
+                .as_deref()
+                .is_some_and(|id| !id.is_empty() && id != target)
+        });
+        Some(HistoryPin {
+            target: target.to_owned(),
+            pinned,
+            duration_secs: duration,
+            at,
+            pinner: crate::archive::Pinner {
+                by_me: actor.and_then(|key| key.from_me).unwrap_or(false),
+                sender: actor
+                    .and_then(|key| key.participant.clone().or_else(|| key.remote_jid.clone()))
+                    .unwrap_or_default(),
+            },
+        })
+    };
+    let duration_of =
+        |context: &wa::MessageAddOnContextInfo| context.message_add_on_duration_in_secs;
+
+    if let Some(pin) = info.pin_in_chat.as_option() {
+        diagnostics.pin_metadata += 1;
+        use wa::pin_in_chat::Type;
+        let pinned = match pin.r#type {
+            Some(Type::PinForAll) => Some(true),
+            Some(Type::UnpinForAll) => Some(false),
+            _ => None,
+        };
+        if let Some(pinned) = pinned {
+            pins.extend(snapshot_pin(
+                pinned,
+                pin.server_timestamp_ms,
+                pin.sender_timestamp_ms,
+                pin.message_add_on_context_info
+                    .as_option()
+                    .and_then(duration_of)
+                    .unwrap_or(0),
+                pin.key.as_option(),
+            ));
+        }
+    }
+    for add_on in &info.message_add_ons {
+        if add_on.message_add_on_type != Some(wa::message_add_on::MessageAddOnType::PinInChat) {
+            continue;
+        }
+        diagnostics.pin_add_ons += 1;
+        let Some(message) = add_on
+            .message_add_on
+            .as_option()
+            .map(BaseMessage::base_message)
+        else {
+            continue;
+        };
+        let Some(pin) = message.pin_in_chat_message.as_option() else {
+            continue;
+        };
+        use wa::message::pin_in_chat_message::Type;
+        let pinned = match pin.r#type {
+            Some(Type::PinForAll) => true,
+            Some(Type::UnpinForAll) => false,
+            _ => continue,
+        };
+        if pin.key.as_option().and_then(|key| key.id.as_deref()) != Some(target) {
+            continue;
+        }
+        let duration = add_on
+            .add_on_context_info
+            .as_option()
+            .and_then(duration_of)
+            .or_else(|| {
+                message
+                    .message_context_info
+                    .as_option()
+                    .and_then(|context| context.message_add_on_duration_in_secs)
+            })
+            .unwrap_or(0);
+        pins.extend(snapshot_pin(
+            pinned,
+            add_on.server_timestamp_ms,
+            add_on.sender_timestamp_ms.or(pin.sender_timestamp_ms),
+            duration,
+            add_on.message_add_on_key.as_option(),
+        ));
+    }
+}
+
 /// Displayed emoji for a reaction: `text`, else `groupingKey` when text is empty.
 fn reaction_emoji(text: Option<&str>, grouping_key: Option<&str>) -> Option<String> {
     [text, grouping_key]
@@ -15098,7 +15471,7 @@ fn reaction_emoji(text: Option<&str>, grouping_key: Option<&str>) -> Option<Stri
 
 fn message_secret_from_raw(raw: &[u8]) -> Option<Vec<u8>> {
     let message = wa::Message::decode_from_slice(raw).ok()?;
-    let base = message.get_base_message();
+    let base = message.base_message();
     message
         .message_context_info
         .as_option()
@@ -15176,6 +15549,90 @@ mod tests {
         ));
         worker.watch_link();
         assert!(events.try_recv().is_err(), "only one recovery is requested");
+    }
+
+    /// A client that never dials out, and the folder its session lives in.
+    async fn offline_client() -> (Arc<Client>, tempfile::TempDir) {
+        let directory = tempfile::tempdir().unwrap();
+        let store = whatsapp_rust::store::SqliteStore::open(
+            directory.path().join("session.db").to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        let bot = Bot::builder().with_backend(store).build().await.unwrap();
+        (bot.client(), directory)
+    }
+
+    fn ago(by: Duration) -> Instant {
+        Instant::now().checked_sub(by).unwrap()
+    }
+
+    /// A wake redials a link that already dropped or is stuck dialing, not
+    /// only a connected one, and a second nudge right after dials nothing.
+    #[tokio::test]
+    async fn a_wake_redials_a_dropped_or_dialing_link_once_per_debounce() {
+        let (mut worker, events, _commands, _wa) = super::receipt_tests::worker();
+        let (client, _directory) = offline_client().await;
+        worker.client = Some(client);
+        worker.status = LinkStatus::Disconnected {
+            reason: "asleep".into(),
+        };
+        worker.resumed();
+        assert!(matches!(worker.status, LinkStatus::Connecting));
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            Event::Link(LinkStatus::Connecting)
+        ));
+        let first = worker.last_resume_reconnect.expect("redialed");
+
+        // The network returning a second later shares the same redial.
+        worker.status = LinkStatus::Disconnected {
+            reason: "offline".into(),
+        };
+        worker.resumed();
+        assert_eq!(worker.last_resume_reconnect, Some(first));
+        assert!(matches!(worker.status, LinkStatus::Disconnected { .. }));
+        assert!(events.try_recv().is_err(), "debounced");
+
+        // Past the debounce, a link still dialing is redialed.
+        worker.last_resume_reconnect = Some(ago(link_watch::RESUME_DEBOUNCE));
+        worker.status = LinkStatus::Connecting;
+        worker.resumed();
+        assert!(worker.last_resume_reconnect.unwrap().elapsed() < link_watch::RESUME_DEBOUNCE);
+
+        // A logged-out account is left alone.
+        worker.last_resume_reconnect = None;
+        worker.status = LinkStatus::LoggedOut;
+        worker.resumed();
+        assert!(worker.last_resume_reconnect.is_none());
+        assert!(matches!(worker.status, LinkStatus::LoggedOut));
+    }
+
+    /// A reconnect parked in the library's backoff is redialed after
+    /// `RECOVERY_LIMIT`, and a check arriving far too late (the process was
+    /// frozen through a sleep the system did not report) redials at once.
+    #[tokio::test]
+    async fn a_link_stuck_reconnecting_is_redialed_and_a_late_check_reads_as_a_wake() {
+        let (mut worker, events, _commands, _wa) = super::receipt_tests::worker();
+        let (client, _directory) = offline_client().await;
+        worker.client = Some(client);
+        worker.status = LinkStatus::Disconnected {
+            reason: "backoff".into(),
+        };
+        worker.recovering_since = Some(ago(link_watch::RECOVERY_LIMIT - Duration::from_secs(1)));
+        worker.watch_link();
+        assert!(worker.recovering_since.unwrap().elapsed() >= Duration::from_secs(30));
+
+        worker.recovering_since = Some(ago(link_watch::RECOVERY_LIMIT));
+        worker.watch_link();
+        assert!(worker.recovering_since.unwrap().elapsed() < Duration::from_secs(5));
+        assert!(matches!(worker.status, LinkStatus::Disconnected { .. }));
+        assert!(events.try_recv().is_err());
+
+        worker.last_watch = Some(ago(link_watch::CHECK_INTERVAL + link_watch::SLEEP_GAP));
+        worker.watch_link();
+        assert!(matches!(worker.status, LinkStatus::Connecting));
+        assert!(worker.last_resume_reconnect.is_some());
     }
 
     /// A failed number check leaves contacts and conversation state unchanged.
@@ -16190,6 +16647,67 @@ mod tests {
         ] {
             let path = named(hostile).unwrap();
             assert_eq!(path.parent(), Some(dir), "{hostile}");
+        }
+    }
+
+    /// Every name a download writes (the file, a numbered copy beside it, and
+    /// its hidden `.part` staging file) must fit the 255 bytes Linux and macOS
+    /// allow in one name, or the download fails with "File name too long".
+    #[test]
+    fn long_document_names_fit_the_file_system() {
+        const NAME_MAX: usize = 255;
+        let dir = Path::new("/downloads");
+        let id = "3EB0C431C26A1916E9A5F2";
+        let names = [
+            "a".repeat(300) + ".pdf",
+            // 3 bytes a character in UTF-8.
+            "報告書".repeat(40) + ".pdf",
+            // 4 bytes a character in UTF-8.
+            "📄".repeat(120) + ".pdf",
+        ];
+        let mut too_long = Vec::new();
+        for name in &names {
+            let paths = [
+                (
+                    "cache",
+                    media_path(dir, "1@s.whatsapp.net", id, "application/pdf", Some(name)),
+                ),
+                (
+                    "download folder",
+                    named_media_path(dir, "application/pdf", name).expect("a name is left"),
+                ),
+            ];
+            for (kind, path) in paths {
+                for candidate in [
+                    path.clone(),
+                    numbered_path(&path, 999),
+                    temporary_attachment_path(&numbered_path(&path, 999)),
+                ] {
+                    let bytes = candidate.file_name().unwrap().len();
+                    if bytes > NAME_MAX {
+                        too_long.push(format!(
+                            "{kind}: a {}-character name became {bytes} bytes",
+                            name.chars().count()
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(too_long.is_empty(), "{}", too_long.join("\n"));
+
+        // Cutting never touches the id, so two messages keep two files.
+        let long_id = "A".repeat(220);
+        for name in [None, Some(names[0].as_str())] {
+            let path = |last| {
+                media_path(
+                    dir,
+                    "1@s.whatsapp.net",
+                    &format!("{long_id}{last}"),
+                    "application/pdf",
+                    name,
+                )
+            };
+            assert_ne!(path('1'), path('2'), "{name:?}");
         }
     }
 
@@ -18172,7 +18690,7 @@ mod tests {
         // The mentions of people inside still reach the row.
         let message = tagging("hello");
         assert_eq!(
-            mentioned_of(message.get_base_message()),
+            mentioned_of(message.base_message()),
             ["15550001111@s.whatsapp.net"]
         );
     }
@@ -18898,7 +19416,7 @@ mod tests {
         source.non_jid_mentions = Some(1);
         let original = wa::Message::text_with_context(text.clone(), source);
 
-        let names = worker.forward_mention_names(original.get_base_message());
+        let names = worker.forward_mention_names(original.base_message());
         let spelled = format!(
             "@Ada Lovelace @Grace @{} @100000000009 @Carmine, see @all",
             crate::util::phone("4915700000003")
@@ -18978,7 +19496,7 @@ mod tests {
         let quoted = context.quoted_message.as_option().unwrap();
         assert_eq!(quoted.text_content(), Some("wrapped @all"));
         assert_eq!(
-            context_of(quoted.get_base_message()).and_then(|inner| inner.non_jid_mentions),
+            context_of(quoted.base_message()).and_then(|inner| inner.non_jid_mentions),
             Some(2)
         );
     }
@@ -19100,7 +19618,7 @@ mod tests {
                 assert!(
                     matches!(classify(&message), Some(Content::Audio { voice_note: note, .. }) if note == voice_note)
                 );
-                assert_eq!(forwarded_of(message.get_base_message()), forwarded);
+                assert_eq!(forwarded_of(message.base_message()), forwarded);
             }
         }
     }
@@ -19524,6 +20042,68 @@ mod receipt_tests {
                 Some(group),
                 "the metadata is refreshed too"
             );
+        }
+    }
+
+    /// An admin removing us leaves the group as our own leave does, whether
+    /// the notice names us by our id, our phone number or our privacy id; a
+    /// notice removing someone else does not.
+    #[tokio::test]
+    async fn a_remove_notice_naming_us_leaves_the_group() {
+        use whatsapp_rust::wacore::stanza::groups::{
+            GroupNotificationAction, GroupParticipantInfo,
+        };
+        let (mut worker, _events, _inbox, _wa) = worker();
+        let our_lid = "15550009999@lid";
+        worker.me_pn = Some(ME.into());
+        worker.me_lid = Some(our_lid.into());
+        let members = [PEER.to_owned(), ME.to_owned()];
+        let member = |jid: &str, phone_number: Option<&str>, lid: Option<&str>| {
+            let parse = |jid: &str| jid.parse().unwrap();
+            GroupParticipantInfo::builder()
+                .jid(parse(jid))
+                .maybe_phone_number(phone_number.map(parse))
+                .maybe_lid(lid.map(parse))
+                .build()
+        };
+        let removed = |group: &str, participant: GroupParticipantInfo, at: i64| {
+            wa_events::Event::GroupUpdate(
+                wa_events::GroupUpdate::builder()
+                    .group_jid(group.parse().unwrap())
+                    .timestamp(whatsapp_rust::wacore::time::from_secs(at).unwrap())
+                    .is_lid_addressing_mode(false)
+                    .action(Box::new(
+                        GroupNotificationAction::remove()
+                            .participants(vec![participant])
+                            .build(),
+                    ))
+                    .build(),
+            )
+        };
+
+        // Named by our id, by our phone number beside a privacy id, and by our
+        // privacy id beside a phone number.
+        for (group, us) in [
+            ("123-654@g.us", member(ME, None, None)),
+            ("123-655@g.us", member(PEER_LID, Some(ME), None)),
+            ("123-656@g.us", member(PEER, None, Some(our_lid))),
+        ] {
+            worker.archive.ensure_chat(group, "Weekend plans").unwrap();
+            worker
+                .archive
+                .set_group_info(group, None, &members, false)
+                .unwrap();
+            worker
+                .handle_wa_event(Arc::new(removed(group, member(PEER, None, None), 100)))
+                .await;
+            assert!(!worker.archive.chat(group).unwrap().unwrap().left);
+            worker
+                .handle_wa_event(Arc::new(removed(group, us, 100)))
+                .await;
+            let chat = worker.archive.chat(group).unwrap().unwrap();
+            assert!(chat.left, "{group}");
+            assert!(chat.read_only, "{group}");
+            assert_eq!(chat.participants, [PEER], "{group}");
         }
     }
 
@@ -20284,11 +20864,11 @@ mod receipt_tests {
         assert!(queue.remaining.is_empty());
     }
 
-    /// A later lock, departure, or privacy reset prevents a queued send and
+    /// A later departure, read-only change, or privacy reset prevents a queued send and
     /// leaves an explicit failure, without blocking other authorized recipients.
     #[test]
     fn queued_forwards_recheck_destination_authority_before_starting() {
-        for unavailable in ["locked", "left", "read-only", "privacy"] {
+        for unavailable in ["left", "read-only", "privacy"] {
             let (mut worker, _events, _inbox, _wa) = worker();
             worker.privacy_ready = true;
             let chat = Chat::new(PEER.to_owned(), "Fixture".to_owned());
@@ -20311,7 +20891,6 @@ mod receipt_tests {
                 None,
             );
             match unavailable {
-                "locked" => worker.archive.set_locked(PEER, true).unwrap(),
                 "left" => worker.archive.set_left(PEER, true).unwrap(),
                 "read-only" => worker
                     .archive
@@ -20340,7 +20919,7 @@ mod receipt_tests {
         let blocked = "blocked@s.whatsapp.net".to_owned();
         let chat = Chat::new(blocked.clone(), "Fixture".to_owned());
         worker.archive.upsert_chat(&chat).unwrap();
-        worker.archive.set_locked(&blocked, true).unwrap();
+        worker.archive.set_left(&blocked, true).unwrap();
         queue
             .push(vec![
                 (
@@ -20733,6 +21312,9 @@ mod receipt_tests {
             receipts_pruned: Instant::now(),
             early: Default::default(),
             link_watch: Default::default(),
+            last_resume_reconnect: None,
+            recovering_since: None,
+            last_watch: None,
             forward_queue: None,
         };
         worker.archive.set_meta("me_pn", ME).unwrap();
@@ -20766,7 +21348,7 @@ mod receipt_tests {
             let mut message = own_message(id, 1);
             let Some(Content::Image {
                 mut media, caption, ..
-            }) = classify_base(raw.get_base_message())
+            }) = classify_base(raw.base_message())
             else {
                 panic!("not an image");
             };
@@ -21483,6 +22065,110 @@ mod receipt_tests {
             parsed.pins[0].pinner.by_me,
             "the notice says who pinned it, and this one is ours"
         );
+    }
+
+    #[test]
+    fn history_restores_a_pin_attached_to_an_older_message() {
+        let (mut worker, _, _, _) = worker();
+        let now = crate::util::now();
+        let mut body = wa::Message::default();
+        body.conversation = Some("A pinned message".into());
+        let mut entry = history_entry(PEER, "target", false, None, body, vec![], None);
+        let mut pin = wa::PinInChat::default();
+        pin.r#type = Some(wa::pin_in_chat::Type::PinForAll);
+        pin.server_timestamp_ms = Some((now - 120) * 1000);
+        let mut context = wa::MessageAddOnContextInfo::default();
+        context.message_add_on_duration_in_secs = Some(86_400);
+        pin.message_add_on_context_info = MessageField::some(context);
+        let mut actor = wa::MessageKey::default();
+        actor.id = Some("pin-action".into());
+        actor.from_me = Some(true);
+        pin.key = MessageField::some(actor);
+        entry.message.get_or_insert_default().pin_in_chat = MessageField::some(pin);
+
+        file_history_entries(&mut worker, vec![entry.clone()]);
+        let pins = worker.archive.chat_pins(PEER, now).unwrap();
+        assert_eq!(pins.len(), 1);
+        assert_eq!(pins[0].id, "target");
+        assert_eq!(pins[0].text, "A pinned message");
+        assert_eq!(pins[0].pinned_at, now - 120);
+        assert_eq!(pins[0].expires_at, now - 120 + 86_400);
+        assert!(pins[0].pinner.by_me);
+
+        worker.archive.unpin(PEER, "target", now).unwrap();
+        file_history_entries(&mut worker, vec![entry]);
+        assert!(worker.archive.chat_pins(PEER, now).unwrap().is_empty());
+    }
+
+    #[test]
+    fn history_restores_attached_pins_under_an_edited_messages_original_id() {
+        let now = crate::util::now();
+        let mut snapshot = wa::Message::default();
+        let mut edit = wa::message::ProtocolMessage::default();
+        edit.r#type = Some(wa::message::protocol_message::Type::MESSAGE_EDIT);
+        let mut original_key = wa::MessageKey::default();
+        original_key.id = Some("target".into());
+        edit.key = MessageField::some(original_key);
+        edit.edited_message = MessageField::some(wa::Message::text("Edited fixture"));
+        snapshot.protocol_message = MessageField::some(edit);
+
+        for add_on_format in [false, true] {
+            let (mut worker, _, _, _) = worker();
+            let mut entry =
+                history_entry(PEER, "edit-id", true, None, snapshot.clone(), vec![], None);
+            let info = entry.message.get_or_insert_default();
+            if add_on_format {
+                let mut action = wa::Message::default();
+                action.pin_in_chat_message = MessageField::some(target_pin());
+                let mut add_on = wa::MessageAddOn::default();
+                add_on.message_add_on_type = Some(wa::message_add_on::MessageAddOnType::PinInChat);
+                add_on.message_add_on = MessageField::some(action);
+                add_on.server_timestamp_ms = Some(now * 1000);
+                info.message_add_ons.push(add_on);
+            } else {
+                let mut pin = wa::PinInChat::default();
+                pin.r#type = Some(wa::pin_in_chat::Type::PinForAll);
+                pin.server_timestamp_ms = Some(now * 1000);
+                info.pin_in_chat = MessageField::some(pin);
+            }
+
+            file_history_entries(&mut worker, vec![entry]);
+            let pins = worker.archive.chat_pins(PEER, now).unwrap();
+            assert_eq!(pins.len(), 1, "add-on format: {add_on_format}");
+            assert_eq!(pins[0].id, "target");
+            assert_eq!(pins[0].text, "Edited fixture");
+        }
+    }
+
+    #[test]
+    fn history_applies_a_pin_add_on_when_the_entry_has_no_body() {
+        let (mut worker, _, _, _) = worker();
+        let now = crate::util::now();
+        let mut body = wa::Message::default();
+        body.conversation = Some("Already archived".into());
+        let original = history_entry(PEER, "target", true, None, body, vec![], None);
+        file_history_entries(&mut worker, vec![original.clone()]);
+        worker
+            .archive
+            .pin(PEER, "target", now - 60, now + 60)
+            .unwrap();
+
+        let mut unpin = target_pin();
+        unpin.r#type = Some(wa::message::pin_in_chat_message::Type::UnpinForAll);
+        let mut action = wa::Message::default();
+        action.pin_in_chat_message = MessageField::some(unpin);
+        let mut add_on = wa::MessageAddOn::default();
+        add_on.message_add_on_type = Some(wa::message_add_on::MessageAddOnType::PinInChat);
+        add_on.message_add_on = MessageField::some(action);
+        add_on.sender_timestamp_ms = Some(now * 1000);
+        let mut entry = original;
+        let envelope = entry.message.get_or_insert_default();
+        envelope.message = MessageField::none();
+        envelope.message_add_ons.push(add_on);
+        file_history_entries(&mut worker, vec![entry]);
+
+        assert!(worker.archive.chat_pins(PEER, now).unwrap().is_empty());
+        assert!(worker.archive.message(PEER, "target").unwrap().is_some());
     }
 
     #[test]
@@ -23395,10 +24081,7 @@ mod receipt_tests {
                 .expect("sync creates the chat");
             assert_eq!(before.muted_until, enabled.then_some(0));
             assert_eq!(before.pinned, enabled);
-            assert_eq!(
-                before.pinned_at,
-                if enabled { time.timestamp_millis() } else { 0 }
-            );
+            assert_eq!(before.pinned_at, if enabled { time.as_millis() } else { 0 });
 
             let mut stale = history(0);
             stale.chats[0].pinned_at = Some(if enabled { 0 } else { 123_000 });
@@ -23481,7 +24164,7 @@ mod receipt_tests {
         let id = other.chats[0].id.clone();
         worker
             .archive
-            .set_archived_at(&id, false, time.timestamp_millis() + 1)
+            .set_archived_at(&id, false, time.as_millis() + 1)
             .unwrap();
         assert!(!worker.archive.chat(PEER).unwrap().unwrap().archived);
     }
@@ -24265,7 +24948,7 @@ mod receipt_tests {
         let quoted = context.quoted_message.as_option().expect("a quote");
         assert!(quoted.is_view_once());
         let image = quoted
-            .get_base_message()
+            .base_message()
             .image_message
             .as_option()
             .expect("quoted as a photo");
@@ -25125,7 +25808,7 @@ mod chat_removal_tests {
                     .chat_jid(CHAT.parse().unwrap())
                     .message_id("m100".to_owned())
                     .from_me(true)
-                    .timestamp(std::time::SystemTime::now().into())
+                    .timestamp(whatsapp_rust::wacore::time::now_utc())
                     .action(Box::default())
                     .from_full_sync(false)
                     .build(),
@@ -25184,7 +25867,7 @@ mod chat_removal_tests {
                     .chat_jid(CHAT.parse().unwrap())
                     .message_id(id.to_owned())
                     .from_me(true)
-                    .timestamp(std::time::SystemTime::now().into())
+                    .timestamp(whatsapp_rust::wacore::time::now_utc())
                     .action(Box::default())
                     .from_full_sync(false)
                     .build(),
@@ -25238,7 +25921,7 @@ mod chat_removal_tests {
                     .chat_jid(CHAT.parse().unwrap())
                     .message_id("m100".to_owned())
                     .from_me(true)
-                    .timestamp(std::time::SystemTime::now().into())
+                    .timestamp(whatsapp_rust::wacore::time::now_utc())
                     .action(Box::default())
                     .from_full_sync(false)
                     .build(),
@@ -25297,7 +25980,7 @@ mod chat_removal_tests {
                         .chat_jid(source.parse().unwrap())
                         .message_id("m100".to_owned())
                         .from_me(true)
-                        .timestamp(std::time::SystemTime::now().into())
+                        .timestamp(whatsapp_rust::wacore::time::now_utc())
                         .action(Box::default())
                         .from_full_sync(false)
                         .build(),
@@ -25346,7 +26029,7 @@ mod chat_removal_tests {
             .unwrap();
         for error in [
             AppStateError::NotConnected,
-            AppStateError::Internal(anyhow::anyhow!("fixture lost acknowledgement")),
+            AppStateError::Internal("fixture lost acknowledgement".into()),
             AppStateError::InvalidRequest("no app state sync key available".into()),
         ] {
             worker
@@ -25505,7 +26188,7 @@ mod chat_removal_tests {
                     wa_events::DeleteChatUpdate::builder()
                         .jid(CHAT.parse().unwrap())
                         .delete_media(false)
-                        .timestamp((std::time::UNIX_EPOCH + Duration::from_secs(300)).into())
+                        .timestamp(whatsapp_rust::wacore::time::from_secs(300).unwrap())
                         .action(Box::new({
                             let mut proto = wa::sync_action_value::DeleteChatAction::default();
                             proto.message_range = Some({
@@ -25685,7 +26368,7 @@ mod chat_removal_tests {
                         .chat_jid(CHAT.parse().unwrap())
                         .message_id("m100".to_owned())
                         .from_me(false)
-                        .timestamp(std::time::SystemTime::now().into())
+                        .timestamp(whatsapp_rust::wacore::time::now_utc())
                         .action(Box::default())
                         .from_full_sync(true)
                         .build(),
@@ -25866,7 +26549,7 @@ mod chat_removal_tests {
                     .chat_jid(group.parse().unwrap())
                     .message_id("own".to_owned())
                     .from_me(true)
-                    .timestamp(std::time::SystemTime::now().into())
+                    .timestamp(whatsapp_rust::wacore::time::now_utc())
                     .action(Box::default())
                     .from_full_sync(false)
                     .build(),
@@ -26084,7 +26767,7 @@ mod chat_removal_tests {
         let now = whatsapp_rust::wacore::time::now_utc();
         worker
             .archive
-            .star(CHAT, "m1", now.timestamp() + 10_000)
+            .star(CHAT, "m1", now.as_secs() + 10_000)
             .unwrap();
         worker.star_generation.insert((CHAT.into(), "m1".into()), 3);
         let stale = wa_events::StarUpdate::builder()
@@ -26685,6 +27368,107 @@ mod older_history_tests {
 }
 
 #[cfg(test)]
+mod missing_attachment_tests {
+    use super::*;
+
+    fn stored(worker: &Worker, path: &Path) -> Message {
+        let mut row = receipt_tests::own_message("file", 100);
+        row.edited = true;
+        let mut attachment = media(None, None, None, None);
+        attachment.path = Some(path.to_owned());
+        row.content = Content::Image {
+            motion: None,
+            caption: None,
+            media: attachment,
+        };
+        worker.archive.insert_message(&row, Some(b"keys")).unwrap();
+        row
+    }
+
+    fn path_of(worker: &Worker, row: &Message) -> Option<PathBuf> {
+        let row = worker.archive.message(&row.chat, &row.id).unwrap().unwrap();
+        row.content.media().unwrap().path.clone()
+    }
+
+    #[tokio::test]
+    async fn showing_a_missing_attachment_restores_its_download() {
+        let (mut worker, _events, mut commands, _) = receipt_tests::worker();
+        let gone = worker.dirs.media_cache_dir().join("gone.jpg");
+        let row = stored(&worker, &gone);
+        worker
+            .handle_command(Command::ShowFileInFolder {
+                chat: row.chat.clone(),
+                message: row.id.clone(),
+                path: gone.clone(),
+            })
+            .await;
+        let command = tokio::time::timeout(std::time::Duration::from_secs(2), commands.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(&command, Command::AttachmentMissing { chat, message, card: None, path } if chat == &row.chat && message == &row.id && path == &gone)
+        );
+        worker.handle_command(command).await;
+        assert_eq!(path_of(&worker, &row), None);
+    }
+
+    #[test]
+    fn a_failed_open_gives_the_message_its_download_back() {
+        let (mut worker, events, _, _) = receipt_tests::worker();
+        worker.privacy_ready = true;
+        let cache = worker.dirs.media_cache_dir();
+        std::fs::create_dir_all(&cache).unwrap();
+        let gone = cache.join("gone.jpg");
+        let row = stored(&worker, &gone);
+        worker.attachment_missing(&row.chat, &row.id, None, &gone);
+        assert_eq!(path_of(&worker, &row), None);
+        let kept = worker.archive.message(&row.chat, &row.id).unwrap().unwrap();
+        assert!(kept.edited, "the rest of the message stays");
+        assert_eq!(
+            worker.archive.raw(&row.chat, &row.id).unwrap().as_deref(),
+            Some(b"keys".as_slice()),
+            "and the keys to fetch it again"
+        );
+        assert!(
+            events
+                .try_iter()
+                .any(|event| matches!(event, Event::MessageUpdated(_)))
+        );
+    }
+
+    #[test]
+    fn a_failed_open_repoints_a_moved_file() {
+        let (mut worker, _, _, _) = receipt_tests::worker();
+        worker.privacy_ready = true;
+        let cache = worker.dirs.media_cache_dir();
+        std::fs::create_dir_all(&cache).unwrap();
+        let copy = cache.join("moved.jpg");
+        std::fs::write(&copy, b"jpeg").unwrap();
+        let gone = cache.join("old").join("moved.jpg");
+        let row = stored(&worker, &gone);
+        worker.attachment_missing(&row.chat, &row.id, None, &gone);
+        assert_eq!(path_of(&worker, &row), Some(copy));
+    }
+
+    #[test]
+    fn only_the_file_still_named_and_really_gone_counts() {
+        let (mut worker, _, _, _) = receipt_tests::worker();
+        worker.privacy_ready = true;
+        let cache = worker.dirs.media_cache_dir();
+        std::fs::create_dir_all(&cache).unwrap();
+        let newer = cache.join("newer.jpg");
+        std::fs::write(&newer, b"jpeg").unwrap();
+        let row = stored(&worker, &newer);
+        worker.attachment_missing(&row.chat, &row.id, None, &newer);
+        assert_eq!(path_of(&worker, &row).as_ref(), Some(&newer), "it exists");
+        let other = cache.join("other.jpg");
+        worker.attachment_missing(&row.chat, &row.id, None, &other);
+        assert_eq!(path_of(&worker, &row), Some(newer), "another file");
+    }
+}
+
+#[cfg(test)]
 mod lottie_sticker_tests {
     use super::*;
 
@@ -26705,7 +27489,7 @@ mod lottie_sticker_tests {
             content,
             Content::Sticker { media, animated: true } if media.mime == "application/was"
         ));
-        assert!(sticker_of(message.get_base_message()).is_some());
+        assert!(sticker_of(message.base_message()).is_some());
     }
 
     #[test]
@@ -26748,7 +27532,7 @@ mod extended_poll_tests {
             Some(Content::Poll { question, options, state, .. })
                 if question == "Where?" && options == ["Here"] && state.hide_voter_names
         ));
-        assert!(polls::definition(message.get_base_message()).is_some());
+        assert!(polls::definition(message.base_message()).is_some());
     }
 
     #[test]

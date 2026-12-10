@@ -407,6 +407,7 @@ impl App {
                 | Action::OpenFile(_)
                 | Action::ViewDocument { .. }
                 | Action::OpenFolder(_)
+                | Action::ShowFileInFolder { .. }
                 // Messages carried out of it, or into it from another window.
                 | Action::ForwardDropped { .. }
                 | Action::ForwardHere { .. }

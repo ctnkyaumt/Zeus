@@ -38,6 +38,26 @@ pub fn perform(frame: &eframe::Frame) {
     platform::start(frame, &files);
 }
 
+/// `path` without the verbatim prefix `canonicalize` adds on Windows:
+/// `\\?\C:\x` becomes `C:\x` and `\\?\UNC\server\share` becomes
+/// `\\server\share`. The shell's path parser, unlike the file system, does
+/// not take the verbatim form. Other paths come back as they are.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn shell_path(path: &std::path::Path) -> PathBuf {
+    let Some(text) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    match text.strip_prefix(r"\\?\") {
+        // Only a drive path: other verbatim forms (volume GUIDs) have no
+        // plain spelling, so they are left for the shell to refuse.
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => path.to_path_buf(),
+    }
+}
+
 #[cfg(windows)]
 mod platform {
     use std::path::PathBuf;
@@ -68,7 +88,10 @@ mod platform {
         unsafe {
             let lists: Vec<*mut ITEMIDLIST> = files
                 .iter()
-                .map(|file| ILCreateFromPathW(&HSTRING::from(file.as_path())))
+                .map(|file| {
+                    let clean = super::shell_path(file);
+                    ILCreateFromPathW(&HSTRING::from(clean.as_path()))
+                })
                 .filter(|list| !list.is_null())
                 .collect();
             let constant: Vec<*const ITEMIDLIST> =
@@ -101,4 +124,28 @@ mod platform {
 #[cfg(not(windows))]
 mod platform {
     pub fn start(_frame: &eframe::Frame, _files: &[std::path::PathBuf]) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn the_shell_gets_plain_paths_not_verbatim_ones() {
+        for (given, shown) in [
+            (
+                r"\\?\C:\Users\Ada\media\Notes.pdf",
+                r"C:\Users\Ada\media\Notes.pdf",
+            ),
+            (
+                r"\\?\UNC\server\share\Notes.pdf",
+                r"\\server\share\Notes.pdf",
+            ),
+            (r"C:\Users\Ada\Notes.pdf", r"C:\Users\Ada\Notes.pdf"),
+            (r"\\?\Volume{0b1c}\Notes.pdf", r"\\?\Volume{0b1c}\Notes.pdf"),
+            ("/home/ada/Notes.pdf", "/home/ada/Notes.pdf"),
+        ] {
+            assert_eq!(super::shell_path(Path::new(given)), PathBuf::from(shown));
+        }
+    }
 }

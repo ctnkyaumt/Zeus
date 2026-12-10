@@ -26,8 +26,20 @@ use crate::theme::{self, Palette};
 /// The notice a failed attachment download shows, in the chat bubble and in
 /// the viewer alike: an expired file has a name of its own.
 fn download_notice(error: String) -> String {
-    if error.contains("403") || error.contains("404") {
+    if error.contains("403") || error.contains("404") || error.contains("410") {
         "No longer available on WhatsApp's servers".to_owned()
+    } else if [
+        "the CDN rejected",
+        "every media host failed",
+        "media route names no hosts",
+        "could not prepare the media",
+    ]
+    .iter()
+    .any(|raw| error.contains(raw))
+    {
+        // The library's own wording is a diagnostic, not a sentence for the
+        // bubble; what the reader can do about it is try again.
+        "Could not download. Tap to retry".to_owned()
     } else {
         error
     }
@@ -539,6 +551,8 @@ pub struct App {
     pub locale: Locale,
     settings_dirty: bool,
     last_settings_save: Instant,
+    /// Where the proxy's sign-in is kept, rather than in settings.json.
+    proxy_keyring: crate::proxy::Keyring,
     pub roster: AccountRoster,
     pub accounts: Vec<Account>,
     pub active: usize,
@@ -1019,6 +1033,9 @@ pub struct App {
     /// Sleep and wake as the system reports them. Tests and demo runs get a
     /// fixed one that reads nothing from the machine.
     power: fastframe_power::Power,
+    /// Last observed `power.conditions().online`, so a false -> true recovery
+    /// after sleep or a drop nudges every account to reconnect immediately.
+    network_online: bool,
     /// The desktop portal's light or dark preference, which winit does not
     /// report on Linux. Tests and demo runs read none.
     #[cfg(target_os = "linux")]
@@ -1417,10 +1434,18 @@ impl App {
     pub fn new(
         waker: &Waker,
         dirs: AppDirs,
-        settings: Settings,
+        mut settings: Settings,
         options: AppOptions,
     ) -> std::io::Result<Self> {
-        crate::proxy::configure(&settings.proxy);
+        // A proxy sign-in moves out of settings.json into the OS keyring, and
+        // the file is written again without it.
+        let proxy_keyring = crate::proxy::Keyring::for_profile(&dirs.config);
+        if settings.load_proxy_credentials(&proxy_keyring)
+            && let Err(error) = settings.save(&dirs.settings_file())
+        {
+            log::warn!("could not remove the proxy sign-in from the settings file: {error}");
+        }
+        crate::proxy::configure(&settings.proxy_url());
         let mut roster = AccountRoster::load(&dirs.accounts_file())?;
         if roster.order.is_empty() {
             roster = AccountRoster::default();
@@ -1443,6 +1468,7 @@ impl App {
             .unwrap_or(0)
             .min(accounts.len() - 1);
         let mut app = Self::with_accounts(dirs, settings, roster, accounts, active, waker.clone());
+        app.proxy_keyring = proxy_keyring;
         app.pauses_media = true;
         app.call_tones = crate::call_tones::Tones::new(true);
         app.badge = Some(crate::notify::Badge::new(fastframe_desktop::desktop_entry(
@@ -1460,6 +1486,7 @@ impl App {
             .ok();
         let power_waker = waker.clone();
         app.power = fastframe_power::Power::spawn(move || power_waker.wake());
+        app.network_online = app.power.conditions().online;
         #[cfg(target_os = "linux")]
         {
             let appearance_waker = waker.clone();
@@ -1584,6 +1611,7 @@ impl App {
             locale,
             settings_dirty: false,
             last_settings_save: Instant::now(),
+            proxy_keyring: crate::proxy::Keyring::unavailable(),
             files: fastframe_file::Writer::new(),
             roster,
             accounts,
@@ -1812,6 +1840,7 @@ impl App {
             waker,
             tray: None,
             power: fastframe_power::Power::fixed(Default::default()),
+            network_online: true,
             #[cfg(target_os = "linux")]
             system_appearance: None,
             #[cfg(test)]
@@ -2439,6 +2468,7 @@ impl App {
         let reading = !self.events_hidden
             && !self.window_hidden
             && !self.window_unseen
+            && !self.app_lock.is_locked()
             && (self.window_focused || WINDOW_COVER_REPORTED)
             && self.chat_view()
             && self.on_screen(chat_id);
@@ -2447,6 +2477,8 @@ impl App {
         // window minimized, fully covered or hidden with the app (Cmd+H) shows
         // nothing, so the open chat's messages notify then. Where a covered
         // window goes unreported, only the focused window counts as read.
+        // Nor does a locked window: the lock screen covers the chat that was
+        // open, so its messages notify, without their content.
         if reading {
             return;
         }
@@ -4899,6 +4931,13 @@ impl App {
                 // accepts a static key, so unknown errors stay as the worker
                 // wrote them.
                 let shown = match message.as_str() {
+                    "This file is no longer on this computer. Download it again." => {
+                        crate::i18n::gettext(
+                            self.locale,
+                            "This file is no longer on this computer. Download it again.",
+                        )
+                        .into_owned()
+                    }
                     "This chat already has three pinned messages" => crate::i18n::gettext(
                         self.locale,
                         "This chat already has three pinned messages",
@@ -8240,6 +8279,17 @@ impl App {
             Action::SaveAttachments { files } => {
                 self.backend.send(Command::SaveAttachments { files });
             }
+            Action::ShowFileInFolder {
+                chat,
+                message,
+                path,
+            } => {
+                self.backend.send(Command::ShowFileInFolder {
+                    chat,
+                    message,
+                    path,
+                });
+            }
             Action::OpenFolder(path) => {
                 if path.is_dir() {
                     if let Err(error) = open::that_detached(&path) {
@@ -8419,10 +8469,12 @@ impl App {
                 }
                 // Recheck the complete selection before dispatch. A destination may
                 // have become locked or read-only while the review was open.
+                // Locked chats are writable, but, as in the picker, never a
+                // forwarding destination.
                 let writable: std::collections::HashSet<_> = self
                     .chats
                     .iter()
-                    .filter(|chat| chat.can_send())
+                    .filter(|chat| chat.can_send() && !chat.locked)
                     .map(|chat| chat.id.clone())
                     .collect();
                 let count = self.forward_recipients.len();
@@ -9956,6 +10008,12 @@ impl App {
             }
             Action::SetChatLockCode(code) => {
                 self.settings.set_chat_lock_code(code.as_deref());
+                let saved = if self.settings.chat_lock_code_hash.is_some() {
+                    "Locked chats code saved"
+                } else {
+                    "Locked chats code removed"
+                };
+                self.toast(crate::i18n::gettext(self.locale, saved).into_owned());
                 self.close_locked_folder();
                 self.search.clear();
                 self.search_hits.clear();
@@ -10214,7 +10272,7 @@ impl App {
             }
             Action::SetProxy(value) => {
                 let value = value.trim().to_owned();
-                if value == self.settings.proxy {
+                if value == self.settings.proxy_url() {
                     return;
                 }
                 if !value.is_empty()
@@ -10223,7 +10281,9 @@ impl App {
                     self.toast_error(error);
                     return;
                 }
-                self.settings.proxy = value.clone();
+                // The sign-in goes to the OS keyring; settings.json keeps
+                // the address.
+                self.settings.set_proxy(&value, &self.proxy_keyring);
                 self.mark_settings_dirty();
                 crate::proxy::configure(&value);
                 for account in &self.accounts {
@@ -11031,6 +11091,7 @@ impl App {
     /// waiting for their debounced save are saved before the machine sleeps
     /// or the session ends.
     fn handle_power(&mut self) {
+        let mut nudge = false;
         for event in self.power.events() {
             match event {
                 fastframe_power::Event::Suspending(ack)
@@ -11041,10 +11102,21 @@ impl App {
                     ack.done();
                 }
                 fastframe_power::Event::Resumed => {
-                    for account in &self.accounts {
-                        account.backend.send(Command::Resumed);
-                    }
+                    nudge = true;
                 }
+            }
+        }
+        // Windows often fires Resumed before Wi-Fi/Ethernet comes back. When
+        // connectivity returns (false -> true), nudge every account again so
+        // it does not sit in slow reconnect backoff.
+        let online = self.power.conditions().online;
+        if !self.network_online && online {
+            nudge = true;
+        }
+        self.network_online = online;
+        if nudge {
+            for account in &self.accounts {
+                account.backend.send(Command::Resumed);
             }
         }
     }
@@ -15634,6 +15706,33 @@ mod tests {
         app.handle_power();
         assert!(!app.settings_dirty, "saved before sleeping");
         assert!(commands.try_recv().is_err());
+    }
+
+    /// Windows often reports the wake before Wi-Fi is back, so the network
+    /// coming back reconnects every account again, once per return.
+    #[test]
+    fn the_network_coming_back_reconnects_every_account_once() {
+        let mut app = app();
+        let (backend, mut commands) = Backend::recording();
+        app.backend = backend;
+        let online = |online| fastframe_power::Conditions {
+            online,
+            ..Default::default()
+        };
+        app.handle_power();
+        assert!(commands.try_recv().is_err(), "online from the start");
+        app.power.set_conditions(online(false));
+        app.handle_power();
+        assert!(commands.try_recv().is_err(), "going offline asks nothing");
+        app.power.set_conditions(online(true));
+        app.handle_power();
+        assert!(matches!(commands.try_recv(), Ok(Command::Resumed)));
+        assert!(commands.try_recv().is_err(), "once per return");
+        app.handle_power();
+        assert!(
+            commands.try_recv().is_err(),
+            "not again while it stays online"
+        );
     }
 
     /// A settings save hands its bytes to the file writer and returns while
@@ -26506,6 +26605,31 @@ mod app_lock_tests {
         });
         output.textures_delta.clear();
         assert!(!app.window_unseen, "back in sight");
+    }
+
+    /// The lock screen covers the chat that was open before locking, so a
+    /// visible window still announces its messages, redacted, rather than
+    /// dropping them as already on screen. The window is focused here, so
+    /// the lock alone is what makes it notify, on every platform.
+    #[test]
+    fn the_open_chat_notifies_behind_the_lock_screen() {
+        let mut app = unlocked_app();
+        let message = incoming(&mut app);
+        app.open_chat = Some(CHAT.into());
+        app.window_focused = true;
+        app.maybe_notify(CHAT, &message);
+        assert!(app.notifications.shown.is_empty(), "the window shows it");
+
+        app.lock_app();
+        assert!(app.app_lock.is_locked());
+        app.open_chat = Some(CHAT.into());
+        app.window_focused = true;
+        assert!(!app.window_hidden && !app.window_unseen, "still visible");
+        app.maybe_notify(CHAT, &message);
+        let shown = app.notifications.shown.last().expect("a notification");
+        assert_eq!(shown.title, "Zeus");
+        assert_eq!(shown.body, "New message");
+        assert_eq!(shown.picture, None);
     }
 
     #[test]

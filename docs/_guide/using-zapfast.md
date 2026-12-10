@@ -161,10 +161,10 @@ with a small bar at its left marking how many pins there are and which one is
 shown. Click the line to open that message; the line then moves on to the next
 pin, so repeated clicks walk through them all.
 A pinned message carries a pin beside its time, and the chat shows a notice
-where the pin was made, naming who made it. Pins made on your phone or by
-others arrive the same way. A pin leaves when it expires, and a message
-deleted here or for everyone stops being a pin, even if its pin arrives
-again later.
+where the pin was made, naming who made it when known. ZapFast also restores
+pins included in the history your phone shares when you link. A pin leaves
+when it expires. Deleting a message here or for everyone removes its pin,
+even if that pin arrives again later.
 
 ## Stickers
 
@@ -464,7 +464,8 @@ forwards, saves or downloads, and shows the message in the chat. A click on the
 empty space around the picture, at any zoom, or Escape, closes the viewer. It also closes
 when its chat is removed, becomes locked outside the unlocked folder, or when
 you close the locked folder. **Save as…** in a downloaded attachment's
-right-click menu keeps a copy wherever you choose.
+right-click menu keeps a copy wherever you choose. **Show in folder** opens
+the attachment's folder and selects the file when the file manager supports it.
 
 Click a downloaded PDF to read it in Zeus's own viewer: a large card flies
 out of the message over the dimmed window, its pages one under another, and
@@ -681,6 +682,11 @@ add someone, Zeus names them after the group is created, and you can send
 them the group's invite link from its details. **Back** steps back, unchecking everyone returns to the
 contact list, and Escape closes the dialog.
 
+**Leave group**, at the bottom of a group's details, leaves it once you
+confirm. A group you left, or one an admin removed you from, stays in your
+chats with its messages, and says **You left this group** where the composer
+was.
+
 The search bar finds chats by name, number, or latest message; searches all
 messages stored on this computer; and finds contacts without an existing chat.
 Names match as they do in **New chat**: each word you type can start a word of
@@ -746,7 +752,8 @@ Right-click a chat to pin, favorite, archive, mark as unread, or mute it for
 eight hours, one week, or indefinitely. These changes also apply on your
 phone. **Delete chat** in the same menu and **Clear chat** in the chat
 header's menu need a connection: the phone acts first, and the chat leaves
-this computer once it confirms. Groups and channels can be left from the same
+this computer once it confirms. A deleted chat keeps its mute, so if a new
+message brings it back it stays quiet. Groups and channels can be left from the same
 menu, keeping their history here. `Ctrl+E` (Command+E on macOS) archives the
 open chat, or unarchives it from **Archived**, as in WhatsApp.
 

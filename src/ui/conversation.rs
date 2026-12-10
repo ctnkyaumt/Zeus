@@ -1854,12 +1854,6 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat) {
                     });
                     return;
                 }
-                if chat.locked {
-                    ui.vertical_centered(|ui| {
-                        theme::text(ui, "Locked chats are read-only in Zeus", theme::regular(theme::TEXT_BODY), palette.secondary);
-                    });
-                    return;
-                }
                 ui.vertical_centered(|ui| {
                     ui.add_space(crate::theme::SPACE_S);
                     // A group we left says so instead of blaming the admins:
@@ -4400,7 +4394,6 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32, over: f32
                                     input.smooth_scroll_delta != Vec2::ZERO
                                         || input.events.iter().any(|event| {
                                             matches!(event, egui::Event::MouseWheel { .. })
-                                        })
                                         })
                                         || (input.pointer.is_decidedly_dragging()
                                             && input
@@ -8574,14 +8567,16 @@ fn context_menu(
                 {
                     actions.push(Action::SaveAttachments { files });
                 }
-                if let Some(folder) = path.parent()
-                    && widgets::menu_item_inset(
-                        ui,
-                        &palette,
-                        &crate::i18n::gettext(view.locale, "Show in folder"),
-                    )
-                {
-                    actions.push(Action::OpenFolder(folder.to_path_buf()));
+                if widgets::menu_item_inset(
+                    ui,
+                    &palette,
+                    &crate::i18n::gettext(view.locale, "Show in folder"),
+                ) {
+                    actions.push(Action::ShowFileInFolder {
+                        chat: chat.clone(),
+                        message: message.id.clone(),
+                        path: path.clone(),
+                    });
                 }
             }
             None => {
@@ -15655,47 +15650,48 @@ mod reaction_tests {
             content,
             ..crate::archive::tests::message("1@s.whatsapp.net", "m1", 0, false)
         };
-        let run_bubble = |ctx: &egui::Context,
-                          msg: &Message,
-                          events: Vec<egui::Event>|
-         -> (egui::FullOutput, Vec<Action>) {
-                let mut actions = Vec::new();
-                let mut output = None;
-                with_still_view(|view| {
-                    let mut out = ctx.run_ui(
-                        egui::RawInput {
-                            screen_rect: Some(Rect::from_min_size(
-                                egui::Pos2::ZERO,
-                                vec2(600.0, 400.0),
-                            )),
-                            events,
-                            ..Default::default()
-                        },
-                        |ui| {
-                            bubble(
-                                ui,
-                                view,
-                                msg,
-                                None,
-                                RunPlace {
-                                    show_sender: false,
-                                    show_avatar: false,
-                                    tailed: false,
-                                    first_in_run: false,
-                                    last_in_run: false,
-                                    last_outgoing: false,
-                                    shows_time: false,
-                                },
-                                true,
-                                &mut actions,
-                            );
-                        },
-                    );
-                    out.textures_delta.clear();
-                    output = Some(out);
-                });
-                (output.unwrap(), actions)
-            };
+        fn run_bubble(
+            ctx: &egui::Context,
+            msg: &Message,
+            events: Vec<egui::Event>,
+        ) -> (egui::FullOutput, Vec<Action>) {
+            let mut actions = Vec::new();
+            let mut output = None;
+            with_still_view(|view| {
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            vec2(600.0, 400.0),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        bubble(
+                            ui,
+                            view,
+                            msg,
+                            None,
+                            RunPlace {
+                                show_sender: false,
+                                show_avatar: false,
+                                tailed: false,
+                                first_in_run: false,
+                                last_in_run: false,
+                                last_outgoing: false,
+                                shows_time: false,
+                            },
+                            true,
+                            &mut actions,
+                        );
+                    },
+                );
+                out.textures_delta.clear();
+                output = Some(out);
+            });
+            (output.unwrap(), actions)
+        }
 
         fn menu_button_rect(output: &egui::FullOutput, label: &str) -> Option<Rect> {
             let tree = output.platform_output.accesskit_update.as_ref()?;
