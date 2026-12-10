@@ -1337,7 +1337,9 @@ mod panic_tests {
         assert!(is_contained(Some(
             "egui_extras::ImageLoader::load(\"file:///a.png\")"
         )));
-        assert!(is_contained(Some("zeus::bounded_image::fit(\"bytes://a\")")));
+        assert!(is_contained(Some(
+            "zeus::bounded_image::fit(\"bytes://a\")"
+        )));
         assert!(is_contained(Some("zeus::bounded_image::decoder-0")));
         assert!(!is_contained(Some("main")));
         assert!(!is_contained(Some("tokio-runtime-worker")));

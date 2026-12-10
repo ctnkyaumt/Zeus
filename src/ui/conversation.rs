@@ -10680,12 +10680,8 @@ fn rich_body(
                     #[cfg(test)]
                     let message_rect =
                         Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 28.0));
-                    let message_clicked = widgets::menu_item(
-                        ui,
-                        &view.chat_palette,
-                        None,
-                        message_number.as_ref(),
-                    );
+                    let message_clicked =
+                        widgets::menu_item(ui, &view.chat_palette, None, message_number.as_ref());
                     #[cfg(test)]
                     ui.ctx().data_mut(|data| {
                         data.insert_temp(link.id.with("test-message-action"), message_rect);

@@ -5532,16 +5532,16 @@ impl App {
             };
         if open && live {
             // A reply that an edit set aside goes too if its message did.
-            let stashed_reply_gone = self
-                .edit_stash
-                .as_ref()
-                .and_then(|stash| stash.attachments.quoting.as_ref())
-                .is_some_and(|reply| {
-                    reply.source_chat(id) == id
-                        && self.conversations.get(id).is_none_or(|conversation| {
-                            conversation.message(&reply.id).is_none()
-                        })
-                });
+            let stashed_reply_gone =
+                self.edit_stash
+                    .as_ref()
+                    .and_then(|stash| stash.attachments.quoting.as_ref())
+                    .is_some_and(|reply| {
+                        reply.source_chat(id) == id
+                            && self.conversations.get(id).is_none_or(|conversation| {
+                                conversation.message(&reply.id).is_none()
+                            })
+                    });
             if stashed_reply_gone && let Some(stash) = self.edit_stash.as_mut() {
                 stash.attachments.quoting = None;
             }
@@ -12366,10 +12366,8 @@ impl App {
         // The menu has no key release to read the clipboard on, so take its
         // text here and queue the event the shortcut would have delivered.
         let text = if cfg!(test) {
-            ctx.data_mut(|data| {
-                data.remove_temp::<String>(egui::Id::new("fixture-clipboard-text"))
-            })
-            .unwrap_or_default()
+            ctx.data_mut(|data| data.remove_temp::<String>(egui::Id::new("fixture-clipboard-text")))
+                .unwrap_or_default()
         } else {
             clipboard_text().unwrap_or_default()
         };
@@ -26298,7 +26296,7 @@ mod tests {
                 first_name: None,
                 push_name: None,
             };
-            app.contacts.insert(id.into(), contact);
+            app.contacts.insert(contact);
         }
         let chat = group_chat(2);
         for (query, name) in [

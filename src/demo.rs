@@ -338,11 +338,10 @@ fn message(chat: &str, id: &str, from_me: bool, timestamp: i64, content: Content
 /// gets that message reacted to, so the chat list shows the reaction line
 /// ("Rafi Okafor reacted 😂 to …") in place of the message.
 fn show_reaction_preview(app: &mut App) {
-    let Some(index) = app
-        .chats
-        .iter()
-        .skip(1)
-        .position(|chat| !chat.is_group() && chat.last.as_ref().is_some_and(|last| last.from_me))
+    let Some(index) =
+        app.chats.iter().skip(1).position(|chat| {
+            !chat.is_group() && chat.last.as_ref().is_some_and(|last| last.from_me)
+        })
     else {
         return;
     };
@@ -7865,14 +7864,11 @@ mod tests {
         app.new_chat_search.clear();
         for index in 0..80 {
             let id = format!("15550010{index:03}@s.whatsapp.net");
-            app.contacts.insert(
-                id.clone(),
-                Contact {
-                    id: id.clone(),
-                    full_name: Some(format!("Sample Member {index:02}")),
-                    ..Default::default()
-                },
-            );
+            app.contacts.insert(Contact {
+                id: id.clone(),
+                full_name: Some(format!("Sample Member {index:02}")),
+                ..Default::default()
+            });
             app.new_group.as_mut().unwrap().members.push(id);
         }
         let mut members = app.new_group.as_ref().unwrap().members.clone();
@@ -10057,7 +10053,8 @@ mod tests {
         assert_eq!(app.composer, "@Goran ");
         assert!(!app.pending.is_empty());
 
-        app.apply(crate::model::Action::ClearPending, &ctx);
+        app.actions.push(crate::model::Action::ClearPending);
+        render(&mut app, &ctx);
         assert!(app.pending.is_empty());
         assert_eq!(app.composer, "@Goran ");
         assert_eq!(app.composer_mentions(), mentions);
