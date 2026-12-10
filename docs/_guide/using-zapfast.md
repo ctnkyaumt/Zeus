@@ -15,7 +15,11 @@ undo history. Saved drafts remain available when you return to their chat.
 Enter sends and Shift+Enter adds a line. Pick **Ctrl+Enter to send** under **Shortcut to send message** in Settings
 to make Enter add a line and send with Ctrl+Enter (Command+Enter on macOS).
 `*bold*`, `_italic_`, `~strike~`, and ```` ```monospace ```` ```` format
-like WhatsApp, and a message of nothing but emoji shows large.
+like WhatsApp, and a message of nothing but emoji shows large. Right-click in
+the composer for **Cut**, **Copy**, **Select all** and **Paste** (Cut and Copy
+need a selection; Paste stages copied files and pictures the same way Ctrl+V
+or Command+V does), as well as **Bold**, **Italic**, **Strikethrough**, and
+**Monospace** formatting on selected text.
 Paste text with Ctrl+V (Command+V on macOS) or Shift+Insert, as in other
 Linux applications.
 Mentions in a group are written with `@`. Suggestions ignore accents and
@@ -314,6 +318,10 @@ without replacing existing files. Open an item to view it individually, and
 right-click it to react to, save or delete that item alone. A
 download that fails marks only its own item; click it to retry.
 
+A document shows its name on up to two lines, so files whose long names start
+alike can be told apart. A name longer than that is cut at the end of the
+second line; point at the document to see it whole.
+
 Incoming attachments up to 64 MiB download when they enter view if automatic
 downloads are on, or on click. Visible stickers download automatically even
 when that setting is off. Larger attachments never download on their own:
@@ -459,7 +467,12 @@ fitting the window and the original size) and **Copy image**. **Open in the
 viewer** in a photo's or a video's menu does the same. The chat's photos,
 videos and interactive-card images run along the bottom: click one, press the
 Left and Right arrow keys, or hover over the picture and click the previous and
-next arrows at its sides to move between them. The header replies, reacts,
+next arrows at its sides to move between them. Very large pictures with a side
+past the graphics card's texture limit (4096 pixels on some) are scaled down
+to that limit while keeping the file unchanged. In a group the viewer header
+names the sender before the group's own name, so an album that mixes several
+people's pictures says who sent the one on screen; a one-to-one chat keeps its
+person's name. The header replies, reacts,
 forwards, saves or downloads, and shows the message in the chat. A click on the
 empty space around the picture, at any zoom, or Escape, closes the viewer. It also closes
 when its chat is removed, becomes locked outside the unlocked folder, or when
@@ -505,7 +518,7 @@ Voice messages play in the chat with a seekable waveform; audio files show a
 music icon and a seek bar instead. Audio longer than an hour (less for a file with
 more than two channels or above 48 kHz) does not play in Zeus. The chip beside the waveform or seek bar
 cycles the playback speed between 1x, 1.5x, and 2x. Right-click the
-message for every speed, including 1.25x and 1.75x. The choice is remembered
+message for every speed, including 1.25x, 1.75x, and 2.5x. The choice is remembered
 for later messages. To give one chat its own speed, right-click the chat in the
 list and pick **Voice message speed**. That chat then always plays at its own
 speed, and the chip there changes only that chat. Pick **Default** to follow
@@ -520,6 +533,7 @@ wake, and anything said before then is not recorded. Press Enter or the send
 button to send the recording, or Escape or
 the delete button to discard it. Zeus raises the volume of quiet recordings.
 Starting a reply before recording includes the quoted message.
+A contact's next message ends their typing dots right away, even when WhatsApp's own "stopped typing" update is lost, including while history is still syncing; a message that arrives late leaves a newer typing state alone.
 A voice message or audio file whose download fails says why in its player and
 retries when clicked, and the message keeps its width.
 
@@ -527,6 +541,8 @@ retries when clicked, and the message keeps its width.
 
 The phone and camera buttons in a one-to-one chat's header start a voice or a
 video call; while that chat has a call, a hang-up button takes their place.
+Turn off those buttons with **Hide call buttons** in **Settings > Chats**; a
+call already in that chat still shows its hang-up button.
 On macOS, a call waits until the microphone is allowed, and a video call also
 waits for the camera; if either needed permission is refused, the call does not
 start. The call screen opens as soon as you press the button and says
@@ -723,6 +739,13 @@ name the card shows the WhatsApp number those buttons use, which is the one
 WhatsApp attached to the card even where the card writes another; a card with
 only a local number shows that number.
 
+Profile pictures are cached on this computer. Opening a chat asks WhatsApp
+for the chat's small picture again when the cached copy is more than 15
+minutes old, and the details panel does the same for the full-size picture the
+first time it opens for a chat. A changed picture replaces the old one in
+place, so the cached copy stays visible until the new one arrives. Each size is
+checked at most once every 15 minutes, so reopening chats does not keep asking.
+
 The contact or group details, opened from the chat header or by right-clicking
 a chat in the list, show a chat's disappearing-messages timer, or **Off** once
 it has been turned off. Change the timer on your phone; messages you send from
@@ -776,7 +799,9 @@ all** and a search for a large group), and the chat's actions. Links in a
 group's description open when clicked, as they do in messages. When WhatsApp
 lets you edit a group's info, rename it with the pencil beside its name and
 click its photo to change it. Clicking a `chat.whatsapp.com` invite link shows
-the group and joins it without leaving Zeus.
+the group and joins it without leaving Zeus. Click a member to open their
+own card; its **Message** button goes to your chat with them, starting one if
+you have none, without searching for them in the list.
 
 The details of a group you run (as one of its admins) also let you manage it,
 as WhatsApp's own apps do:

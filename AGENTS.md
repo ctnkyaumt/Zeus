@@ -160,7 +160,12 @@ reading files blindly:
   the archive with SQLCipher and a random key stored in the OS keyring. Plaintext
   migration checkpoints the old WAL and verifies an encrypted staging file before
   atomic replacement. A locked or missing key stops linking; never fall back to
-  a disposable archive. Tests use fixtures and mock credentials only.
+  a disposable archive. Tests use fixtures and mock credentials only. Each
+  message a group receives refreshes its chat row, and with it the unread
+  mention (`Archive::unread_mention`). That counts out the unread window on the
+  `messages_incoming` index and reads only rows in `messages_mentioning`:
+  reading the window's rows made a long catch-up quadratic.
+  `catch_up_bench::catch_up_bench` (ignored) measures a catch-up.
 - `src/model.rs` holds the app's own types. Views never touch a protobuf;
   the worker translates in `classify()` and `parse_conversation()`.
 - A motion photo is a photo plus a short clip sent as a second message in an

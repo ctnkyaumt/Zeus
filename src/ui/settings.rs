@@ -946,6 +946,9 @@ fn sections(app: &App) -> Vec<Section> {
     chats.toggle(translated(locale, "Open the last chat"), "", |settings| {
         &mut settings.restore_last_chat
     });
+    chats.toggle(translated(locale, "Hide call buttons"), "", |settings| {
+        &mut settings.hide_call_buttons
+    });
     {
         let send = Row {
             title: translated(locale, "Shortcut to send message"),
@@ -1915,11 +1918,21 @@ fn app_lock_form(ui: &mut egui::Ui, app: &mut App) {
         ));
     }
     let focus_first = ui.memory(|memory| memory.focused().is_none());
-    for (index, (text, hint, id)) in fields.into_iter().enumerate() {
-        let id = egui::Id::new(id);
+    let ids: Vec<egui::Id> = fields.iter().map(|(_, _, id)| egui::Id::new(*id)).collect();
+    let mut focus_next = None;
+    for (index, (text, hint, _)) in fields.into_iter().enumerate() {
+        let id = ids[index];
         // TextEdit surrenders focus on Enter; take the key before drawing it.
-        submit |= ui.memory(|memory| memory.has_focus(id))
-            && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+        // Enter goes on to the next field, as Tab does, and only the last
+        // one sends the form, so a password is never checked half typed.
+        if ui.memory(|memory| memory.has_focus(id))
+            && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+        {
+            match ids.get(index + 1) {
+                Some(next) => focus_next = Some(*next),
+                None => submit = true,
+            }
+        }
         let response = ui
             .add_enabled_ui(!busy, |ui| {
                 controls::Field::new(text)
@@ -1933,6 +1946,9 @@ fn app_lock_form(ui: &mut egui::Ui, app: &mut App) {
         if index == 0 && focus_first && !busy {
             response.request_focus();
         }
+    }
+    if let Some(next) = focus_next {
+        ui.memory_mut(|memory| memory.request_focus(next));
     }
     let error = form.error.map(|error| match error {
         FormError::TooShort => gettext(locale, "The password needs at least {count} characters.")
@@ -2823,6 +2839,53 @@ fn page_tint(palette: &Palette) -> Color32 {
     }
 }
 
+/// The profile picture's side in Settings > Account.
+const ACCOUNT_AVATAR: f32 = 56.0;
+/// The gap between the picture, the profile, and each account button.
+const ACCOUNT_GAP: f32 = 14.0;
+/// The least room the profile keeps for its name and number beside the
+/// account buttons; with less, the buttons take a row of their own.
+const ACCOUNT_NAME_MIN: f32 = 200.0;
+/// The pencil beside our name that edits it, and the gap before it.
+const ACCOUNT_PENCIL: f32 = 15.0;
+const ACCOUNT_PENCIL_GAP: f32 = 6.0;
+/// What the pencil takes from the name's row: its button and the gap.
+pub(crate) const ACCOUNT_PENCIL_ROOM: f32 =
+    ACCOUNT_PENCIL + theme::ICON_BUTTON_PAD + ACCOUNT_PENCIL_GAP;
+
+/// The buttons under our profile, left to right, each with what it does.
+/// With other numbers here, unlinking this one also takes it off the
+/// switcher; the last one stays, waiting to be linked again.
+fn account_buttons(app: &App) -> Vec<(Icon, String, Action)> {
+    let leave = if app.has_several_accounts() {
+        (
+            Icon::LogOut,
+            crate::i18n::gettext(app.locale, "Remove this account").to_string(),
+            Action::ShowDialog(Dialog::ConfirmRemoveAccount(app.account().id.clone())),
+        )
+    } else {
+        (
+            Icon::LogOut,
+            crate::i18n::gettext(app.locale, "Unlink this computer").to_string(),
+            Action::ShowDialog(Dialog::ConfirmUnlink),
+        )
+    };
+    vec![
+        (
+            Icon::Plus,
+            crate::i18n::gettext(app.locale, "Add account").to_string(),
+            Action::AddAccount,
+        ),
+        leave,
+    ]
+}
+
+/// Whether account buttons `buttons` points wide fit beside the profile in a
+/// row `row` points wide, leaving the name its least room.
+fn account_buttons_beside(row: f32, buttons: f32) -> bool {
+    row - ACCOUNT_AVATAR - 2.0 * ACCOUNT_GAP - buttons >= ACCOUNT_NAME_MIN
+}
+
 /// Our WhatsApp profile, which can be edited in place, and unlinking.
 fn account(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
@@ -2835,8 +2898,24 @@ fn account(app: &mut App, ui: &mut egui::Ui) {
     let draft_id = ui.id().with("profile_draft");
     let mut draft: Option<(String, String)> = ui.data_mut(|data| data.get_temp(draft_id));
     let mut submitted = false;
+    // The buttons are measured in the reader's language: a fixed slot beside
+    // the profile let longer labels run over the name and number (#1303).
+    let buttons = account_buttons(app);
+    let buttons_width = buttons
+        .iter()
+        .map(|(_, label, _)| theme::outline_button_width(ui, label))
+        .sum::<f32>()
+        + ACCOUNT_GAP * buttons.len().saturating_sub(1) as f32;
+    let row = ui.available_width();
+    let beside = account_buttons_beside(row, buttons_width);
+    let name_width = if beside {
+        row - ACCOUNT_AVATAR - 2.0 * ACCOUNT_GAP - buttons_width
+    } else {
+        row - ACCOUNT_AVATAR - ACCOUNT_GAP
+    }
+    .max(0.0);
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 14.0;
+        ui.spacing_mut().item_spacing.x = ACCOUNT_GAP;
         let picture = app.avatar_full(&me).or_else(|| app.avatar(&me));
         let change_picture = crate::i18n::gettext(app.locale, "Change profile picture");
         if widgets::clickable_avatar(
@@ -2844,7 +2923,7 @@ fn account(app: &mut App, ui: &mut egui::Ui) {
             &palette,
             &name,
             &me,
-            56.0,
+            ACCOUNT_AVATAR,
             picture.as_deref(),
             &change_picture,
         )
@@ -2855,7 +2934,7 @@ fn account(app: &mut App, ui: &mut egui::Ui) {
             app.actions.push(Action::PickProfilePicture);
         }
         ui.vertical(|ui| {
-            ui.set_width((ui.available_width() - 380.0).max(160.0));
+            ui.set_width(name_width);
             if let Some((draft_name, draft_about)) = &mut draft {
                 submitted |= profile_field(
                     ui,
@@ -2875,22 +2954,27 @@ fn account(app: &mut App, ui: &mut egui::Ui) {
                 return;
             }
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.spacing_mut().item_spacing.x = ACCOUNT_PENCIL_GAP;
                 let shown = if name.is_empty() {
                     crate::i18n::gettext(app.locale, "Linked device")
                 } else {
                     name.clone().into()
                 };
-                theme::text(
-                    ui,
-                    shown,
-                    theme::semibold(theme::TEXT_SECTION),
-                    palette.text,
-                );
+                // A long name is cut short of the pencil, so the pair stays
+                // inside the room the buttons leave it.
+                ui.scope(|ui| {
+                    ui.set_max_width((name_width - ACCOUNT_PENCIL_ROOM).max(0.0));
+                    theme::text(
+                        ui,
+                        shown,
+                        theme::semibold(theme::TEXT_SECTION),
+                        palette.text,
+                    );
+                });
                 if theme::icon_button(
                     ui,
                     Icon::Pencil,
-                    15.0,
+                    ACCOUNT_PENCIL,
                     palette.secondary,
                     palette.text,
                     &crate::i18n::gettext(app.locale, "Edit your name and About"),
@@ -2921,49 +3005,38 @@ fn account(app: &mut App, ui: &mut egui::Ui) {
                 );
             }
         });
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            // With other numbers here, unlinking this one also takes it off
-            // the switcher; the last one stays, waiting to be linked again.
-            if app.has_several_accounts() {
-                if theme::outline_button(
-                    ui,
-                    &palette,
-                    Icon::LogOut,
-                    &crate::i18n::gettext(app.locale, "Remove this account"),
-                )
-                .clicked()
-                {
-                    let id = app.account().id.clone();
-                    app.actions
-                        .push(Action::ShowDialog(Dialog::ConfirmRemoveAccount(id)));
+        if beside {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                // Right to left: the last button is the rightmost.
+                for (icon, label, action) in buttons.iter().rev() {
+                    if theme::outline_button(ui, &palette, *icon, label).clicked() {
+                        app.actions.push(action.clone());
+                    }
                 }
-            } else if theme::outline_button(
-                ui,
-                &palette,
-                Icon::LogOut,
-                &crate::i18n::gettext(app.locale, "Unlink this computer"),
-            )
-            .clicked()
-            {
-                app.actions.push(Action::ShowDialog(Dialog::ConfirmUnlink));
-            }
-            if theme::outline_button(
-                ui,
-                &palette,
-                Icon::Plus,
-                &crate::i18n::gettext(app.locale, "Add account"),
-            )
-            .clicked()
-            {
-                app.actions.push(Action::AddAccount);
-            }
-        });
+            });
+        }
     });
+    if !beside {
+        // Too narrow for the buttons beside the profile: a row of their own
+        // under the name, which wraps when even that is too narrow.
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.add_space(ACCOUNT_AVATAR + ACCOUNT_GAP);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(ACCOUNT_GAP, 8.0);
+                for (icon, label, action) in &buttons {
+                    if theme::outline_button(ui, &palette, *icon, label).clicked() {
+                        app.actions.push(action.clone());
+                    }
+                }
+            });
+        });
+    }
     if let Some((draft_name, draft_about)) = &draft {
         ui.add_space(8.0);
         let mut done = false;
         ui.horizontal(|ui| {
-            ui.add_space(56.0 + 14.0);
+            ui.add_space(ACCOUNT_AVATAR + ACCOUNT_GAP);
             let name = draft_name.trim();
             let about = draft_about.trim();
             let changed_name =
@@ -3306,6 +3379,19 @@ fn privacy_control(ui: &mut egui::Ui, app: &mut App, kind: PrivacyKind) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn account_buttons_move_below_the_profile_when_they_leave_the_name_too_little() {
+        // The picture, two gaps and the buttons, then the name's least room.
+        let buttons = 330.0;
+        let fits = ACCOUNT_AVATAR + 2.0 * ACCOUNT_GAP + buttons + ACCOUNT_NAME_MIN;
+        assert!(account_buttons_beside(fits, buttons));
+        assert!(account_buttons_beside(fits + 300.0, buttons));
+        assert!(!account_buttons_beside(fits - 1.0, buttons));
+        // Longer labels, as a translation has them, need a wider row.
+        assert!(!account_buttons_beside(fits, buttons + 40.0));
+        assert!(!account_buttons_beside(0.0, 0.0));
+    }
 
     fn titles(section: Section, filter: &Filter) -> Vec<String> {
         let (_, rows) = section.visible(filter);

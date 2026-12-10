@@ -201,6 +201,14 @@ pub const UNDO_TOAST_LIFETIME: Duration = Duration::from_millis(6000);
 const MAX_ERROR_TOASTS: usize = 3;
 /// Typing-state timeout when no stop event arrives.
 const TYPING_TIMEOUT: Duration = Duration::from_secs(12);
+/// How fresh a message must be for its whole second to be trusted as newer
+/// than a typing state received before it, in seconds of arrival delay.
+/// The message's second is the server's and the delay is read on our clock,
+/// which can run a few seconds fast: a tighter bound would then leave the
+/// dots of a message that just arrived up until `TYPING_TIMEOUT`. A message
+/// held back longer (delivered from the offline queue) still keeps a typing
+/// state that may be newer.
+const PROMPT: f64 = 10.0;
 /// How long the dots stay after someone pauses, in case they type again.
 const TYPING_HOLD: Duration = Duration::from_millis(2500);
 /// How long other apps' media stays paused while the next voice message of a
@@ -621,6 +629,9 @@ pub struct App {
     pub reply_to: Option<crate::model::ReplyTarget>,
     /// Outgoing message being edited.
     pub editing: Option<String>,
+    /// The draft the composer held when an edit took its place, put back
+    /// when the edit is sent or ends any other way ([`App::end_edit`]).
+    edit_stash: Option<EditStash>,
     composing: bool,
     last_keystroke: Option<Instant>,
     /// The search pane beside the open chat: its query, day filter and the
@@ -705,6 +716,8 @@ pub struct App {
     pub dropping: bool,
     /// Where the Ctrl/Cmd+V shortcut stands across frames.
     paste_keys: PasteKeys,
+    /// The paste the composer menu queued, and the draft that asked for it.
+    pending_paste: Option<PendingPaste>,
     /// Open emoji, GIF, or sticker picker tab.
     pub picker: Option<PickerTab>,
     /// A chat shown in a window of its own, above other windows.
@@ -1249,9 +1262,22 @@ impl App {
                 live.extend(draft.pending.iter().map(|staged| staged.id));
             }
         }
+        // Attachments set aside while an edit holds the composer come back.
+        if let Some(stash) = &self.edit_stash {
+            live.extend(stash.attachments.pending.iter().map(|staged| staged.id));
+        }
         self.picture_origins.retain(|id, _| live.contains(id));
         self.picture_applying.retain(|id, _| live.contains(id));
     }
+}
+
+/// What the composer held when an edit of a sent message took its place:
+/// the text, its mentions, and the attachments with the reply they carry.
+#[derive(Default)]
+struct EditStash {
+    text: String,
+    mentions: Vec<ComposerMention>,
+    attachments: AttachmentDraft,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1647,6 +1673,7 @@ impl App {
             mention_selected: 0,
             reply_to: None,
             editing: None,
+            edit_stash: None,
             unsent_voice: None,
             composing: false,
             last_keystroke: None,
@@ -1690,6 +1717,7 @@ impl App {
             sweep: None,
             dropping: false,
             paste_keys: PasteKeys::default(),
+            pending_paste: None,
             picker: None,
             pop_out: None,
             bubbles: Bubbles::default(),
@@ -1946,13 +1974,15 @@ impl App {
     /// Parks the current account's text, mentions and attachments before switching accounts.
     fn park_composer(&mut self) {
         if let Some(previous) = self.open_chat.clone() {
+            // An unfinished edit is dropped; the draft it set aside is kept.
+            self.end_edit();
             self.save_attachment_draft(&previous);
             let draft = std::mem::take(&mut self.composer);
             if self.is_untouched_prefill(&previous, &draft) {
                 // A link's text is not the reader's, so the draft they wrote
                 // stays exactly as it was.
                 self.composer_mentions.clear();
-            } else if self.editing.take().is_some() || draft.trim().is_empty() {
+            } else if draft.trim().is_empty() {
                 self.drafts.remove(&previous);
                 self.draft_mentions.remove(&previous);
                 self.composer_mentions.clear();
@@ -2599,6 +2629,93 @@ impl App {
         );
     }
 
+    /// Sends a quiet desktop notification for someone's reaction to one of
+    /// our messages: "Asad reacted 😂 to "…"", as WhatsApp words it. It is
+    /// not a ping: it plays no sound, asks for no attention, floats up no
+    /// bubble and leaves the unread count alone. It follows the same switches
+    /// as a message's: notifications off, a muted, archived or locked chat,
+    /// and a chat being read show nothing, and the app lock or hidden
+    /// notification content leaves only "New reaction". A chat whose
+    /// notifications are limited shows none, so a reaction never uses up the
+    /// one notification its next message may give.
+    fn maybe_notify_reaction(
+        &mut self,
+        chat_id: &str,
+        message: &Message,
+        sender: &str,
+        emoji: &str,
+        at: i64,
+    ) {
+        if !self.account().settings.notifications || self.power.conditions().display_off {
+            return;
+        }
+        let Some(chat) = self.chat(chat_id) else {
+            return;
+        };
+        let now = crate::util::now();
+        if chat.archived || chat.muted(now) || chat.locked || now - at > 60 {
+            return;
+        }
+        if self
+            .account()
+            .settings
+            .limit_notifications
+            .applies(chat.is_group())
+        {
+            return;
+        }
+        let reading = !self.events_hidden
+            && !self.window_hidden
+            && !self.window_unseen
+            && !self.app_lock.is_locked()
+            && (self.window_focused || WINDOW_COVER_REPORTED)
+            && self.chat_view()
+            && self.on_screen(chat_id);
+        if reading {
+            return;
+        }
+        let target = crate::notify::NotificationTarget {
+            account: self.account().id.clone(),
+            chat: chat_id.to_owned(),
+            message: Some(message.id.clone()),
+        };
+        let waker = self.waker.clone();
+        if self.app_lock.is_locked() || !self.settings.notification_content {
+            let (title, body) = crate::notify::locked_reaction_lines(self.locale);
+            self.notifications.show(
+                title,
+                body,
+                None,
+                NotificationSound::None,
+                target,
+                std::sync::Arc::clone(&self.notification_opens),
+                move || waker.wake(),
+                false,
+            );
+            return;
+        }
+        let name = self.chat_title(chat);
+        let who = self.display_name_or(sender, None);
+        let who = self.short_name(sender, &who);
+        let body =
+            crate::notify::reaction_line(self.locale, who, emoji, &self.message_text(message));
+        let picture = self
+            .avatar(sender)
+            .or_else(|| self.cached_avatar(sender))
+            .or_else(|| self.avatar(chat_id))
+            .or_else(|| self.cached_avatar(chat_id));
+        self.notifications.show(
+            name,
+            body,
+            picture,
+            NotificationSound::None,
+            target,
+            std::sync::Arc::clone(&self.notification_opens),
+            move || waker.wake(),
+            false,
+        );
+    }
+
     /// Every id a member list may name us by: the phone number and, before
     /// the worker knows the pair, the privacy id.
     pub fn our_ids(&self) -> Vec<&str> {
@@ -2834,6 +2951,7 @@ impl App {
         if self.open_chat.as_deref() == Some(id) {
             self.stop_composing(id);
             self.set_open_chat(None);
+            self.end_edit();
             self.composer.clear();
             self.composer_mentions.clear();
             self.pending.clear();
@@ -3246,7 +3364,8 @@ impl App {
                     return true;
                 }
                 // A query of accents alone folds to nothing and must not match everyone.
-                (!needle.is_empty() && self.text_matches(name.trim_start_matches('~'), &needle))
+                (!needle.is_empty()
+                    && crate::util::search_key(name.trim_start_matches('~')).contains(&needle))
                     || (!digits.is_empty()
                         && id
                             .split('@')
@@ -3552,6 +3671,7 @@ impl App {
             self.backend.send(Command::FetchAvatar {
                 id: id.to_owned(),
                 full: true,
+                force: false,
             });
         }
         None
@@ -3632,19 +3752,76 @@ impl App {
         })
     }
 
-    /// A message in: whoever sent it has stopped typing it, without waiting
-    /// out the moment a pause keeps the dots for.
-    fn stop_typing_on_message(&mut self, chat: &str, message: &Message) {
-        if message.from_me {
-            return;
-        }
-        let direct = crate::model::ChatKind::from_id(chat) != crate::model::ChatKind::Group;
-        if let Some(typers) = self.typing.get_mut(chat) {
-            typers.retain(|(who, _)| !direct && *who != message.sender);
+    /// Ends a sender's typing state when their message arrives: only theirs
+    /// in a group, every state in a direct chat, where only the contact can
+    /// be typing and their id may arrive in another form (a privacy id) than
+    /// the message's. The chat's suffix says which, so a group the list has
+    /// not loaded yet still counts as one.
+    ///
+    /// A message older than a typing state (a delayed delivery, already read
+    /// on the phone) does not end it: the contact may have started typing
+    /// again since. The state keeps the instant it arrived, so it is put on
+    /// the message's clock before the two are compared.
+    fn end_typing(&mut self, chat: &str, sender: &str, sent_at: i64) {
+        if crate::model::ChatKind::from_id(chat) == crate::model::ChatKind::Group {
+            let now = Instant::now();
+            let wall = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0.0, |wall| wall.as_secs_f64());
+            let Some(typers) = self.typing.get_mut(chat) else {
+                return;
+            };
+            typers.retain(|(who, since)| {
+                who != sender
+                    || !Self::message_ends_typing(
+                        now.saturating_duration_since(*since).as_secs_f64(),
+                        wall,
+                        sent_at,
+                    )
+            });
+            if typers.is_empty() {
+                self.typing.remove(chat);
+            }
+        } else {
+            let now = Instant::now();
+            let wall = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0.0, |wall| wall.as_secs_f64());
+            let Some(typers) = self.typing.get_mut(chat) else {
+                return;
+            };
+            typers.retain(|(_, since)| {
+                !Self::message_ends_typing(
+                    now.saturating_duration_since(*since).as_secs_f64(),
+                    wall,
+                    sent_at,
+                )
+            });
             if typers.is_empty() {
                 self.typing.remove(chat);
             }
         }
+    }
+
+    /// Whether a message sent at `sent_at` can end a typing state that began
+    /// `ago` seconds before the message was handled, at wall-clock second
+    /// `wall`.
+    ///
+    /// The timestamp names a whole second, not a moment, so a state inside
+    /// that second is ambiguous: it may have arrived before or after the
+    /// message was sent. `ago` keeps the exact instant of the state,
+    /// subsecond included, instead of rebuilding it from truncated seconds.
+    /// The policy:
+    ///
+    /// - a state from before the message's second began (`ago > age`) is
+    ///   surely older and ends;
+    /// - a message handled within [`PROMPT`] seconds of its second is fresh,
+    ///   and a state that arrived before it is taken as older and ends;
+    /// - a late message keeps a state from its own second, since the contact
+    ///   may have started typing again after sending it.
+    fn message_ends_typing(ago: f64, wall: f64, sent_at: i64) -> bool {
+        let age = wall - sent_at as f64;
+        ago > age || age < PROMPT
     }
 
     /// Active typers in a chat as id and display name.
@@ -3964,6 +4141,7 @@ impl App {
                     && self
                         .image_preview
                         .as_ref()
+                        .filter(|preview| !preview.stands_alone())
                         .map(PreviewState::chat)
                         .is_some_and(|id| {
                             self.chat(id)
@@ -4155,9 +4333,31 @@ impl App {
                         .collect();
                 }
             }
-            Event::Incoming { chat, message } => {
-                self.stop_typing_on_message(&chat, &message);
-                self.maybe_notify(&chat, &message);
+            Event::Incoming {
+                chat,
+                message,
+                notify,
+            } => {
+                // A message ends its sender's typing state. WhatsApp stops the
+                // indicator when one is sent, but that pause can be lost, and
+                // the dots would otherwise stay up until `TYPING_TIMEOUT`. A
+                // message already read on the phone is not unread, so it does
+                // not notify, but it still ends the dots.
+                if !message.from_me {
+                    self.end_typing(&chat, &message.sender, message.timestamp);
+                }
+                if notify {
+                    self.maybe_notify(&chat, &message);
+                }
+            }
+            Event::Reacted {
+                chat,
+                message,
+                sender,
+                emoji,
+                at,
+            } => {
+                self.maybe_notify_reaction(&chat, &message, &sender, &emoji, at);
             }
             Event::Picked {
                 chat,
@@ -4460,8 +4660,8 @@ impl App {
                     conversation.messages.retain(|message| message.id != id);
                 }
                 if live && self.editing.as_deref() == Some(id.as_str()) {
-                    self.editing = None;
-                    self.composer.clear();
+                    // The draft the edit set aside comes back.
+                    self.end_edit();
                 }
                 self.forget_viewer_item(&chat, &id);
                 // A photo that left the chat leaves the album on screen.
@@ -5331,10 +5531,22 @@ impl App {
                 (false, false, false)
             };
         if open && live {
+            // A reply that an edit set aside goes too if its message did.
+            let stashed_reply_gone = self
+                .edit_stash
+                .as_ref()
+                .and_then(|stash| stash.attachments.quoting.as_ref())
+                .is_some_and(|reply| {
+                    reply.source_chat(id) == id
+                        && self.conversations.get(id).is_none_or(|conversation| {
+                            conversation.message(&reply.id).is_none()
+                        })
+                });
+            if stashed_reply_gone && let Some(stash) = self.edit_stash.as_mut() {
+                stash.attachments.quoting = None;
+            }
             if editing_gone {
-                self.editing = None;
-                self.composer.clear();
-                self.composer_mentions.clear();
+                self.end_edit();
             }
             if reply_gone {
                 self.reply_to = None;
@@ -5407,6 +5619,7 @@ impl App {
             self.reset_info_media();
             self.info_members = None;
             self.info_invite = None;
+            self.revalidate_avatar(&chat, true, Instant::now());
             self.info = Some(InfoPanel {
                 chat,
                 view: InfoView::Overview,
@@ -5433,6 +5646,16 @@ impl App {
     }
 
     fn close_info(&mut self) {
+        // A profile picture was opened from the panel, and goes with it: a
+        // locked chat's picture is not left on screen once its panel may no
+        // longer show.
+        if self
+            .image_preview
+            .as_ref()
+            .is_some_and(PreviewState::stands_alone)
+        {
+            self.image_preview = None;
+        }
         self.info = None;
         self.reset_info_media();
         self.info_members = None;
@@ -6205,6 +6428,8 @@ impl App {
             self.composer_tools_open = false;
             self.emoji_jump = None;
             self.jump_highlight = None;
+            // An unfinished edit is dropped; the draft it set aside is kept.
+            self.end_edit();
             if let Some(previous) = self.open_chat.take() {
                 self.account_mut().note_left(&previous);
                 self.save_attachment_draft(&previous);
@@ -6214,8 +6439,7 @@ impl App {
                 // is theirs, and is kept as any other text is.
                 let untouched_prefill = self.is_untouched_prefill(&previous, &draft);
                 self.prefilled = None;
-                // Discard an unfinished edit instead of keeping it as a draft.
-                if self.editing.take().is_some() || draft.trim().is_empty() {
+                if draft.trim().is_empty() {
                     self.drafts.remove(&previous);
                     self.draft_mentions.remove(&previous);
                     self.composer_mentions.clear();
@@ -6271,6 +6495,9 @@ impl App {
         self.emoji_start = None;
         self.mention_start = None;
         self.set_open_chat(Some(id.clone()));
+        // A picture changed on the phone shows without waiting out the
+        // worker's cache, which holds one for a day (#1062).
+        self.revalidate_avatar(&id, false, Instant::now());
         // The Calls tab keeps its history beside the chat; every other page
         // gives way to the chat list.
         if self.page != Page::Calls {
@@ -6614,7 +6841,7 @@ impl App {
         self.emoji_start = None;
         self.mention_start = None;
         self.stop_composing(&chat);
-        if let Some(id) = self.editing.take() {
+        if let Some(id) = self.end_edit() {
             if let Some(message) = self
                 .conversations
                 .get_mut(&chat)
@@ -7150,8 +7377,8 @@ impl App {
                 account.save_settings(&self.files);
             }
         }
-        if !self.typing.is_empty() || self.composing {
-            ctx.request_repaint_after(Duration::from_secs(1));
+        if let Some(wait) = self.typing_expiry(now) {
+            ctx.request_repaint_after(wait);
         }
         // A pin that has run out its seven days is no longer on the message,
         // and the worker only speaks when a pin changes. Drop it from the
@@ -7326,6 +7553,16 @@ impl App {
         }
     }
 
+    /// Whether a minimized window draws nothing at all: the bubbles and the
+    /// pop-out are other windows, which eframe still draws for it. Nothing
+    /// frosts then either, so the shell lets the glass's render targets go
+    /// ([`crate::ui::glass::release_targets`]).
+    pub fn draws_nothing(&self, ctx: &egui::Context) -> bool {
+        let other_windows =
+            (self.settings.chat_bubbles && !self.bubbles.is_empty()) || self.pop_out.is_some();
+        ctx.input(|input| input.viewport().minimized) == Some(true) && !other_windows
+    }
+
     /// What must happen in every pass of an open window, including the
     /// passes eframe runs without `ui` for a minimized or covered one. Call it
     /// from `eframe::App::logic`, after [`Self::background_frame`].
@@ -7336,9 +7573,7 @@ impl App {
         // whole frame to draw them, and releasing here, before they draw,
         // threw away every picture the decoder had just finished for them,
         // so their photos stayed on the blurred thumbnail for ever.
-        let other_windows =
-            (self.settings.chat_bubbles && !self.bubbles.is_empty()) || self.pop_out.is_some();
-        if ctx.input(|input| input.viewport().minimized) == Some(true) && !other_windows {
+        if self.draws_nothing(ctx) {
             crate::image_cache::release(ctx);
             crate::animation::release(ctx);
         }
@@ -7864,6 +8099,8 @@ impl App {
                 // A narrow window's Back from a picked call returns to the
                 // call history.
                 self.picked_call = None;
+                // An unfinished edit is dropped; the draft it set aside is kept.
+                self.end_edit();
                 if let Some(chat) = self.open_chat.take() {
                     self.account_mut().note_left(&chat);
                     self.invalidate_composer_undo();
@@ -7873,7 +8110,7 @@ impl App {
                     if self.is_untouched_prefill(&chat, &draft) {
                         // A link's text is not the reader's; theirs stays.
                         self.composer_mentions.clear();
-                    } else if self.editing.take().is_none() && !draft.trim().is_empty() {
+                    } else if !draft.trim().is_empty() {
                         self.drafts.insert(chat.clone(), draft);
                         let mentions = std::mem::take(&mut self.composer_mentions);
                         self.draft_mentions.insert(chat.clone(), mentions);
@@ -7897,8 +8134,10 @@ impl App {
                 text,
                 quoting,
             } => {
-                self.send_text(chat, text, quoting);
+                // An edit puts back the reply its draft had, so the reply is
+                // let go of first.
                 self.reply_to = None;
+                self.send_text(chat, text, quoting);
             }
             Action::SendLocation {
                 chat,
@@ -8179,6 +8418,10 @@ impl App {
                 let Some(preview) = self.image_preview.as_ref() else {
                     return;
                 };
+                // A profile picture has no album to step through (#1299).
+                if preview.stands_alone() {
+                    return;
+                }
                 // A chat that is gone, or locked outside the open folder,
                 // shows nothing more of its album: the viewer closes instead.
                 if self
@@ -8346,13 +8589,10 @@ impl App {
             }
             Action::Reply(id) => {
                 // Replying while editing starts a new message: the edited
-                // text must not go out as the reply.
-                if self.editing.take().is_some() {
-                    self.composer.clear();
-                    self.composer_mentions.clear();
-                    self.emoji_start = None;
-                    self.mention_start = None;
-                    self.set_composer_cursor(ctx, 0);
+                // text must not go out as the reply, and the draft it set
+                // aside comes back to carry it.
+                if self.end_edit().is_some() {
+                    self.set_composer_cursor(ctx, self.composer.chars().count());
                 }
                 self.reply_to = Some(id.clone().into());
                 self.focus_composer = true;
@@ -8691,6 +8931,20 @@ impl App {
                             }
                         });
                 if let Some(text) = text {
+                    // The draft is set aside while the edit holds the
+                    // composer. Editing another message instead keeps the
+                    // draft already set aside.
+                    if self.editing.is_none() {
+                        self.edit_stash = Some(EditStash {
+                            text: std::mem::take(&mut self.composer),
+                            mentions: std::mem::take(&mut self.composer_mentions),
+                            attachments: AttachmentDraft {
+                                pending: std::mem::take(&mut self.pending),
+                                view_once: std::mem::take(&mut self.pending_view_once),
+                                quoting: self.reply_to.take(),
+                            },
+                        });
+                    }
                     self.editing = Some(id);
                     self.composer_tools_open = false;
                     self.reply_to = None;
@@ -8720,12 +8974,8 @@ impl App {
                 });
             }
             Action::CancelEdit => {
-                if self.editing.take().is_some() {
-                    self.composer.clear();
-                    self.composer_mentions.clear();
-                    self.emoji_start = None;
-                    self.mention_start = None;
-                    self.set_composer_cursor(ctx, 0);
+                if self.end_edit().is_some() {
+                    self.set_composer_cursor(ctx, self.composer.chars().count());
                 }
             }
             Action::DeleteForEveryone { chat, id } => {
@@ -9221,6 +9471,18 @@ impl App {
             }
             Action::FormatComposer { format, start, end } => {
                 self.format_composer(ctx, format, start, end);
+            }
+            Action::CopyComposer { start, end } => {
+                self.copy_composer(ctx, start, end);
+            }
+            Action::CutComposer { start, end } => {
+                self.cut_composer(ctx, start, end);
+            }
+            Action::SelectComposerAll => {
+                self.select_composer_all(ctx);
+            }
+            Action::PasteComposer => {
+                self.paste_composer(ctx);
             }
             Action::SearchGifs(query) => {
                 self.gif_query = query.clone();
@@ -10799,6 +11061,31 @@ impl App {
             .count()
     }
 
+    /// How long until the next typing state runs out: our own composing
+    /// state `COMPOSING_TIMEOUT` after the last keystroke, or a contact's
+    /// `TYPING_TIMEOUT` after their last update. `tick` drops each one at
+    /// its frame, so one wake at the deadline replaces a frame every second.
+    fn typing_expiry(&self, now: Instant) -> Option<Duration> {
+        // Both checks are strict, so wake just past the deadline.
+        const PAST: Duration = Duration::from_millis(5);
+        // As in `tick`, which ends composing only in an open chat: a state
+        // it cannot end must not ask for a frame every few milliseconds.
+        let composing = (self.composing && self.open_chat.is_some())
+            .then_some(self.last_keystroke)
+            .flatten()
+            .map(|last| last + COMPOSING_TIMEOUT);
+        let typing = self
+            .typing
+            .values()
+            .flatten()
+            .map(|(_, since)| *since + TYPING_TIMEOUT);
+        composing
+            .into_iter()
+            .chain(typing)
+            .min()
+            .map(|at| at.saturating_duration_since(now) + PAST)
+    }
+
     /// Tells the backend whether the person is looking at the app, so the
     /// phone keeps its notifications while they are not.
     fn report_presence(&mut self) {
@@ -11461,12 +11748,11 @@ impl App {
         if self.video.message().is_some() && self.video_chat != self.open_chat {
             self.video.stop();
         }
-        // The viewer shows the open chat's media, and leaves with it.
-        if self
-            .image_preview
-            .as_ref()
-            .is_some_and(|preview| self.open_chat.as_deref() != Some(preview.chat()))
-        {
+        // The viewer shows the open chat's media, and leaves with it. A
+        // profile picture belongs to no chat and stays until closed (#1299).
+        if self.image_preview.as_ref().is_some_and(|preview| {
+            !preview.stands_alone() && self.open_chat.as_deref() != Some(preview.chat())
+        }) {
             self.image_preview = None;
             self.viewer_media.clear();
             self.viewer_media_chat = None;
@@ -11569,11 +11855,16 @@ impl App {
         }
         self.viewer_media.clear();
         self.viewer_media_state.clear();
-        self.viewer_media_chat = Some(preview.chat().to_owned());
-        self.backend.send(Command::LoadChatMedia {
-            chat: preview.chat().to_owned(),
-            around: Some(preview.message().to_owned()),
-        });
+        // A profile picture has no album to ask for.
+        if preview.stands_alone() {
+            self.viewer_media_chat = None;
+        } else {
+            self.viewer_media_chat = Some(preview.chat().to_owned());
+            self.backend.send(Command::LoadChatMedia {
+                chat: preview.chat().to_owned(),
+                around: Some(preview.message().to_owned()),
+            });
+        }
         self.image_preview = Some(preview);
         self.dialog = None;
         self.picker = None;
@@ -11886,6 +12177,20 @@ impl App {
                 || self.pdf_viewer.is_some()
                 || egui::Popup::is_any_open(ctx);
             crate::ui::swipe::update(ctx, covered);
+            // A menu paste joins the frame's input as the keyboard's own
+            // would, so files and pictures still go through the same path.
+            // It belongs to the draft that asked for it: a notification or
+            // link that opened another chat or account first drops it.
+            if let Some(paste) = self.pending_paste.take()
+                && paste.account == self.account().id
+                && paste.chat == self.open_chat
+                && paste.editing == self.editing
+                && self.chat_view()
+            {
+                ctx.memory_mut(|memory| memory.request_focus(egui::Id::new("composer-text")));
+                ctx.input_mut(|input| input.events.push(paste.event));
+                self.focus_composer = true;
+            }
             Self::paste_shift_insert(ctx);
             self.take_drops_and_pastes(ctx);
         }
@@ -11909,6 +12214,8 @@ impl App {
         self.theme_reveal.paint(ctx);
         // Release the image caches of everything that scrolled away.
         crate::image_cache::sweep(ctx);
+        // And, once idle, the frosts' render targets, after this frame paints.
+        crate::ui::glass::release_when_idle(ctx, crate::image_cache::idle_left(ctx));
         // Likewise the decoded frames of stickers and GIFs nothing draws now.
         crate::animation::sweep(ctx);
         self.log_memory(ctx, true);
@@ -12003,6 +12310,80 @@ impl App {
         self.set_composer_cursor(ctx, at + text.chars().count());
     }
 
+    /// Copies the composer's selected character range.
+    fn copy_composer(&mut self, ctx: &egui::Context, start: usize, end: usize) {
+        if let Some(text) = composer_char_range(&self.composer, start, end) {
+            ctx.copy_text(text);
+        }
+    }
+
+    /// Copies and removes the composer's selected character range.
+    fn cut_composer(&mut self, ctx: &egui::Context, start: usize, end: usize) {
+        let Some(text) = composer_char_range(&self.composer, start, end) else {
+            return;
+        };
+        ctx.copy_text(text);
+        let id = egui::Id::new("composer-text");
+        let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+        let original = egui::text::CCursorRange::two(
+            egui::text::CCursor::new(start),
+            egui::text::CCursor::new(end),
+        );
+        let mut undo = state.undoer();
+        undo.add_undo(&(original, self.composer.clone()));
+        let bytes = composer_char_bytes(&self.composer, start, end);
+        self.composer.replace_range(bytes, "");
+        let range = egui::text::CCursorRange::one(egui::text::CCursor::new(start));
+        // Feeding the edited state clears redos left by an earlier Undo.
+        undo.feed_state(
+            ctx.input(|input| input.time),
+            &(range, self.composer.clone()),
+        );
+        state.set_undoer(undo);
+        state.cursor.set_char_range(Some(range));
+        egui::TextEdit::store_state(ctx, id, state);
+        ctx.memory_mut(|memory| memory.request_focus(id));
+        self.emoji_start = None;
+        self.mention_start = None;
+        self.focus_composer = true;
+    }
+
+    /// Selects the composer's whole draft.
+    fn select_composer_all(&mut self, ctx: &egui::Context) {
+        let id = egui::Id::new("composer-text");
+        let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+        let range = egui::text::CCursorRange::two(
+            egui::text::CCursor::new(0),
+            egui::text::CCursor::new(self.composer.chars().count()),
+        );
+        state.cursor.set_char_range(Some(range));
+        egui::TextEdit::store_state(ctx, id, state);
+        ctx.memory_mut(|memory| memory.request_focus(id));
+    }
+
+    /// Pastes the clipboard on the next frame, as Ctrl/Cmd+V would.
+    fn paste_composer(&mut self, ctx: &egui::Context) {
+        // The menu has no key release to read the clipboard on, so take its
+        // text here and queue the event the shortcut would have delivered.
+        let text = if cfg!(test) {
+            ctx.data_mut(|data| {
+                data.remove_temp::<String>(egui::Id::new("fixture-clipboard-text"))
+            })
+            .unwrap_or_default()
+        } else {
+            clipboard_text().unwrap_or_default()
+        };
+        self.pending_paste = Some(PendingPaste {
+            account: self.account().id.clone(),
+            chat: self.open_chat.clone(),
+            editing: self.editing.clone(),
+            event: egui::Event::Paste(text),
+        });
+        self.emoji_start = None;
+        self.mention_start = None;
+        ctx.request_repaint();
+    }
+
     fn invalidate_composer_undo(&mut self) {
         self.composer_undo_epoch = self.composer_undo_epoch.wrapping_add(1);
     }
@@ -12028,6 +12409,26 @@ impl App {
             }
             ctx.data_mut(|data| data.insert_temp(owner_id, owner));
         }
+    }
+
+    /// Ends the edit the composer holds, if any, and puts back the draft it
+    /// set aside: its text, mentions, attachments and reply. Returns the id
+    /// of the message that was being edited.
+    fn end_edit(&mut self) -> Option<String> {
+        let id = self.editing.take()?;
+        let stash = self.edit_stash.take().unwrap_or_default();
+        self.composer = stash.text;
+        self.composer_mentions = stash.mentions;
+        // Anything attached while editing stays, after what was set aside.
+        let mut pending = stash.attachments.pending;
+        pending.append(&mut self.pending);
+        self.pending = pending;
+        self.pending_view_once |= stash.attachments.view_once;
+        self.reply_to = stash.attachments.quoting;
+        self.emoji_start = None;
+        self.mention_start = None;
+        self.composer_caret_end = !self.composer.is_empty();
+        Some(id)
     }
 
     fn set_composer_cursor(&self, ctx: &egui::Context, at: usize) {
@@ -12435,6 +12836,15 @@ fn mention_refs(ids: &[String]) -> Vec<crate::model::MentionRef> {
 /// shortcut: a quick tap often lets go of the modifier first (#494).
 const PASTE_RELEASE_GRACE: f64 = 0.5;
 
+/// A paste the composer menu queued for the next frame. It only applies
+/// while the same account, chat and edited message own the field.
+struct PendingPaste {
+    account: AccountId,
+    chat: Option<ChatId>,
+    editing: Option<String>,
+    event: egui::Event,
+}
+
 /// Follows the Ctrl/Cmd+V shortcut across frames.
 ///
 /// egui-winit swallows the shortcut's key press and sends a `Paste` event
@@ -12795,6 +13205,28 @@ pub(crate) use conversations::PhoneHistory;
 mod voice_input;
 #[cfg(any(test, feature = "demo"))]
 pub(crate) use voice_input::{demo_cameras, demo_microphones};
+
+/// The composer characters in `start..end`, if the range is a real one.
+fn composer_char_range(text: &str, start: usize, end: usize) -> Option<String> {
+    if start >= end {
+        return None;
+    }
+    let chars: Vec<char> = text.chars().collect();
+    if end > chars.len() {
+        return None;
+    }
+    Some(chars[start..end].iter().collect())
+}
+
+/// The byte range of composer characters `start..end`.
+fn composer_char_bytes(text: &str, start: usize, end: usize) -> std::ops::Range<usize> {
+    let byte = |at| {
+        text.char_indices()
+            .nth(at)
+            .map_or(text.len(), |(byte, _)| byte)
+    };
+    byte(start)..byte(end)
+}
 
 /// The character ranges of `text` to wrap in `format`'s markers for a
 /// selection. Markup does not close a marker after a space and reads one line
@@ -13170,7 +13602,8 @@ mod tests {
         app.apply_backend_event(
             Event::Incoming {
                 chat: chat.into(),
-                message: Box::new(message(chat, "hello", 1)),
+                message: Box::new(message(chat, "hello", crate::util::now())),
+                notify: true,
             },
             true,
         );
@@ -13181,6 +13614,151 @@ mod tests {
         // A pause from someone not shown typing shows nothing.
         typing(&mut app, false);
         assert!(app.typing_in(chat).is_empty());
+    }
+
+    #[test]
+    fn typing_state_wakes_the_window_once_when_it_runs_out() {
+        let mut app = app();
+        let now = Instant::now();
+        let past = Duration::from_millis(5);
+        assert_eq!(app.typing_expiry(now), None);
+        app.typing.insert(
+            "491702222222@s.whatsapp.net".into(),
+            vec![(
+                "491702222222@s.whatsapp.net".into(),
+                now - Duration::from_secs(3),
+            )],
+        );
+        assert_eq!(
+            app.typing_expiry(now),
+            Some(TYPING_TIMEOUT - Duration::from_secs(3) + past)
+        );
+        // Our own composing state runs out sooner.
+        app.open_chat = Some("491702222222@s.whatsapp.net".into());
+        app.composing = true;
+        app.last_keystroke = Some(now - Duration::from_secs(1));
+        assert_eq!(
+            app.typing_expiry(now),
+            Some(COMPOSING_TIMEOUT - Duration::from_secs(1) + past)
+        );
+        // A deadline already passed wakes at once.
+        app.last_keystroke = Some(now - COMPOSING_TIMEOUT * 2);
+        assert_eq!(app.typing_expiry(now), Some(past));
+        // And the tick drops what ran out, leaving nothing to wake for.
+        app.typing.clear();
+        app.tick(&egui::Context::default());
+        assert!(!app.composing);
+        assert_eq!(app.typing_expiry(Instant::now()), None);
+    }
+
+    /// A message ends its sender's typing state, so a lost pause does not
+    /// leave the dots up until `TYPING_TIMEOUT`.
+    #[test]
+    fn a_message_ends_its_senders_typing_state() {
+        let mut app = app();
+        let (backend, events) = Backend::detached();
+        app.backend = backend;
+        let chat = "1@s.whatsapp.net";
+        app.chats.push(Chat::new(chat.into(), "Ada".into()));
+        app.typing.insert(
+            chat.into(),
+            vec![(chat.into(), Instant::now() - Duration::from_secs(60))],
+        );
+        // Already read on the phone, so it does not notify.
+        events
+            .send(Event::Incoming {
+                chat: chat.into(),
+                message: Box::new(message(chat, "m1", crate::util::now())),
+                notify: false,
+            })
+            .unwrap();
+        app.handle_events();
+        assert!(
+            app.typing_in(chat).is_empty(),
+            "the contact's message ended their typing state"
+        );
+    }
+
+    /// In a group, one member's message ends only that member's typing.
+    #[test]
+    fn a_group_message_ends_only_its_senders_typing_state() {
+        let mut app = app();
+        let (backend, events) = Backend::detached();
+        app.backend = backend;
+        let group = "123-456@g.us";
+        let (ada, grace) = ("1@s.whatsapp.net", "2@s.whatsapp.net");
+        app.chats.push(Chat::new(group.into(), "Club".into()));
+        let typer = |id: &str| (id.to_owned(), Instant::now() - Duration::from_secs(60));
+        app.typing
+            .insert(group.into(), vec![typer(ada), typer(grace)]);
+        let mut sent = message(group, "m2", crate::util::now());
+        sent.sender = ada.into();
+        events
+            .send(Event::Incoming {
+                chat: group.into(),
+                message: Box::new(sent),
+                notify: true,
+            })
+            .unwrap();
+        app.handle_events();
+        let typers = app.typing_in(group);
+        assert_eq!(typers.len(), 1);
+        assert_eq!(typers[0].0, grace);
+    }
+
+    /// A message delivered late, already read on the phone, does not end a
+    /// typing state the contact started after sending it.
+    #[test]
+    fn a_delayed_message_keeps_a_newer_typing_state() {
+        let mut app = app();
+        let chat = "1@s.whatsapp.net";
+        app.chats.push(Chat::new(chat.into(), "Ada".into()));
+        app.typing.insert(
+            chat.into(),
+            vec![(chat.into(), Instant::now() - Duration::from_secs(60))],
+        );
+        // Sent two minutes ago, before the typing started.
+        app.apply_backend_event(
+            Event::Incoming {
+                chat: chat.into(),
+                message: Box::new(message(chat, "m1", crate::util::now() - 120)),
+                notify: true,
+            },
+            true,
+        );
+        assert_eq!(
+            app.typing_in(chat).len(),
+            1,
+            "the delayed message leaves the newer typing state alone"
+        );
+        // A message sent now is what ends it.
+        app.apply_backend_event(
+            Event::Incoming {
+                chat: chat.into(),
+                message: Box::new(message(chat, "m2", crate::util::now())),
+                notify: true,
+            },
+            true,
+        );
+        assert!(app.typing_in(chat).is_empty());
+    }
+
+    /// A typing state in the message's own second is ended by a prompt
+    /// message, which arrived after it, and kept for a late one, which may
+    /// have been sent before the contact typed again.
+    #[test]
+    fn a_late_message_keeps_typing_from_its_own_second() {
+        // Typing at 100.2, message sent at 100.8, handled at 101.1: prompt,
+        // so the dots end even though both timestamps read 100.
+        assert!(App::message_ends_typing(0.9, 101.1, 100));
+        // The same message on a clock running five seconds fast still reads
+        // as prompt: the dots end.
+        assert!(App::message_ends_typing(0.9, 106.1, 100));
+        // The same state, but the message is thirty seconds old: it may have
+        // been sent before the typing, so the dots stay.
+        assert!(!App::message_ends_typing(0.6, 130.0, 100));
+        // A state from an earlier second is surely older, prompt or not.
+        assert!(App::message_ends_typing(31.0, 130.0, 100));
     }
 
     /// Markup never closes after a space and is read line by line, so a
@@ -16913,6 +17491,8 @@ mod tests {
                 video: false,
                 path: Some(PathBuf::from(format!("/fixture/{index}.png"))),
                 thumbnail: None,
+                sender: String::new(),
+                sender_name: None,
             })
             .collect();
         app.viewer_media_chat = Some(chat);
@@ -17334,6 +17914,8 @@ mod tests {
             video: false,
             path: Some(PathBuf::from(format!("/fixture/{id}.png"))),
             thumbnail: None,
+            sender: String::new(),
+            sender_name: None,
         };
         app.viewer_media = vec![item("m0"), item("m1")];
         app.viewer_media_chat = Some(chat.into());
@@ -17451,6 +18033,101 @@ mod tests {
         app.apply(Action::CloseImagePreview, &ctx);
         assert!(app.image_preview.is_none());
         assert!(app.dialog.is_none());
+    }
+
+    /// A profile picture opened from the info panel belongs to no chat. The
+    /// checks that close a chat's media with its chat closed it in the very
+    /// frame it opened, so the click showed nothing (#640, #1299).
+    #[test]
+    fn a_profile_picture_stays_in_the_viewer_until_closed() {
+        let ctx = egui::Context::default();
+        let mut app = app();
+        let (backend, mut commands) = Backend::recording();
+        app.backend = backend;
+        let chat = "1@s.whatsapp.net";
+        app.chats.push(Chat::new(chat.into(), "Ada".into()));
+        app.apply(Action::OpenChat(chat.into()), &ctx);
+        app.apply(Action::OpenInfo(chat.into()), &ctx);
+        while commands.try_recv().is_ok() {}
+        let file = tempfile::NamedTempFile::with_suffix(".jpg").unwrap();
+        std::fs::write(file.path(), b"not a real image").unwrap();
+
+        app.apply(
+            Action::PreviewImage {
+                path: file.path().to_owned(),
+                chat: String::new(),
+                message: String::new(),
+                card: None,
+            },
+            &ctx,
+        );
+        assert!(app.image_preview.is_some(), "the picture opens");
+        while let Ok(command) = commands.try_recv() {
+            assert!(
+                !matches!(command, Command::LoadChatMedia { .. }),
+                "a profile picture has no album to load"
+            );
+        }
+        assert!(app.viewer_media_chat.is_none());
+
+        // The frames after it, a chat list update and the arrow keys all
+        // leave it on screen.
+        for _ in 0..3 {
+            app.tick_video(&ctx);
+        }
+        assert!(app.image_preview.is_some(), "a frame leaves it open");
+        app.apply_backend_event(Event::Chats(app.chats.clone()), true);
+        assert!(app.image_preview.is_some(), "a chat update leaves it open");
+        for step in [-1, 1] {
+            app.apply(Action::ViewerStep(step), &ctx);
+        }
+        assert_eq!(
+            app.image_preview.as_ref().and_then(PreviewState::path),
+            Some(file.path()),
+            "there is no album to step through"
+        );
+
+        // It closes when asked, and with the panel it was opened from.
+        app.apply(Action::CloseImagePreview, &ctx);
+        assert!(app.image_preview.is_none());
+        app.apply(
+            Action::PreviewImage {
+                path: file.path().to_owned(),
+                chat: String::new(),
+                message: String::new(),
+                card: None,
+            },
+            &ctx,
+        );
+        assert!(app.image_preview.is_some());
+        app.apply(Action::CloseInfo, &ctx);
+        assert!(app.image_preview.is_none(), "it leaves with the panel");
+    }
+
+    /// A chat's own media still leaves with its chat.
+    #[test]
+    fn a_chat_picture_leaves_the_viewer_with_its_chat() {
+        let ctx = egui::Context::default();
+        let mut app = app();
+        let chat = "1@s.whatsapp.net";
+        app.chats.push(Chat::new(chat.into(), "Ada".into()));
+        app.apply(Action::OpenChat(chat.into()), &ctx);
+        let file = tempfile::NamedTempFile::with_suffix(".jpg").unwrap();
+        std::fs::write(file.path(), b"not a real image").unwrap();
+        app.apply(
+            Action::PreviewImage {
+                path: file.path().to_owned(),
+                chat: chat.into(),
+                message: "m1".into(),
+                card: None,
+            },
+            &ctx,
+        );
+        app.tick_video(&ctx);
+        assert!(app.image_preview.is_some(), "its chat is open");
+        app.open_chat = None;
+        app.tick_video(&ctx);
+        assert!(app.image_preview.is_none(), "it leaves with its chat");
     }
 
     #[test]
@@ -22212,6 +22889,186 @@ mod tests {
         assert!(app.focus_composer);
     }
 
+    /// An app with one chat open, holding a sent message of ours that can
+    /// still be edited and an older message to reply to, and a draft in the
+    /// composer that quotes it.
+    fn app_with_a_draft_and_an_editable_message() -> (
+        App,
+        tokio::sync::mpsc::UnboundedReceiver<Command>,
+        egui::Context,
+    ) {
+        let mut app = app();
+        let (backend, commands) = Backend::recording();
+        app.backend = backend;
+        let chat = "draft@s.whatsapp.net";
+        app.chats.push(Chat::new(chat.into(), "Draft".into()));
+        let mut sent = message(chat, "sent", crate::util::now());
+        sent.from_me = true;
+        sent.content = Content::text("Sent with a typo");
+        let quoted = message(chat, "quoted", crate::util::now() - 60);
+        app.conversations.insert(
+            chat.into(),
+            Conversation {
+                messages: vec![quoted, sent],
+                requested: true,
+                ..Default::default()
+            },
+        );
+        app.open_chat = Some(chat.into());
+        app.composer = "Half-written draft".into();
+        app.reply_to = Some("quoted".into());
+        app.stage(Pending::File(PathBuf::from("draft-attachment.pdf")));
+        (app, commands, egui::Context::default())
+    }
+
+    fn staged_paths(app: &App) -> Vec<PathBuf> {
+        app.pending
+            .iter()
+            .filter_map(|staged| match &staged.item {
+                Pending::File(path) => Some(path.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn sending_an_edit_brings_the_draft_back() {
+        let (mut app, mut commands, ctx) = app_with_a_draft_and_an_editable_message();
+        app.apply(Action::Edit("sent".into()), &ctx);
+        assert_eq!(app.composer, "Sent with a typo");
+        assert_eq!(app.reply_to, None, "the edit quotes nothing");
+        assert!(app.pending.is_empty(), "the edit goes out as text alone");
+
+        // Send takes the text out of the field, as the composer does.
+        let text = std::mem::take(&mut app.composer).replace("typo", "fix");
+        app.apply(
+            Action::SendText {
+                chat: "draft@s.whatsapp.net".into(),
+                text,
+                quoting: None,
+            },
+            &ctx,
+        );
+
+        assert_eq!(app.editing, None);
+        assert_eq!(app.composer, "Half-written draft");
+        assert_eq!(app.reply_to.as_deref(), Some("quoted"));
+        assert_eq!(staged_paths(&app), [PathBuf::from("draft-attachment.pdf")]);
+        let sent: Vec<_> = std::iter::from_fn(|| commands.try_recv().ok()).collect();
+        assert!(
+            sent.iter().any(|command| matches!(
+                command,
+                Command::EditText { id, text, .. } if id == "sent" && text == "Sent with a fix"
+            )),
+            "the edit is sent: {sent:?}"
+        );
+        assert!(
+            !sent
+                .iter()
+                .any(|command| matches!(command, Command::SendText { .. })),
+            "the draft is not sent with it"
+        );
+    }
+
+    #[test]
+    fn cancelling_an_edit_brings_the_draft_back() {
+        let (mut app, _commands, ctx) = app_with_a_draft_and_an_editable_message();
+        app.apply(Action::Edit("sent".into()), &ctx);
+        app.apply(Action::CancelEdit, &ctx);
+        assert_eq!(app.editing, None);
+        assert_eq!(app.composer, "Half-written draft");
+        assert_eq!(app.reply_to.as_deref(), Some("quoted"));
+        assert_eq!(staged_paths(&app), [PathBuf::from("draft-attachment.pdf")]);
+    }
+
+    #[test]
+    fn editing_another_message_keeps_the_draft_set_aside_first() {
+        let (mut app, _commands, ctx) = app_with_a_draft_and_an_editable_message();
+        let chat = "draft@s.whatsapp.net";
+        let mut second = message(chat, "second", crate::util::now());
+        second.from_me = true;
+        second.content = Content::text("Another sent message");
+        app.conversations
+            .get_mut(chat)
+            .unwrap()
+            .messages
+            .push(second);
+        app.apply(Action::Edit("sent".into()), &ctx);
+        app.apply(Action::Edit("second".into()), &ctx);
+        assert_eq!(app.composer, "Another sent message");
+        app.apply(Action::CancelEdit, &ctx);
+        assert_eq!(app.composer, "Half-written draft");
+        assert_eq!(app.reply_to.as_deref(), Some("quoted"));
+    }
+
+    #[test]
+    fn replying_while_editing_brings_the_draft_back_for_the_reply() {
+        let (mut app, _commands, ctx) = app_with_a_draft_and_an_editable_message();
+        app.apply(Action::Edit("sent".into()), &ctx);
+        app.apply(Action::Reply("sent".into()), &ctx);
+        assert_eq!(app.editing, None);
+        assert_eq!(app.composer, "Half-written draft");
+        assert_eq!(app.reply_to.as_deref(), Some("sent"), "the new reply wins");
+        assert_eq!(staged_paths(&app), [PathBuf::from("draft-attachment.pdf")]);
+    }
+
+    #[test]
+    fn leaving_a_chat_while_editing_keeps_its_draft() {
+        let (mut app, _commands, ctx) = app_with_a_draft_and_an_editable_message();
+        let chat = "draft@s.whatsapp.net";
+        let other = "other@s.whatsapp.net";
+        app.chats.push(Chat::new(other.into(), "Other".into()));
+        app.apply(Action::Edit("sent".into()), &ctx);
+        app.open_chat(other.into());
+        assert_eq!(app.editing, None);
+        assert!(app.composer.is_empty(), "the other chat has no draft");
+        app.open_chat(chat.into());
+        assert_eq!(app.composer, "Half-written draft");
+        assert_eq!(staged_paths(&app), [PathBuf::from("draft-attachment.pdf")]);
+
+        app.apply(Action::Edit("sent".into()), &ctx);
+        app.apply(Action::CloseChat, &ctx);
+        assert_eq!(app.editing, None);
+        assert_eq!(
+            app.drafts.get(chat).map(String::as_str),
+            Some("Half-written draft")
+        );
+    }
+
+    #[test]
+    fn deleting_the_message_being_edited_brings_the_draft_back() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, events) =
+            App::headless(AppDirs::under(directory.path()), Settings::default());
+        let ctx = egui::Context::default();
+        let chat = "draft@s.whatsapp.net";
+        app.chats.push(Chat::new(chat.into(), "Draft".into()));
+        let mut sent = message(chat, "sent", crate::util::now());
+        sent.from_me = true;
+        sent.content = Content::text("Sent with a typo");
+        app.conversations
+            .entry(chat.into())
+            .or_default()
+            .merge(vec![sent], false);
+        app.open_chat = Some(chat.into());
+        app.composer = "Half-written draft".into();
+        app.apply(Action::Edit("sent".into()), &ctx);
+
+        events
+            .send(Event::ChatCleared {
+                chat: chat.into(),
+                through: crate::util::now() + 1,
+            })
+            .unwrap();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            app.background_frame(ui.ctx())
+        });
+        output.textures_delta.clear();
+
+        assert_eq!(app.editing, None);
+        assert_eq!(app.composer, "Half-written draft");
+    }
+
     /// Private quotes keep their source identity through chat switches and send refusals.
     #[test]
     fn private_reply_opens_the_sender_and_preserves_both_drafts() {
@@ -23586,7 +24443,11 @@ mod tests {
         for full in [false, true] {
             assert!(matches!(
                 commands.try_recv(),
-                Ok(Command::FetchAvatar { id, full: asked }) if id == group && asked == full
+                Ok(Command::FetchAvatar {
+                    id,
+                    full: asked,
+                    force: false,
+                }) if id == group && asked == full
             ));
         }
         assert_eq!(app.avatar(group), None);
@@ -23594,6 +24455,65 @@ mod tests {
         assert!(
             commands.try_recv().is_err(),
             "a picture already asked for is not asked for again"
+        );
+    }
+
+    /// Opening a chat asks WhatsApp for a picture whose cached copy is old,
+    /// and a second open asks nothing until the interval has passed (#1062).
+    #[test]
+    fn opening_a_chat_revalidates_an_old_picture_once() {
+        let mut app = app();
+        let (backend, mut commands, events) = Backend::recording_with_events();
+        app.backend = backend;
+        let dir = tempfile::tempdir().unwrap();
+        let chat = "fixture@g.us";
+        let path = dir.path().join("fixture.jpg");
+        std::fs::write(&path, b"picture").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(
+                std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 60 * 60),
+            )
+            .unwrap();
+        app.chats.push(Chat::new(chat.into(), "Fixture".into()));
+        app.avatars.insert(chat.into(), Some(path.clone()));
+        let ctx = egui::Context::default();
+        let requests = |commands: &mut tokio::sync::mpsc::UnboundedReceiver<Command>| {
+            std::iter::from_fn(|| commands.try_recv().ok())
+                .filter_map(|command| match command {
+                    Command::FetchAvatar { id, full, force } => Some((id, full, force)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        app.apply(Action::OpenChat(chat.into()), &ctx);
+        assert_eq!(
+            requests(&mut commands),
+            [(chat.to_owned(), false, true)],
+            "opening the chat asks for the old picture again"
+        );
+        // The cached copy arrives first, as a forced lookup shows it.
+        events
+            .send(Event::Avatar {
+                id: chat.into(),
+                full: false,
+                path: Some(path.clone()),
+            })
+            .unwrap();
+        app.handle_events();
+        app.apply(Action::OpenChat(chat.into()), &ctx);
+        assert_eq!(
+            requests(&mut commands),
+            [],
+            "a second open within the interval asks nothing"
+        );
+        app.apply(Action::OpenInfo(chat.into()), &ctx);
+        assert_eq!(
+            requests(&mut commands),
+            [(chat.to_owned(), true, true)],
+            "the info panel asks for the full-size picture"
         );
     }
 
@@ -25217,7 +26137,10 @@ mod tests {
         }
 
         app.apply(Action::SetVoiceSpeed(4.0), &ctx);
-        assert_eq!(app.settings.voice_speed, crate::audio::SPEEDS[4]);
+        assert_eq!(
+            app.settings.voice_speed,
+            crate::audio::SPEEDS[crate::audio::SPEEDS.len() - 1]
+        );
     }
 
     #[test]
@@ -26533,6 +27456,55 @@ mod app_lock_tests {
             shown.sound, app.settings.message_sound,
             "the chat's own sound would name it"
         );
+    }
+
+    #[test]
+    fn a_reaction_to_our_message_notifies_quietly() {
+        let ctx = egui::Context::default();
+        let mut app = unlocked_app();
+        let mut message = incoming(&mut app);
+        app.chats[0].unread = 0;
+        message.from_me = true;
+        let now = crate::util::now();
+        app.maybe_notify_reaction(CHAT, &message, CHAT, "😂", now);
+        let shown = app.notifications.shown.last().unwrap().clone();
+        assert_eq!(shown.title, "Ada Lovelace");
+        assert!(
+            shown
+                .body
+                .ends_with(" reacted 😂 to \"the engine is ready\""),
+            "{}",
+            shown.body
+        );
+        assert_eq!(shown.sound, crate::settings::NotificationSound::None);
+        app.request_attention_on(&ctx, false);
+        assert!(!attention_requested(&ctx), "a reaction is not a ping");
+        assert_eq!(app.chats[0].unread, 0);
+
+        app.maybe_notify_reaction(CHAT, &message, CHAT, "😂", now - 120);
+        assert_eq!(
+            app.notifications.shown.len(),
+            1,
+            "an old reaction stays quiet"
+        );
+
+        app.lock_app();
+        app.maybe_notify_reaction(CHAT, &message, CHAT, "😂", now);
+        let shown = app.notifications.shown.last().unwrap();
+        assert_eq!(shown.title, "Zeus");
+        assert_eq!(shown.body, "New reaction");
+        assert_eq!(shown.picture, None);
+        assert_eq!(shown.sound, crate::settings::NotificationSound::None);
+    }
+
+    #[test]
+    fn reactions_in_a_muted_chat_do_not_notify() {
+        let mut app = unlocked_app();
+        let mut message = incoming(&mut app);
+        message.from_me = true;
+        app.chats[0].muted_until = Some(0);
+        app.maybe_notify_reaction(CHAT, &message, CHAT, "😂", crate::util::now());
+        assert!(app.notifications.shown.is_empty());
     }
 
     #[test]

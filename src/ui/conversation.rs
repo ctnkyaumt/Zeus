@@ -638,10 +638,12 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat, pane: Pane) -> Rect {
                 // buttons in a person's or a group's chat, each on its own
                 // glass with room around it on a vibrant window.
                 let can_call = callable(chat, app.me.as_deref());
+                // Hiding calls leaves an ongoing call's hang-up button in place.
+                let hide_calls = app.settings.hide_call_buttons && !call_here;
                 // A pane of a split is narrower: the call buttons move into
                 // its menu, and the pane's own close button takes their room.
                 let compact = pane != Pane::Solo && ui.available_width() < SPLIT_COMPACT;
-                let call_buttons = if can_call && !compact {
+                let call_buttons = if can_call && !hide_calls && !compact {
                     if call_here { 1.0 } else { 2.0 }
                 } else {
                     0.0
@@ -964,7 +966,7 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat, pane: Pane) -> Rect {
                                 app.actions
                                     .push(Action::SetArchived(chat.id.clone(), !chat.archived));
                             }
-                            if compact && can_call {
+                            if compact && can_call && !hide_calls {
                                 if widgets::menu_item(
                                     ui,
                                     &palette,
@@ -2209,9 +2211,10 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat) {
                                 };
                                 let wrap = ui.available_width();
                                 ui.ctx().data_mut(|data| data.insert_temp(wrap_id, wrap));
-                                let selection_before = egui::TextEdit::load_state(ui.ctx(), id)
-                                    .and_then(|state| state.cursor.char_range())
-                                    .filter(|range| !range.is_empty());
+                                let range_before = egui::TextEdit::load_state(ui.ctx(), id)
+                                    .and_then(|state| state.cursor.char_range());
+                                let selection_before =
+                                    range_before.filter(|range| !range.is_empty());
                                 let mut output = egui::TextEdit::multiline(&mut app.composer)
                                     .id(id)
                                     .frame(Frame::NONE)
@@ -2258,6 +2261,7 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat) {
                                     output.cursor_range = Some(range);
                                     egui::TextEdit::store_state(ui.ctx(), id, output.state.clone());
                                 }
+                                reveal_caret(ui, id, &output, range_before);
                                 for (start, length, cluster) in &clusters {
                                     let Some(bounds) = crate::bidi::char_bounds(
                                         &output.galley,
@@ -2304,8 +2308,8 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat) {
                                 }
                                 let response = output.response.response.clone().tab_stop(Stop::Composer);
                                 ui.ctx().accesskit_node_builder(response.id, |node| node.set_label("Message"));
-                                // Bold, Italic, Strikethrough and Monospace for the
-                                // selected text, as WhatsApp's own markers.
+                                // Cut, Copy, Select all, Paste, then Bold, Italic, Strikethrough
+                                // and Monospace for the selected text, as WhatsApp's own markers.
                                 {
                                     use crate::model::ComposerFormat;
                                     let range = output
@@ -2315,28 +2319,72 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat) {
                                         .map(|range| range.as_sorted_char_range());
                                     let selected =
                                         range.as_ref().is_some_and(|range| !range.is_empty());
+                                    let (start, end) = range
+                                        .as_ref()
+                                        .map_or((0, 0), |range| (range.start.0, range.end.0));
+                                    let edit_actions = [
+                                        (
+                                            selected,
+                                            crate::i18n::gettext(app.locale, "Cut"),
+                                            Action::CutComposer { start, end },
+                                        ),
+                                        (
+                                            selected,
+                                            crate::i18n::gettext(app.locale, "Copy"),
+                                            Action::CopyComposer { start, end },
+                                        ),
+                                        (
+                                            true,
+                                            crate::i18n::gettext(app.locale, "Select all"),
+                                            Action::SelectComposerAll,
+                                        ),
+                                        (
+                                            true,
+                                            crate::i18n::gettext(app.locale, "Paste"),
+                                            Action::PasteComposer,
+                                        ),
+                                    ];
                                     let labels = [
                                         (ComposerFormat::Bold, crate::i18n::gettext(app.locale, "Bold")),
                                         (ComposerFormat::Italic, crate::i18n::gettext(app.locale, "Italic")),
                                         (ComposerFormat::Strikethrough, crate::i18n::gettext(app.locale, "Strikethrough")),
                                         (ComposerFormat::Monospace, crate::i18n::gettext(app.locale, "Monospace")),
                                     ];
-                                    let names: Vec<&str> =
-                                        labels.iter().map(|(_, label)| label.as_ref()).collect();
+                                    let names: Vec<&str> = edit_actions
+                                        .iter()
+                                        .map(|(_, label, _)| label.as_ref())
+                                        .chain(labels.iter().map(|(_, label)| label.as_ref()))
+                                        .collect();
                                     let menu_width = widgets::menu_width(ui, &names, false);
+                                    let mut chosen_edit = None;
                                     let mut chosen = None;
                                     egui::Popup::context_menu(&response)
                                         .width(menu_width)
                                         .frame(widgets::menu_frame(&palette))
                                         .show_frosted(ui.ctx(), |ui| {
+                                            for (enabled, label, action) in &edit_actions {
+                                                if widgets::menu_item_enabled(
+                                                    ui,
+                                                    &palette,
+                                                    None,
+                                                    label,
+                                                    *enabled,
+                                                ) {
+                                                    chosen_edit = Some(action.clone());
+                                                }
+                                            }
+                                            widgets::menu_separator(ui, &palette);
                                             for (format, label) in &labels {
-                                                if widgets::menu_item_enabled(ui, &palette, None, label, selected) {
+                                                if widgets::menu_item_enabled(
+                                                    ui, &palette, None, label, selected,
+                                                ) {
                                                     chosen = Some(*format);
-                                                    ui.close();
                                                 }
                                             }
                                         });
-                                    if let (Some(format), Some(range)) = (chosen, range) {
+                                    if let Some(action) = chosen_edit {
+                                        app.actions.push(action);
+                                    } else if let (Some(format), Some(range)) = (chosen, range) {
                                         app.actions.push(Action::FormatComposer {
                                             format,
                                             start: range.start.0,
@@ -2588,6 +2636,62 @@ const COMPOSER_INSET: i8 = 2;
 pub(crate) const COMPOSER_OUTER_GAP: f32 = 8.0;
 /// From the emoji button's edge to the text.
 pub(crate) const COMPOSER_TEXT_GAP: f32 = 10.0;
+
+/// How long after an edit or a caret move the composer keeps scrolling its
+/// caret back into view, in seconds: long enough to cover the frames the field
+/// takes to grow to its new height.
+const CARET_REVEAL: f64 = 0.3;
+
+/// Keeps the composer's caret in view once its draft outgrows the field.
+///
+/// egui scrolls to the caret only in the frame of the edit, while the scroll
+/// area still has the height of the text before it: a pasted paragraph or a
+/// new line past the sixth left the caret below the field, out of sight until
+/// the next keystroke, and a paste of many lines showed only the first six.
+/// For a short while after the text or the caret changes, scroll the caret
+/// into view again from the frame's own layout whenever it is out of view.
+fn reveal_caret(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    output: &egui::text_edit::TextEditOutput,
+    range_before: Option<egui::text::CCursorRange>,
+) {
+    let until_id = id.with("reveal-caret");
+    let now = ui.input(|input| input.time);
+    let response = &output.response.response;
+    let moved = response.changed()
+        || response.gained_focus()
+        || (output.cursor_range.is_some() && output.cursor_range != range_before);
+    let mut until = ui.ctx().data(|data| data.get_temp::<f64>(until_id));
+    if moved && response.has_focus() {
+        until = Some(now + CARET_REVEAL);
+    }
+    // Scrolling by hand takes over: the field must not pull the caret back.
+    if ui.input(|input| input.smooth_scroll_delta.y != 0.0)
+        && ui.rect_contains_pointer(ui.clip_rect())
+    {
+        until = None;
+    }
+    let Some(deadline) = until.filter(|deadline| now < *deadline) else {
+        ui.ctx().data_mut(|data| data.remove::<f64>(until_id));
+        return;
+    };
+    ui.ctx()
+        .data_mut(|data| data.insert_temp(until_id, deadline));
+    let Some(range) = output.cursor_range.filter(|_| response.has_focus()) else {
+        return;
+    };
+    let caret = output
+        .galley
+        .pos_from_cursor(range.primary)
+        .translate(output.galley_pos.to_vec2() - vec2(output.galley.rect.left(), 0.0));
+    if !ui.clip_rect().contains_rect(caret) {
+        // At once, as a text field follows its caret: easing there behind
+        // each keystroke left the caret out of view while typing.
+        ui.scroll_to_rect_animation(caret, None, egui::style::ScrollAnimation::none());
+    }
+    ui.ctx().request_repaint();
+}
 
 /// Where the composer's text was painted in the frame's last pass, for
 /// layout tests.
@@ -2885,6 +2989,11 @@ pub(crate) fn reply_strip_id() -> egui::Id {
 #[derive(Clone)]
 struct View<'a> {
     palette: Palette,
+    /// The chat's own palette, outside any bubble. [`View::palette`] turns
+    /// into the bubble's inside a message (white text on the Black accent's
+    /// ink bubbles and on Light Messages' blue), so menus, popups and labels
+    /// that float over the chat from a bubble draw with this one instead.
+    chat_palette: Palette,
     locale: crate::i18n::Locale,
     chat: &'a Chat,
     /// The loaded messages, where a quote finds the picture it quotes.
@@ -3024,7 +3133,14 @@ fn estimated_height(
             let pdf = media.mime.eq_ignore_ascii_case("application/pdf")
                 || file_name.to_ascii_lowercase().ends_with(".pdf");
             let preview = pdf && (media.path.is_some() || message.thumbnail.is_some());
-            70.0 + caption_rows(caption) + if preview { PREVIEW_HEIGHT } else { 0.0 }
+            // A long name takes a second line before it is cut.
+            let per_row = (attachment_name_width(bubble) / 7.5).max(1.0);
+            let name_rows = (file_name.chars().count() as f32 / per_row)
+                .ceil()
+                .clamp(1.0, ATTACHMENT_NAME_ROWS as f32);
+            70.0 + (name_rows - 1.0) * 19.0
+                + caption_rows(caption)
+                + if preview { PREVIEW_HEIGHT } else { 0.0 }
         }
         Content::Sticker { .. } => 140.0,
         Content::Audio { .. } => 60.0,
@@ -3035,8 +3151,12 @@ fn estimated_height(
     // chip above the first message of a day, the time line after a pause,
     // and any pin notice this row carries.
     40.0 + body
-        + if new_day { 36.0 } else { 0.0 }
-        + if time_line { TIME_LINE_HEIGHT } else { 0.0 }
+        + if new_day { 44.0 } else { 0.0 }
+        + if time_line && !new_day {
+            TIME_LINE_HEIGHT
+        } else {
+            0.0
+        }
         + notices as f32 * PIN_NOTICE_HEIGHT
 }
 
@@ -3167,7 +3287,7 @@ fn sticky_date<R>(
     );
     overlay.set_clip_rect(viewport);
     overlay.multiply_opacity(opacity);
-    widgets::chip(
+    widgets::date_chip(
         &mut overlay,
         palette,
         &crate::util::day_label(locale, timestamp),
@@ -3256,6 +3376,7 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32, over: f32
     }
     let view = View {
         palette,
+        chat_palette: palette,
         locale: app.locale,
         chat,
         messages: &conversation.messages,
@@ -3729,6 +3850,19 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32, over: f32
                 .inner_margin(Margin::symmetric(side, 10))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
+                    // Every row lays out in the view's width, never in the
+                    // width a row before it grew the list to: a row wider than
+                    // the view would otherwise carry every row after it to its
+                    // right edge, own messages and voice notes off screen
+                    // (#1368). Both edges come from here, since a wide own
+                    // row moves the left one out too.
+                    let row_width = ui.available_width();
+                    let row_left = ui.max_rect().left();
+                    let view_rect = |ui: &egui::Ui| {
+                        ui.available_rect_before_wrap()
+                            .with_min_x(row_left)
+                            .with_max_x(row_left + row_width)
+                    };
                     ui.spacing_mut().item_spacing.y =
                         if palette.bubbles == theme::BubbleStyle::Nothing {
                             2.0
@@ -3909,11 +4043,7 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32, over: f32
                         let outer = &mut *ui;
                         let mut row_ui = outer.new_child(
                             egui::UiBuilder::new()
-                                .max_rect(
-                                    outer
-                                        .available_rect_before_wrap()
-                                        .translate(vec2(0.0, row_shift)),
-                                )
+                                .max_rect(view_rect(outer).translate(vec2(0.0, row_shift)))
                                 .layout(*outer.layout())
                                 .layer_id(if lifted {
                                     lifted_layer
@@ -3926,15 +4056,19 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32, over: f32
                         }
                         let ui = &mut row_ui;
                         if new_day {
+                            // The day and the time its first message came,
+                            // on one line. With every bubble saying its own
+                            // time, the day alone.
+                            let label = if view.time_inside {
+                                crate::util::day_label(app.locale, message.timestamp)
+                            } else {
+                                crate::util::separator_stamp(app.locale, message.timestamp)
+                            };
                             ui.add_space(crate::theme::SPACE_S);
                             ui.vertical_centered(|ui| {
-                                widgets::chip(
-                                    ui,
-                                    &palette,
-                                    &crate::util::day_label(app.locale, message.timestamp),
-                                );
+                                widgets::date_chip(ui, &palette, &label);
                             });
-                            ui.add_space(crate::theme::SPACE_XS);
+                            ui.add_space(crate::theme::SPACE_S);
                         }
                         for _ in 0..here {
                             let Some(notice) = notices.get(placed) else {
@@ -4006,8 +4140,8 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32, over: f32
                         } else {
                             first_in_run
                         };
-                        if time_line {
-                            time_line_row(ui, &palette, message.timestamp, new_day);
+                        if time_line && !new_day {
+                            time_line_row(ui, &palette, app.locale, message.timestamp);
                         } else if first_in_run && !new_day && previous.is_some() {
                             ui.add_space(if palette.bubbles == theme::BubbleStyle::Nothing {
                                 12.0
@@ -4171,14 +4305,12 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32, over: f32
                             let pick = match controls {
                                 None => ui.interact(row, pick_id, sense),
                                 Some(controls) => {
-                                    let (left, rest) =
-                                        row.split_left_right_at_x(controls.left());
+                                    let (left, rest) = row.split_left_right_at_x(controls.left());
                                     let (middle, right) =
                                         rest.split_left_right_at_x(controls.right());
                                     let (above, rest) =
                                         middle.split_top_bottom_at_y(controls.top());
-                                    let (_, below) =
-                                        rest.split_top_bottom_at_y(controls.bottom());
+                                    let (_, below) = rest.split_top_bottom_at_y(controls.bottom());
                                     // The left piece keeps the row's id, so focus,
                                     // the keyboard and the menu stay on it.
                                     [right, above, below]
@@ -4512,9 +4644,13 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32, over: f32
                         });
                     }
                     // A pin made after the newest message keeps its notice at
-                    // the end of the transcript.
+                    // the end of the transcript. Like the rows, these lay out
+                    // in the view's width, not one a row before them grew.
                     for notice in &notices[placed..] {
-                        pin_notice(ui, &palette, view.locale, view.names_or, notice);
+                        let rect = view_rect(ui);
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                            pin_notice(ui, &palette, view.locale, view.names_or, notice);
+                        });
                     }
                     // A chat bubble's card is narrower than the chat, and
                     // sends nothing from the composer's strip.
@@ -4533,7 +4669,10 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32, over: f32
                     let names = view.mention_names;
                     upload_rows(ui, &palette, &uploads, names, view.time_inside, fly);
                     if !typing.is_empty() {
-                        typing_indicator(ui, &view, &typing);
+                        let rect = view_rect(ui);
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                            typing_indicator(ui, &view, &typing);
+                        });
                     }
                     // Room to scroll the last message clear of a composer
                     // that floats over the list's end.
@@ -5257,18 +5396,18 @@ fn reaction_affordance(
     let opacity = |focused: bool| if focused { 1.0 } else { fade };
     if ui.is_rect_visible(rect) && opacity(response.has_focus()) > 0.0 {
         let opacity = opacity(response.has_focus());
-        floating_circle(ui, &view.palette, rect, response.hovered(), opacity);
+        floating_circle(ui, &view.chat_palette, rect, response.hovered(), opacity);
         theme::paint_icon(
             ui,
             Icon::Smile,
             rect.shrink(5.0),
             15.0,
             if response.hovered() {
-                view.palette.text
-            } else if view.palette.whatsapp && view.palette.dark {
+                view.chat_palette.text
+            } else if view.chat_palette.whatsapp && view.chat_palette.dark {
                 Color32::from_rgb(0xe3, 0xe4, 0xe4)
             } else {
-                view.palette.secondary
+                view.chat_palette.secondary
             }
             .gamma_multiply(opacity),
         );
@@ -5295,16 +5434,16 @@ fn reaction_affordance(
     theme::reveal_focus(&reply);
     if ui.is_rect_visible(reply_rect) && opacity(reply.has_focus()) > 0.0 {
         let opacity = opacity(reply.has_focus());
-        floating_circle(ui, &view.palette, reply_rect, reply.hovered(), opacity);
+        floating_circle(ui, &view.chat_palette, reply_rect, reply.hovered(), opacity);
         theme::paint_icon(
             ui,
             Icon::Reply,
             reply_rect.shrink(5.0),
             15.0,
             if reply.hovered() {
-                view.palette.text
+                view.chat_palette.text
             } else {
-                view.palette.secondary
+                view.chat_palette.secondary
             }
             .gamma_multiply(opacity),
         );
@@ -6111,12 +6250,23 @@ fn bubble_frame(
             ui.spacing_mut().item_spacing.y = 4.0;
             if show_sender && view.chat.is_group() {
                 let name = (view.names_or)(&message.sender, message.sender_name.as_deref());
-                let response = widgets::rich_text(
-                    ui,
-                    &name,
-                    theme::semibold(theme::TEXT_CONTROL),
-                    palette.sender(crate::util::hue(&message.sender)),
-                );
+                // Over a file card, lined up with the card's contents.
+                let room = attachment_text_margin(&palette, message);
+                let response = Frame::new()
+                    .inner_margin(Margin {
+                        bottom: 0,
+                        right: 0,
+                        ..room
+                    })
+                    .show(ui, |ui| {
+                        widgets::rich_text(
+                            ui,
+                            &name,
+                            theme::semibold(theme::TEXT_CONTROL),
+                            palette.sender(crate::util::hue(&message.sender)),
+                        )
+                    })
+                    .inner;
                 let response = ui
                     .interact(
                         response.rect,
@@ -6447,10 +6597,16 @@ fn bubble_frame(
     } else {
         popup.at_pointer_fixed()
     };
-    let menu = popup.show_lifted(ui.ctx(), &palette, |ui| {
+    // The menu floats over the chat, not the bubble: in the bubble's own
+    // colours its text would be white on white glass under ink bubbles.
+    let menu_view = View {
+        palette: view.chat_palette,
+        ..*view
+    };
+    let menu = popup.show_lifted(ui.ctx(), &view.chat_palette, |ui| {
         context_menu(
             ui,
-            view,
+            &menu_view,
             menu_target,
             album.unwrap_or_default(),
             MenuOrigin::Chat,
@@ -7872,6 +8028,7 @@ pub(crate) fn list_menu(
     let keyboard_navigation = std::cell::Cell::new(false);
     let view = View {
         palette: app.palette,
+        chat_palette: app.palette,
         locale: app.locale,
         chat,
         messages: &[],
@@ -7940,6 +8097,7 @@ pub(crate) fn still_transcript(
     let said = status_rows(messages, chat.kind, app.account_receipts_off, now, false);
     let view = View {
         palette,
+        chat_palette: palette,
         locale: app.locale,
         chat,
         messages,
@@ -8057,7 +8215,7 @@ pub(crate) fn still_transcript(
             first_in_run
         };
         if time_line {
-            time_line_row(ui, &palette, message.timestamp, false);
+            time_line_row(ui, &palette, view.locale, message.timestamp);
         } else if first_in_run && previous.is_some() {
             ui.add_space(if palette.bubbles == theme::BubbleStyle::Nothing {
                 12.0
@@ -9096,16 +9254,26 @@ fn content(
                 actions,
             );
             caption.as_ref().and_then(|caption| {
-                rich_body(
-                    ui,
-                    view,
-                    message,
-                    caption,
-                    width,
-                    footer_reserve,
-                    Some(width),
-                    actions,
-                )
+                // Under the card, lined up with its icon and with the words
+                // of the text bubbles around it, with a text bubble's room
+                // below.
+                let room = attachment_text_margin(&view.palette, message);
+                let width = (width - room.sum().x).max(0.0);
+                Frame::new()
+                    .inner_margin(Margin { top: 0, ..room })
+                    .show(ui, |ui| {
+                        rich_body(
+                            ui,
+                            view,
+                            message,
+                            caption,
+                            width,
+                            footer_reserve,
+                            Some(width),
+                            actions,
+                        )
+                    })
+                    .inner
             })
         }
         Content::Location {
@@ -10506,14 +10674,18 @@ fn rich_body(
             egui::Popup::menu(&link)
                 .id(link.id.with("popup"))
                 .width(widgets::menu_width(ui, &menu_labels, true))
-                .frame(widgets::menu_frame(&view.palette))
+                .frame(widgets::menu_frame(&view.chat_palette))
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
                 .show_frosted(ui.ctx(), |ui| {
                     #[cfg(test)]
                     let message_rect =
                         Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 28.0));
-                    let message_clicked =
-                        widgets::menu_item(ui, &view.palette, None, message_number.as_ref());
+                    let message_clicked = widgets::menu_item(
+                        ui,
+                        &view.chat_palette,
+                        None,
+                        message_number.as_ref(),
+                    );
                     #[cfg(test)]
                     ui.ctx().data_mut(|data| {
                         data.insert_temp(link.id.with("test-message-action"), message_rect);
@@ -10531,7 +10703,7 @@ fn rich_body(
                         Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 28.0));
                     let copy_clicked = widgets::menu_item(
                         ui,
-                        &view.palette,
+                        &view.chat_palette,
                         Some(Icon::Copy),
                         copy_number.as_ref(),
                     );
@@ -11774,7 +11946,7 @@ pub(crate) fn video_controls(
 }
 
 /// Side of a round video message.
-const NOTE_SIDE: f32 = 220.0;
+pub(crate) const NOTE_SIDE: f32 = 220.0;
 
 /// Draws a round video message (PTV) as a circle that plays in place when
 /// clicked, with a ring for the progress. Returns its width.
@@ -11948,6 +12120,15 @@ fn fit_within(size: Vec2, rect: Rect) -> Rect {
     Rect::from_center_size(rect.center(), size * scale)
 }
 
+/// Lines an attachment's name may take before it is cut.
+const ATTACHMENT_NAME_ROWS: usize = 2;
+
+/// The width of an attachment card's name in a card `card` points wide: what
+/// the icon, the action and the gaps between them leave.
+fn attachment_name_width(card: f32) -> f32 {
+    (card - 70.0).max(0.0)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn attachment(
     ui: &mut egui::Ui,
@@ -11976,7 +12157,7 @@ fn attachment(
         theme::medium(theme::TEXT_BODY),
         palette.text,
         text_width,
-        2,
+        ATTACHMENT_NAME_ROWS,
     );
     let detail = match &media.state {
         MediaState::Failed(error) => format!("{error}. Click to retry."),
@@ -12092,6 +12273,11 @@ fn attachment(
             Sense::click(),
         )
         .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let response = if name.galley.elided {
+        response.on_hover_text(title)
+    } else {
+        response
+    };
     if response.clicked() && !auto {
         match &media.path {
             // A document opens in the app when it is a PDF, which is
@@ -14326,6 +14512,30 @@ END:VCARD"
         assert!(tiny.x >= 120.0);
     }
 
+    /// The transcript's guess at a document row's height grows by a line
+    /// for a name long enough to wrap, and never past the two lines a name
+    /// may take; a short name's guess is what it was.
+    #[test]
+    fn a_long_document_name_is_guessed_one_line_taller_at_most() {
+        let document = |name: &str| {
+            let mut message = crate::archive::tests::message("1@s.whatsapp.net", "doc", 0, false);
+            message.content = Content::Document {
+                media: media(None, None),
+                file_name: name.into(),
+                caption: None,
+                pages: None,
+            };
+            message
+        };
+        let height = |name: &str| estimated_height(&document(name), 900.0, false, false, 0);
+        let short = height("Notes.pdf");
+        assert_eq!(short, 40.0 + 70.0);
+        let start = "Winter 2027 price list, World of Toys ";
+        let long = height(&start.repeat(2));
+        assert_eq!(long, short + 19.0);
+        assert_eq!(height(&start.repeat(20)), long);
+    }
+
     #[test]
     fn the_footer_reserves_a_slot_only_when_the_message_is_starred() {
         let ctx = egui::Context::default();
@@ -14381,6 +14591,7 @@ END:VCARD"
         let keyboard_navigation = std::cell::Cell::new(false);
         let view = View {
             palette: Palette::dark(),
+            chat_palette: Palette::dark(),
             locale: app.locale,
             chat: &chat,
             messages: &[],
@@ -14847,6 +15058,7 @@ END:VCARD"
                 palette.bubbles = style;
                 let view = View {
                     palette,
+                    chat_palette: palette,
                     time_inside: false,
                     ..*view
                 };
@@ -16512,7 +16724,11 @@ mod reaction_tests {
             for (style, captioned, (width, height), screen) in cases {
                 let mut palette = view.palette;
                 palette.bubbles = style;
-                let view = View { palette, ..*view };
+                let view = View {
+                    palette,
+                    chat_palette: palette,
+                    ..*view
+                };
                 let mut message = crate::archive::tests::message(&view.chat.id, "sent", 0, true);
                 message.content = Content::Image {
                     caption: captioned.then(|| "Caption fixture".to_owned()),

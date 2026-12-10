@@ -418,6 +418,11 @@ pub struct Chat {
     pub unread_mention: Option<String>,
     /// This chat's own voice message speed; `None` follows Settings.
     pub voice_speed: Option<f32>,
+    /// Someone's reaction to one of our messages, newer than the chat's
+    /// latest message, which the chat list shows in its place as WhatsApp
+    /// does ("Asad reacted 😂 to …"). It neither counts as unread nor asks
+    /// for attention.
+    pub last_reaction: Option<LastReaction>,
 }
 
 /// A group's permissions and admins, as its metadata says. Kept in the
@@ -437,6 +442,35 @@ pub struct GroupSettings {
     pub admins: Vec<String>,
     /// The creator (WhatsApp's super admin), under canonical chat ids.
     pub super_admins: Vec<String>,
+}
+
+/// The newest reaction someone gave one of our messages in a chat, kept for
+/// the chat list's preview line.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LastReaction {
+    /// Who reacted, by canonical id.
+    pub sender: String,
+    pub emoji: String,
+    /// The id of our message that was reacted to.
+    pub target: String,
+    /// One-line summary of that message, as [`LastMessage::summary`].
+    pub summary: String,
+    /// Whether `summary` starts with a content label such as "Photo".
+    #[serde(default)]
+    pub labelled: bool,
+    /// When the reaction was sent, in Unix seconds.
+    pub at: i64,
+}
+
+impl LastReaction {
+    /// `summary` with its content label in `locale`.
+    pub fn summary_in(&self, locale: crate::i18n::Locale) -> std::borrow::Cow<'_, str> {
+        if self.labelled {
+            localized_summary(locale, &self.summary)
+        } else {
+            std::borrow::Cow::Borrowed(&self.summary)
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -505,6 +539,7 @@ impl Chat {
             notification_sound: None,
             unread_mention: None,
             voice_speed: None,
+            last_reaction: None,
         }
     }
 
@@ -1275,6 +1310,11 @@ pub struct MediaItem {
     pub path: Option<std::path::PathBuf>,
     /// The stored thumbnail, drawn instead of decoding the file.
     pub thumbnail: Option<Vec<u8>>,
+    /// The message's sender, carried so the viewer's header can name them
+    /// even when the message is no longer loaded in memory.
+    pub sender: String,
+    /// Group sender's push name at receipt time, if any.
+    pub sender_name: Option<String>,
 }
 
 impl MediaItem {
@@ -1293,6 +1333,8 @@ impl MediaItem {
         content: &Content,
         thumbnail: Option<&[u8]>,
         exists: impl Fn(&Path) -> bool,
+        sender: &str,
+        sender_name: Option<&str>,
     ) -> Vec<MediaItem> {
         let item = |card, video, path, thumbnail: Option<&[u8]>| MediaItem {
             id: id.to_owned(),
@@ -1301,6 +1343,8 @@ impl MediaItem {
             video,
             path,
             thumbnail: thumbnail.map(<[u8]>::to_vec),
+            sender: sender.to_owned(),
+            sender_name: sender_name.map(str::to_owned),
         };
         if let Some(kind) = content.gallery_kind() {
             let path = content
@@ -1351,6 +1395,8 @@ impl MediaItem {
             &message.content,
             message.thumbnail.as_deref(),
             Path::is_file,
+            &message.sender,
+            message.sender_name.as_deref(),
         )
     }
 }
@@ -3505,6 +3551,20 @@ pub enum Action {
         start: usize,
         end: usize,
     },
+    /// Copies the composer's selected character range.
+    CopyComposer {
+        start: usize,
+        end: usize,
+    },
+    /// Copies and removes the composer's selected character range.
+    CutComposer {
+        start: usize,
+        end: usize,
+    },
+    /// Selects the composer's whole draft.
+    SelectComposerAll,
+    /// Pastes the clipboard into the composer through the keyboard path.
+    PasteComposer,
     SendGif(Gif),
     React {
         chat: ChatId,

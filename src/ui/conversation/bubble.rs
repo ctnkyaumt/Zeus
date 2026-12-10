@@ -41,7 +41,7 @@ pub(super) fn swipe_to_reply(
         lane,
         pull,
         reply,
-        &view.palette,
+        &view.chat_palette,
     );
     // The hover buttons would ride along into the badge's space.
     ctx.data_mut(|data| data.insert_temp(id.with("swiping"), pulled > 0.0));
@@ -702,7 +702,7 @@ pub(super) const TIME_LINE_GAP: i64 = 15 * 60;
 /// does not say its time under it.
 pub(super) const TIME_RUN_GAP: i64 = 2 * 60;
 /// The room a time line takes, for rows not laid out yet.
-pub(super) const TIME_LINE_HEIGHT: f32 = 30.0;
+pub(super) const TIME_LINE_HEIGHT: f32 = 36.0;
 
 /// Whether a time line goes above a message sent at `timestamp`, after the
 /// one before it at `previous` (none at the top of what is loaded).
@@ -749,23 +749,24 @@ pub(super) fn message_says_time(
 }
 
 /// The line in the middle of the transcript that says when the messages
-/// under it began, after a pause. Under a day's chip it keeps close to it.
+/// under it began, after a pause: the day and the time on one line, as
+/// plain text in the date chip's type. A new day says it in its chip instead.
 pub(super) fn time_line_row(
     ui: &mut egui::Ui,
     palette: &Palette,
+    locale: crate::i18n::Locale,
     timestamp: i64,
-    under_chip: bool,
 ) {
-    ui.add_space(if under_chip { 0.0 } else { theme::SPACE_M });
+    ui.add_space(theme::SPACE_M);
     ui.vertical_centered(|ui| {
         widgets::rich_text(
             ui,
-            &crate::util::clock(timestamp),
-            theme::medium(theme::TEXT_MICRO),
+            &crate::util::separator_stamp(locale, timestamp),
+            theme::semibold(theme::TEXT_CAPTION),
             palette.secondary,
         );
     });
-    ui.add_space(theme::SPACE_XS);
+    ui.add_space(theme::SPACE_S);
 }
 
 /// The time a message was sent, in its bubble's tooltip.
@@ -1877,7 +1878,8 @@ pub(super) fn editing_label(
         (bubble.left_top(), egui::Align2::LEFT_BOTTOM)
     };
     let label = crate::i18n::gettext(view.locale, "Editing message");
-    let palette = view.palette;
+    // It floats over the chat, above the bubble, so in the chat's colours.
+    let palette = view.chat_palette;
     egui::Area::new(id)
         .order(egui::Order::Tooltip)
         .interactable(false)
@@ -1991,9 +1993,19 @@ pub(super) fn paint_edit_focus(
     radius: impl Into<egui::CornerRadius>,
 ) {
     let radius = radius.into();
+    // The veil frosted the whole chat, a full-size target held for nothing
+    // once the edit ends: it goes after the first frame without it.
+    let veiled = inline_edit_slot(chat).with("veiled");
     let Some((_, shown)) = edit_focus(ctx, chat) else {
+        if ctx
+            .data_mut(|data| data.remove_temp::<bool>(veiled))
+            .is_some()
+        {
+            crate::ui::glass::release_after_paint(ctx);
+        }
         return;
     };
+    ctx.data_mut(|data| data.insert_temp(veiled, true));
     let (scrim, row) = edit_focus_layers(chat);
     ctx.set_sublayer(scrim, row);
     let painter = ctx.layer_painter(scrim).with_clip_rect(card);

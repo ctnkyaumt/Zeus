@@ -420,9 +420,11 @@ pub enum Command {
         message: String,
     },
     /// Requests a profile picture; `full` selects the info-dialog size.
+    /// `force` asks WhatsApp even when the cached copy is still fresh.
     FetchAvatar {
         id: String,
         full: bool,
+        force: bool,
     },
     /// Loads archived messages from `id` through the current page.
     LoadUntil {
@@ -1123,6 +1125,9 @@ pub enum Command {
     AvatarFailed {
         id: String,
         full: bool,
+        force: bool,
+        /// The failed attempt's number, which the retry counts.
+        attempt: u32,
     },
     /// Internal account about-text result.
     MeInfo {
@@ -1446,10 +1451,24 @@ pub enum Event {
         paths: Vec<PathBuf>,
         documents: bool,
     },
-    /// Live incoming message for desktop notification.
+    /// Live incoming message, for desktop notification when `notify` and
+    /// for ending its sender's typing state either way.
     Incoming {
         chat: ChatId,
         message: Box<Message>,
+        /// Whether it should raise a notification: unread, and not replayed
+        /// during history sync.
+        notify: bool,
+    },
+    /// Someone reacted, live, to one of our messages (`message`), for a
+    /// quiet desktop notification. `sender` is their canonical id and `at`
+    /// the reaction's time in Unix seconds.
+    Reacted {
+        chat: ChatId,
+        message: Box<Message>,
+        sender: String,
+        emoji: String,
+        at: i64,
     },
     /// Contacts loaded or changed, each the worker's own allocation rather
     /// than a copy, which the window keeps as it is (`model::Contacts`).

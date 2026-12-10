@@ -255,7 +255,39 @@ const CHAT_COLUMNS: &str =
                     c.notification_sound, c.marked_unread,
                     (SELECT f.position FROM favorites f WHERE f.chat = c.id), c.left,
                     c.info_locked, c.group_admin, c.group_description, c.voice_speed,
-                    c.group_settings";
+                    c.group_settings, m.timestamp,
+                    CASE WHEN EXISTS (
+                        SELECT 1 FROM messages r
+                        WHERE r.chat = c.id AND r.id = json_extract(c.last_reaction, '$.target')
+                            AND json_extract(r.content, '$.kind') <> 'revoked'
+                    ) THEN c.last_reaction END";
+
+/// The indexes `Archive::unread_mention` reads. They name columns that
+/// `MIGRATIONS` adds, so they are created after it.
+const UNREAD_MENTION_INDEXES: &str = "
+CREATE INDEX IF NOT EXISTS messages_incoming ON messages (chat, from_me, timestamp, id);
+CREATE INDEX IF NOT EXISTS messages_mentioning ON messages (chat, timestamp)
+    WHERE mentions <> '[]' AND from_me = 0;
+";
+
+/// The second of a chat's `?2 + 1`th newest incoming message, from the index
+/// alone.
+const UNREAD_WINDOW_START: &str = "SELECT timestamp FROM messages INDEXED BY messages_incoming
+     WHERE chat = ?1 AND from_me = 0 AND id NOT LIKE 'zapfast-timer-%'
+     ORDER BY timestamp DESC LIMIT 1 OFFSET ?2";
+
+/// How many of a chat's incoming messages are newer than second `?2`.
+const UNREAD_NEWER_THAN: &str = "SELECT COUNT(*) FROM messages INDEXED BY messages_incoming
+     WHERE chat = ?1 AND from_me = 0 AND id NOT LIKE 'zapfast-timer-%' AND timestamp > ?2";
+
+/// A chat's incoming messages from second `?2` on that mention someone,
+/// oldest first.
+const UNREAD_MENTIONING: &str = "SELECT id, mentions, timestamp,
+            COALESCE(history_order, 9223372036854775807), rowid
+     FROM messages INDEXED BY messages_mentioning
+     WHERE chat = ?1 AND from_me = 0 AND mentions <> '[]'
+       AND id NOT LIKE 'zapfast-timer-%' AND timestamp >= ?2
+     ORDER BY timestamp, 4, rowid";
 
 /// Adds columns introduced after the initial schema when missing.
 const MIGRATIONS: &[(&str, &str, &str)] = &[
@@ -306,6 +338,9 @@ const MIGRATIONS: &[(&str, &str, &str)] = &[
     ("chats", "voice_speed", "REAL"),
     // A group's permissions and admins as JSON; NULL until its metadata says.
     ("chats", "group_settings", "TEXT"),
+    // The newest reaction to one of our messages, as JSON, for the chat
+    // list's preview; NULL when there is none to show.
+    ("chats", "last_reaction", "TEXT"),
     ("contacts", "first_name", "TEXT"),
 ];
 const CHAT_JOIN: &str = "FROM chats c
@@ -334,6 +369,12 @@ fn chat_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Chat> {
     };
     let kind: String = row.get(2)?;
     let participants: String = row.get(13)?;
+    // A reaction shows in the list only until a newer message comes.
+    let last_at: Option<i64> = row.get(28)?;
+    let last_reaction = row
+        .get::<_, Option<String>>(29)?
+        .and_then(|reaction| serde_json::from_str::<crate::model::LastReaction>(&reaction).ok())
+        .filter(|reaction| last_at.is_none_or(|last_at| reaction.at >= last_at));
     Ok(Chat {
         id: row.get(0)?,
         name: row.get(1)?,
@@ -368,6 +409,7 @@ fn chat_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Chat> {
         group_settings: row
             .get::<_, Option<String>>(27)?
             .and_then(|settings| serde_json::from_str(&settings).ok()),
+        last_reaction,
     })
 }
 
@@ -514,6 +556,19 @@ pub const BACKFILL_BATCH: usize = 256;
 /// One archived message for a backfill: its rowid, chat, id and raw protobuf.
 pub type RawRow = (i64, String, String, Vec<u8>);
 
+/// The local files one message points at, from [`Archive::file_paths_before`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilePaths {
+    pub chat: String,
+    pub id: String,
+    /// The attachment, or a single card's picture.
+    pub media: Option<PathBuf>,
+    /// Each carousel card's picture, by card.
+    pub carousel: Vec<(usize, PathBuf)>,
+    /// A motion photo's clip.
+    pub motion: Option<PathBuf>,
+}
+
 /// `meta` keys for the phone's "Keep chats archived" and when it changed.
 const UNARCHIVE_CHATS: &str = "unarchive_chats";
 const UNARCHIVE_CHATS_AT: &str = "unarchive_chats_at";
@@ -612,9 +667,14 @@ impl Archive {
         connection.execute_batch(
             "CREATE INDEX IF NOT EXISTS messages_by_recency ON messages (timestamp DESC, COALESCE(history_order, 9223372036854775807) DESC);",
         )?;
+        connection.execute_batch(UNREAD_MENTION_INDEXES)?;
         favorites::adopt_local_marks(&connection)?;
         Self::prune_receipts(&connection)?;
-        Ok(Self { connection })
+        let archive = Self { connection };
+        // A bulk chunk the app closed during left the index paused; the
+        // batches pick up what it filed.
+        archive.resume_search_index()?;
+        Ok(archive)
     }
 
     /// Creates a chat or replaces a phone-number title with a better name. A
@@ -1132,6 +1192,42 @@ impl Archive {
         statement.query_row(params![id], chat_from_row).optional()
     }
 
+    /// Keeps `reaction` as the chat list's preview for the chat.
+    pub fn set_last_reaction(
+        &self,
+        chat: &str,
+        reaction: &crate::model::LastReaction,
+    ) -> Result<()> {
+        self.connection.execute(
+            "UPDATE chats SET last_reaction = ?2 WHERE id = ?1",
+            params![chat, serde_json::to_string(reaction).unwrap_or_default()],
+        )?;
+        Ok(())
+    }
+
+    /// Drops the chat list's reaction preview when it is `sender`'s on
+    /// `target`, which they have just taken back. Returns whether it went.
+    pub fn clear_last_reaction(&self, chat: &str, sender: &str, target: &str) -> Result<bool> {
+        let ours = self
+            .connection
+            .query_row(
+                "SELECT last_reaction FROM chats WHERE id = ?1",
+                params![chat],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten()
+            .and_then(|reaction| serde_json::from_str::<crate::model::LastReaction>(&reaction).ok())
+            .is_some_and(|reaction| reaction.sender == sender && reaction.target == target);
+        if ours {
+            self.connection.execute(
+                "UPDATE chats SET last_reaction = NULL WHERE id = ?1",
+                params![chat],
+            )?;
+        }
+        Ok(ours)
+    }
+
     pub fn bump_unread(&self, id: &str) -> Result<()> {
         self.connection.execute(
             "UPDATE chats SET unread = unread + 1, marked_unread = 0 WHERE id = ?1",
@@ -1319,6 +1415,66 @@ impl Archive {
             ))
         })?;
         rows.collect()
+    }
+
+    /// One page of the local files messages point at, newest first: the
+    /// messages below rowid `before`, at most `limit` of them, in one read
+    /// of each row. Returns the rows that name any file, and the lowest
+    /// rowid read, the `before` of the next page (`None` once none is left).
+    ///
+    /// The whole-archive lists ([`Self::media_paths`] and the rest) each read
+    /// every message, which on a large archive held the worker for many
+    /// seconds at start, before a chat could open.
+    pub fn file_paths_before(
+        &self,
+        before: i64,
+        limit: usize,
+    ) -> Result<(Vec<FilePaths>, Option<i64>)> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT rowid, chat, id,
+                 coalesce(json_extract(content, '$.media.path'),
+                     json_extract(content, '$.card.image.path')),
+                 json_extract(content, '$.motion.path'),
+                 json_extract(content, '$.card.carousel')
+             FROM messages WHERE rowid < ?1 AND json_valid(content)
+             ORDER BY rowid DESC LIMIT ?2",
+        )?;
+        let mut lowest = None;
+        let mut found = Vec::new();
+        let mut rows = statement.query(params![before, limit as i64])?;
+        while let Some(row) = rows.next()? {
+            let rowid: i64 = row.get(0)?;
+            lowest = Some(rowid);
+            let media: Option<String> = row.get(3)?;
+            let motion: Option<String> = row.get(4)?;
+            let carousel: Option<String> = row.get(5)?;
+            let carousel: Vec<(usize, PathBuf)> = carousel
+                .and_then(|cards| serde_json::from_str::<Vec<serde_json::Value>>(&cards).ok())
+                .map(|cards| {
+                    cards
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(card, value)| {
+                            value
+                                .pointer("/image/path")
+                                .and_then(serde_json::Value::as_str)
+                                .map(|path| (card, PathBuf::from(path)))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if media.is_none() && motion.is_none() && carousel.is_empty() {
+                continue;
+            }
+            found.push(FilePaths {
+                chat: row.get(1)?,
+                id: row.get(2)?,
+                media: media.map(PathBuf::from),
+                carousel,
+                motion: motion.map(PathBuf::from),
+            });
+        }
+        Ok((found, lowest))
     }
 
     /// Stores a privacy id mapping and reconciles history already filed under
@@ -2332,7 +2488,7 @@ impl Archive {
         // The query walks the newest first, so the page is turned back round:
         // the strip and the stepping both read oldest to newest.
         let mut list = self.gallery_query(
-            "SELECT id, timestamp, content, thumbnail FROM messages
+            "SELECT id, timestamp, content, thumbnail, sender, sender_name FROM messages
              WHERE chat = ?1 AND json_valid(content)
              AND json_extract(content, '$.kind') IN ('image', 'video', 'interactive')
              ORDER BY timestamp DESC, rowid DESC",
@@ -2373,7 +2529,7 @@ impl Archive {
         let ahead = limit / 2;
         let behind = limit - ahead;
         let mut list = self.gallery_query(
-            "SELECT id, timestamp, content, thumbnail FROM messages
+            "SELECT id, timestamp, content, thumbnail, sender, sender_name FROM messages
              WHERE chat = ?1 AND json_valid(content)
              AND json_extract(content, '$.kind') IN ('image', 'video', 'interactive')
              AND (timestamp < ?2 OR (timestamp = ?2 AND rowid <= ?3))
@@ -2384,7 +2540,7 @@ impl Archive {
         )?;
         list.reverse();
         let mut newer = self.gallery_query(
-            "SELECT id, timestamp, content, thumbnail FROM messages
+            "SELECT id, timestamp, content, thumbnail, sender, sender_name FROM messages
              WHERE chat = ?1 AND json_valid(content)
              AND json_extract(content, '$.kind') IN ('image', 'video', 'interactive')
              AND (timestamp > ?2 OR (timestamp = ?2 AND rowid > ?3))
@@ -2420,14 +2576,16 @@ impl Archive {
             let timestamp: i64 = row.get(1)?;
             let raw: String = row.get(2)?;
             let thumbnail: Option<Vec<u8>> = row.get(3)?;
-            Ok((id, timestamp, raw, thumbnail))
+            let sender: String = row.get(4)?;
+            let sender_name: Option<String> = row.get(5)?;
+            Ok((id, timestamp, raw, thumbnail, sender, sender_name))
         })?;
         let mut list = Vec::new();
         for row in rows {
             if list.len() >= limit {
                 break;
             }
-            let (id, timestamp, raw, thumbnail) = row?;
+            let (id, timestamp, raw, thumbnail, sender, sender_name) = row?;
             let content: Content = serde_json::from_str(&raw).unwrap_or(Content::Unsupported {
                 what: "unreadable".into(),
             });
@@ -2437,6 +2595,8 @@ impl Archive {
                 &content,
                 thumbnail.as_deref(),
                 Path::is_file,
+                &sender,
+                sender_name.as_deref(),
             );
             // A carousel's cards stay in their own order once the page is
             // turned back round.
@@ -2572,32 +2732,73 @@ impl Archive {
 
     /// The oldest of a chat's `unread` newest incoming messages that mentions
     /// us (under any id in `ours`) or everyone.
+    ///
+    /// It runs for every message a group receives, so it does not read the
+    /// window's messages: each row is a page to find and decrypt, and a
+    /// catch-up into a group with many unread messages grew quadratically.
+    /// The window's oldest second is counted out on `messages_incoming`, from
+    /// the index alone, and only the messages that mention someone are read,
+    /// through `messages_mentioning`.
     pub fn unread_mention(&self, chat: &str, unread: u32, ours: &[&str]) -> Result<Option<String>> {
         if unread == 0 {
             return Ok(None);
         }
-        let mut statement = self.connection.prepare(
-            "SELECT id, mentions FROM messages WHERE chat = ?1 AND from_me = 0
-             ORDER BY timestamp DESC, COALESCE(history_order, 9223372036854775807) DESC,
-                      rowid DESC
-             LIMIT ?2",
-        )?;
-        let rows = statement.query_map(params![chat, unread], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        let oldest_second: Option<i64> = self
+            .connection
+            .prepare_cached(UNREAD_WINDOW_START)?
+            .query_row(params![chat, unread - 1], |row| row.get(0))
+            .optional()?;
+        // Of the window's messages in its oldest second, the newest `room`.
+        let mut room_at_start = None;
+        if let Some(second) = oldest_second {
+            let newer: u32 = self
+                .connection
+                .prepare_cached(UNREAD_NEWER_THAN)?
+                .query_row(params![chat, second], |row| row.get(0))?;
+            let room = unread.saturating_sub(newer);
+            let positions = self
+                .connection
+                .prepare_cached(
+                    "SELECT COALESCE(history_order, 9223372036854775807), rowid FROM messages
+                     WHERE chat = ?1 AND from_me = 0 AND id NOT LIKE 'zapfast-timer-%'
+                       AND timestamp = ?2
+                     ORDER BY 1 DESC, 2 DESC LIMIT ?3",
+                )?
+                .query_map(params![chat, second, room], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+                })?
+                .collect::<Result<std::collections::HashSet<_>>>()?;
+            room_at_start = Some(positions);
+        }
+        let from = oldest_second.unwrap_or(i64::MIN);
+        let mut statement = self.connection.prepare_cached(UNREAD_MENTIONING)?;
+        let rows = statement.query_map(params![chat, from], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                (row.get::<_, i64>(3)?, row.get::<_, i64>(4)?),
+            ))
         })?;
-        let mut oldest = None;
         for row in rows {
-            let (id, mentions) = row?;
+            let (id, mentions, timestamp, position) = row?;
+            if Some(timestamp) == oldest_second
+                && !room_at_start
+                    .as_ref()
+                    .is_some_and(|room| room.contains(&position))
+            {
+                continue;
+            }
             let mentions: Vec<crate::model::MentionRef> =
                 serde_json::from_str(&mentions).unwrap_or_default();
             if mentions
                 .iter()
                 .any(|mention| crate::mentions::names_us(mention, ours))
             {
-                oldest = Some(id);
+                return Ok(Some(id));
             }
         }
-        Ok(oldest)
+        Ok(None)
     }
 
     pub fn message(&self, chat: &str, id: &str) -> Result<Option<Message>> {
@@ -6113,6 +6314,63 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_reaction_to_us_previews_until_a_newer_message_or_its_withdrawal() {
+        let archive = Archive::in_memory().expect("opens");
+        let chat = "1@s.whatsapp.net";
+        archive.ensure_chat(chat, "A").expect("chat");
+        archive
+            .insert_message(&message(chat, "m1", 100, true), None)
+            .expect("insert");
+        let reaction = crate::model::LastReaction {
+            sender: chat.into(),
+            emoji: "😂".into(),
+            target: "m1".into(),
+            summary: "AMONG US CODE".into(),
+            labelled: false,
+            at: 150,
+        };
+        archive.set_last_reaction(chat, &reaction).expect("keep");
+        let preview = |archive: &Archive| {
+            archive
+                .chat(chat)
+                .expect("read")
+                .expect("chat")
+                .last_reaction
+        };
+        assert_eq!(preview(&archive), Some(reaction.clone()));
+        assert!(
+            !archive
+                .clear_last_reaction(chat, "2@s.whatsapp.net", "m1")
+                .expect("clear"),
+            "someone else's withdrawal leaves it"
+        );
+        assert_eq!(preview(&archive), Some(reaction.clone()));
+        assert!(
+            archive
+                .clear_last_reaction(chat, chat, "m1")
+                .expect("clear")
+        );
+        assert_eq!(preview(&archive), None, "taken back, it goes");
+
+        archive.set_last_reaction(chat, &reaction).expect("keep");
+        archive.delete_message(chat, "m1").expect("delete");
+        assert_eq!(
+            preview(&archive),
+            None,
+            "a deleted message takes its quote along"
+        );
+
+        archive
+            .insert_message(&message(chat, "m1", 100, true), None)
+            .expect("insert");
+        archive.set_last_reaction(chat, &reaction).expect("keep");
+        archive
+            .insert_message(&message(chat, "m2", 200, false), None)
+            .expect("insert");
+        assert_eq!(preview(&archive), None, "a newer message takes its place");
+    }
+
+    #[test]
     fn a_history_replay_keeps_another_senders_custom_reaction() {
         let archive = Archive::in_memory().expect("opens");
         let chat = "1@s.whatsapp.net";
@@ -6350,6 +6608,119 @@ pub(crate) mod tests {
             "the oldest unread one, not one already read"
         );
         assert_eq!(archive.unread_mention(chat, 4, &[]).unwrap(), None);
+    }
+
+    /// What `unread_mention` returned when it read every message in the
+    /// window.
+    fn unread_mention_by_reading(
+        archive: &Archive,
+        chat: &str,
+        unread: u32,
+        ours: &[&str],
+    ) -> Option<String> {
+        let mut statement = archive
+            .connection
+            .prepare(
+                "SELECT id, mentions FROM messages WHERE chat = ?1 AND from_me = 0
+                 AND id NOT LIKE 'zapfast-timer-%'
+                 ORDER BY timestamp DESC, COALESCE(history_order, 9223372036854775807) DESC,
+                          rowid DESC
+                 LIMIT ?2",
+            )
+            .unwrap();
+        let rows = statement
+            .query_map(params![chat, unread], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .unwrap();
+        let mut oldest = None;
+        for row in rows {
+            let (id, mentions) = row.unwrap();
+            let mentions: Vec<crate::model::MentionRef> =
+                serde_json::from_str(&mentions).unwrap_or_default();
+            if mentions
+                .iter()
+                .any(|mention| crate::mentions::names_us(mention, ours))
+            {
+                oldest = Some(id);
+            }
+        }
+        oldest
+    }
+
+    /// The indexed lookup agrees with reading every unread message, with many
+    /// messages to a second, history order, our own messages and timer
+    /// notices mixed in.
+    #[test]
+    fn the_indexed_unread_mention_matches_reading_every_message() {
+        let archive = Archive::in_memory().expect("opens");
+        let chat = "1-3@g.us";
+        archive.ensure_chat(chat, "Club").expect("chat");
+        let me = "15550001111@s.whatsapp.net";
+        let ours = [me];
+        let ping = crate::model::MentionRef {
+            user: "15550001111".into(),
+            id: me.into(),
+        };
+        let other = crate::model::MentionRef {
+            user: "15550002222".into(),
+            id: "15550002222@s.whatsapp.net".into(),
+        };
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = |below: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % below
+        };
+        let count = 400;
+        for n in 0..count {
+            let id = if next(25) == 0 {
+                format!("zapfast-timer-{n}")
+            } else {
+                format!("m{n}")
+            };
+            let mut row = message(chat, &id, 1_000 + next(80) as i64, next(5) == 0);
+            row.mentions = match next(6) {
+                0 => vec![ping.clone()],
+                1 => vec![other.clone()],
+                _ => Vec::new(),
+            };
+            row.history_order = (next(3) == 0).then(|| next(1_000) as i64);
+            archive.insert_message(&row, None).expect("insert");
+        }
+        let mut found = 0;
+        for unread in 0..=count + 5 {
+            let indexed = archive.unread_mention(chat, unread, &ours).unwrap();
+            assert_eq!(
+                indexed,
+                unread_mention_by_reading(&archive, chat, unread, &ours),
+                "{unread} unread"
+            );
+            found += usize::from(indexed.is_some());
+        }
+        assert!(found > 300, "the mentions were found: {found}");
+    }
+
+    /// Counting out the unread window reads the index alone.
+    #[test]
+    fn the_unread_window_is_counted_on_the_index() {
+        let archive = Archive::in_memory().expect("opens");
+        for query in [UNREAD_WINDOW_START, UNREAD_NEWER_THAN] {
+            let plan: Vec<String> = archive
+                .connection
+                .prepare(&format!("EXPLAIN QUERY PLAN {query}"))
+                .unwrap()
+                .query_map(params!["1-3@g.us", 5], |row| row.get(3))
+                .unwrap()
+                .collect::<Result<_>>()
+                .unwrap();
+            assert!(
+                plan.iter()
+                    .any(|step| step.contains("COVERING INDEX messages_incoming")),
+                "{query}: {plan:?}"
+            );
+        }
     }
 
     #[test]
@@ -6849,6 +7220,48 @@ mod media_path_tests {
             .clear_media_path("a@s.whatsapp.net", "p1")
             .expect("cleared");
         assert!(archive.media_paths().expect("lists").is_empty());
+    }
+
+    /// The background check after launch reads the archive a page at a time,
+    /// newest first, and finds every file the whole-archive list finds.
+    #[test]
+    fn file_paths_come_in_pages_newest_first() {
+        let archive = Archive::in_memory().expect("opens");
+        archive.ensure_chat("a@s.whatsapp.net", "A").expect("chat");
+        for n in 0..5 {
+            let id = format!("p{n}");
+            archive
+                .insert_message(&picture(&id), None)
+                .expect("inserted");
+            if n != 2 {
+                archive
+                    .set_media_path(
+                        "a@s.whatsapp.net",
+                        &id,
+                        Path::new(&format!("/old/media/{id}.jpg")),
+                    )
+                    .expect("filed");
+            }
+        }
+        let mut before = i64::MAX;
+        let mut pages = 0;
+        let mut found = Vec::new();
+        loop {
+            let (rows, lowest) = archive.file_paths_before(before, 2).expect("page");
+            let Some(lowest) = lowest else { break };
+            pages += 1;
+            found.extend(rows.into_iter().map(|row| (row.id, row.media)));
+            before = lowest;
+        }
+        assert_eq!(pages, 3, "five messages in pages of two");
+        let ids: Vec<&str> = found.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["p4", "p3", "p1", "p0"],
+            "newest first, only those with files"
+        );
+        assert_eq!(found[0].1.as_deref(), Some(Path::new("/old/media/p4.jpg")));
+        assert_eq!(found.len(), archive.media_paths().expect("lists").len());
     }
 
     /// The info panel's media, documents and links come from one chat only,

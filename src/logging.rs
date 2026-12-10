@@ -184,7 +184,10 @@ pub fn sanitize_message(message: &str) -> String {
             out.push("<link>");
         } else if JID_DOMAINS.iter().any(|domain| lower.contains(domain)) {
             out.push("<jid>");
-        } else if SECRET_PATTERNS.iter().any(|pattern| lower.contains(pattern)) {
+        } else if SECRET_PATTERNS
+            .iter()
+            .any(|pattern| lower.contains(pattern))
+        {
             out.push("<redacted>");
             if expects_auth_token(&lower) {
                 redact_next = true;

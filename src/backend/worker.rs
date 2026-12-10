@@ -42,6 +42,8 @@ mod blocking;
 mod bot_names;
 mod bot_replies;
 mod calls;
+#[cfg(test)]
+mod catch_up_bench;
 mod channel_pictures;
 mod chat_export;
 mod contact_names;
@@ -90,6 +92,11 @@ const HISTORY_STREAM_ABOVE: usize = 2 * 1024 * 1024;
 const ARCHIVE_IDLE_RELEASE: Duration = Duration::from_secs(60);
 /// Messages added to the search index on each tick.
 const SEARCH_INDEX_BATCH: i64 = 5_000;
+/// History chunks holding at least this many messages file without
+/// indexing each one for search; the tick's batches index them afterwards.
+/// A smaller chunk, such as older messages asked for on scrolling, is
+/// indexed as it files so a search finds it at once.
+const BULK_HISTORY_MESSAGES: usize = 200;
 /// Profile-picture cache lifetime.
 const AVATAR_FRESH: Duration = Duration::from_secs(24 * 60 * 60);
 /// Profile pictures downloading at once.
@@ -780,6 +787,7 @@ pub async fn run(
     waker: Waker,
     call_frames: Arc<crate::backend::CallFrameMailbox>,
 ) {
+    let launched = Instant::now();
     let archive = loop {
         let path = dirs.archive_db();
         let opened = tokio::task::spawn_blocking(move || Archive::open(&path)).await;
@@ -964,6 +972,7 @@ pub async fn run(
         pending_older: HashMap::new(),
         older_warned: HashSet::new(),
         deferred_history: VecDeque::new(),
+        media_sweep: None,
         pending_avatars: HashMap::new(),
         channel_pictures: Default::default(),
         sticker_fetches: HashSet::new(),
@@ -1031,7 +1040,8 @@ pub async fn run(
     worker.backfill_hd_copies();
     worker.backfill_group_status_mentions();
     worker.backfill_interactive();
-    worker.relocate_media();
+    // Checked a page at a time once the loop runs, so a chat opens at once.
+    worker.start_media_sweep();
     discard_attachment_staging(&worker.dirs.media_cache_dir());
     discard_attachment_staging(&worker.dirs.sticker_cache_dir());
     // Saved stickers are user data, but an interrupted download's staging
@@ -1041,6 +1051,9 @@ pub async fn run(
     // The backfills and the media walk above read the archive end to end.
     worker.archive.release_memory();
     worker.start_bot().await;
+    // Nothing the interface asks for, opening a chat included, is answered
+    // before this point.
+    log::info!("worker ready in {:.1?} after launch", launched.elapsed());
     let mut wa_events = wa_events;
     let mut tick = tokio::time::interval(link_watch::CHECK_INTERVAL);
     loop {
@@ -1119,6 +1132,15 @@ pub async fn run(
                     && wa_events.is_empty() =>
             {
                 worker.file_deferred_history();
+            }
+            // Attachment paths checked after launch or a cleanup, a page per
+            // pass, also only while nothing else waits.
+            _ = std::future::ready(()),
+                if worker.media_sweep.is_some()
+                    && inbox.is_empty()
+                    && wa_events.is_empty() =>
+            {
+                worker.sweep_media_step(true);
             }
         }
         worker.flush_chats();
@@ -1199,6 +1221,31 @@ impl Worker {
                 online,
                 succeeded,
             } => self.presence_sent(generation, online, succeeded),
+        }
+    }
+}
+
+/// Messages read per page of the attachment path check: a few milliseconds
+/// of archive reads and file checks, so a command never waits long for one.
+const MEDIA_SWEEP_BATCH: usize = 1_000;
+
+/// A chat page read taking this long is logged, to find what slows opening.
+const SLOW_CHAT_LOAD: Duration = Duration::from_millis(250);
+
+/// Progress of the attachment path check, newest message first.
+struct MediaSweep {
+    /// The next page reads the messages below this rowid.
+    before: i64,
+    moved: usize,
+    forgotten: usize,
+}
+
+impl Default for MediaSweep {
+    fn default() -> Self {
+        Self {
+            before: i64::MAX,
+            moved: 0,
+            forgotten: 0,
         }
     }
 }
@@ -1399,6 +1446,16 @@ enum AwaitingAck {
     Timer(disappearing::TimerAck),
 }
 
+/// A profile-picture lookup waiting for the connection, and how it must be
+/// retried.
+#[derive(Clone, Copy, Default)]
+struct PendingAvatar {
+    /// Failures since the picture was last asked for.
+    attempts: u32,
+    /// Whether the lookup must ask WhatsApp even for a fresh cached copy.
+    force: bool,
+}
+
 struct Worker {
     /// Cached files whose removal waits for the open archive batch to
     /// commit: should it roll back, their messages still point at them.
@@ -1595,8 +1652,11 @@ struct Worker {
     /// Archived chats from history sync, filed when the worker is idle so
     /// the main chats are filed first (see `archived_sync`).
     deferred_history: VecDeque<(ChatId, ParsedChat)>,
-    /// Deferred profile-picture requests and retry counts.
-    pending_avatars: HashMap<(String, bool), u32>,
+    /// Where the background check of attachment paths has got to, while
+    /// one runs (see `sweep_media_step`).
+    media_sweep: Option<MediaSweep>,
+    /// Deferred profile-picture requests and how to retry them.
+    pending_avatars: HashMap<(String, bool), PendingAvatar>,
     /// Followed channels' pictures, which no profile-picture lookup finds.
     channel_pictures: channel_pictures::ChannelPictures,
     /// Active recent-sticker downloads by hash.
@@ -1993,6 +2053,7 @@ impl Worker {
                     | Event::Messages { .. }
                     | Event::MessageUpdated(_)
                     | Event::Incoming { .. }
+                    | Event::Reacted { .. }
                     | Event::Contacts(_)
                     | Event::SearchHits { .. }
                     | Event::Labels(_)
@@ -2771,65 +2832,110 @@ impl Worker {
         }
     }
 
-    /// Re-derives archived rows from raw protobufs after parser changes. Also
-    /// repairs moved attachment paths or clears missing files for redownload.
+    /// Repairs moved attachment paths, or clears missing files for
+    /// redownload, through the whole archive at once. For a cleanup the
+    /// reader asked for, which reports when it is done.
     fn relocate_media(&mut self) {
-        let rows = match self.archive.media_paths().and_then(|rows| {
-            let mut all: Vec<_> = rows
-                .into_iter()
-                .map(|(chat, id, path)| (chat, id, None, path))
-                .collect();
-            all.extend(
-                self.archive
-                    .carousel_media_paths()?
-                    .into_iter()
-                    .map(|(chat, id, card, path)| (chat, id, Some(card), path)),
-            );
-            Ok(all)
-        }) {
-            Ok(rows) => rows,
+        self.start_media_sweep();
+        while self.media_sweep.is_some() {
+            self.sweep_media_step(false);
+        }
+    }
+
+    /// Starts over the walk that repairs moved attachment paths and forgets
+    /// missing files, from the newest message. The loop takes it a page at a
+    /// time while nothing else waits (see `sweep_media_step`).
+    fn start_media_sweep(&mut self) {
+        self.media_sweep = Some(MediaSweep::default());
+    }
+
+    /// Checks one page of the files messages point at, newest first. A file
+    /// that moved into the cache folder is pointed at again; one that is gone
+    /// is forgotten, so it downloads again instead of drawing as broken.
+    /// `live` tells an open chat about each message that changed.
+    ///
+    /// The whole walk ran before the worker's loop, reading the archive end
+    /// to end: on a large archive no chat could open for many seconds after
+    /// launch. A page now waits only for what is queued.
+    fn sweep_media_step(&mut self, live: bool) {
+        let Some(mut sweep) = self.media_sweep.take() else {
+            return;
+        };
+        let (rows, lowest) = match self
+            .archive
+            .file_paths_before(sweep.before, MEDIA_SWEEP_BATCH)
+        {
+            Ok(page) => page,
             Err(error) => {
                 log::warn!("could not list attachments: {error}");
                 return;
             }
         };
-        // A clip lives only in the cache: one that is gone downloads again.
-        for (chat, id, path) in self.archive.motion_paths().unwrap_or_default() {
-            if !path.exists() {
-                let _ = self.archive.put_motion_path(&chat, &id, None);
-            }
-        }
-        let (mut moved, mut forgotten) = (0, 0);
-        for (chat, id, card, path) in rows {
-            if path.exists() {
-                continue;
-            }
-            match self.cached_copy(&path) {
-                Some(candidate) => {
-                    if self
+        let dir = self.dirs.media_cache_dir();
+        let mut changed: Vec<(String, String)> = Vec::new();
+        self.in_one_commit(|worker| {
+            for row in rows {
+                let mut touched = false;
+                // A clip lives only in the cache: one that is gone downloads again.
+                if let Some(path) = &row.motion
+                    && !path.exists()
+                    && worker
                         .archive
-                        .put_media_path_at(&chat, &id, card, Some(&candidate))
+                        .put_motion_path(&row.chat, &row.id, None)
+                        .is_ok()
+                {
+                    touched = true;
+                }
+                let files = row
+                    .media
+                    .iter()
+                    .map(|path| (None, path))
+                    .chain(row.carousel.iter().map(|(card, path)| (Some(*card), path)));
+                for (card, path) in files {
+                    if path.exists() {
+                        continue;
+                    }
+                    let candidate = path.file_name().map(|name| dir.join(name));
+                    let candidate = candidate.filter(|candidate| candidate.exists());
+                    if worker
+                        .archive
+                        .put_media_path_at(&row.chat, &row.id, card, candidate.as_deref())
                         .is_ok()
                     {
-                        moved += 1;
+                        touched = true;
+                        if candidate.is_some() {
+                            sweep.moved += 1;
+                        } else {
+                            sweep.forgotten += 1;
+                        }
                     }
                 }
-                None => {
-                    if self
-                        .archive
-                        .put_media_path_at(&chat, &id, card, None)
-                        .is_ok()
-                    {
-                        forgotten += 1;
-                    }
+                if touched {
+                    changed.push((row.chat, row.id));
                 }
             }
+        });
+        if live {
+            for (chat, id) in &changed {
+                self.emit_message(chat, id);
+            }
         }
-        if moved + forgotten > 0 {
-            log::info!(
-                "attachments: {moved} re-pointed to {}, {forgotten} to fetch again",
-                self.dirs.media_cache_dir().display()
-            );
+        match lowest {
+            Some(lowest) if lowest > 1 => {
+                sweep.before = lowest;
+                self.media_sweep = Some(sweep);
+            }
+            _ => {
+                let MediaSweep {
+                    moved, forgotten, ..
+                } = sweep;
+                if moved + forgotten > 0 {
+                    log::info!(
+                        "attachments: {moved} re-pointed to {}, {forgotten} to fetch again",
+                        dir.display()
+                    );
+                }
+            }
         }
     }
 
@@ -4809,10 +4915,10 @@ impl Worker {
                 self.emit(self.me_event());
             }
             E::UnarchiveChatsSettingUpdate(update) => {
-                match self.archive.set_unarchive_chats_at(
-                    update.unarchive_chats,
-                    update.timestamp.as_millis(),
-                ) {
+                match self
+                    .archive
+                    .set_unarchive_chats_at(update.unarchive_chats, update.timestamp.as_millis())
+                {
                     Ok(unarchive) => {
                         self.phone_unarchive_chats = Some(unarchive);
                         self.phone_unarchive_unread = false;
@@ -5801,21 +5907,58 @@ impl Worker {
         if let Some(updated) = self.apply_reaction(&chat, &target, &sender, from_me, body, secrets)
         {
             // As on WhatsApp, someone reacting to one of our messages brings
-            // the chat up the list; history (which passes its secrets) and a
-            // removed reaction do not.
-            let raised = secrets.is_none()
-                && !from_me
-                && updated.from_me
-                && updated
-                    .reactions
-                    .iter()
-                    .any(|reaction| reaction.sender == sender && !reaction.emoji.is_empty());
-            self.emit(Event::MessageUpdated(Box::new(updated)));
-            if raised {
+            // the chat up the list, shows there as "… reacted 😂 to …" and
+            // sends a quiet notification; history (which passes its secrets)
+            // and a removed reaction do not.
+            let to_us = secrets.is_none() && !from_me && updated.from_me;
+            let emoji = to_us
+                .then(|| {
+                    updated
+                        .reactions
+                        .iter()
+                        .find(|reaction| reaction.sender == sender && !reaction.emoji.is_empty())
+                        .map(|reaction| reaction.emoji.clone())
+                })
+                .flatten();
+            let reacted = emoji.as_ref().map(|emoji| {
                 let at = (sent_at / 1000).min(crate::util::now());
+                let preview = crate::model::LastReaction {
+                    sender: sender.clone(),
+                    emoji: emoji.clone(),
+                    target: target.clone(),
+                    summary: updated.content.summary(),
+                    labelled: updated.content.labelled(),
+                    at,
+                };
                 if let Err(error) = self.archive.touch_activity(&chat, at) {
                     log::warn!("could not date a chat by its reaction: {error}");
                 }
+                if let Err(error) = self.archive.set_last_reaction(&chat, &preview) {
+                    log::warn!("could not keep a reaction for the chat list: {error}");
+                }
+                Event::Reacted {
+                    chat: chat.clone(),
+                    message: Box::new(updated.clone()),
+                    sender: sender.clone(),
+                    emoji: emoji.clone(),
+                    at,
+                }
+            });
+            // A reaction taken back leaves the chat list's preview too.
+            let withdrawn = to_us
+                && emoji.is_none()
+                && self
+                    .archive
+                    .clear_last_reaction(&chat, &sender, &target)
+                    .unwrap_or_else(|error| {
+                        log::warn!("could not drop a reaction from the chat list: {error}");
+                        false
+                    });
+            self.emit(Event::MessageUpdated(Box::new(updated)));
+            if let Some(reacted) = reacted {
+                self.emit_chat(&chat);
+                self.emit(reacted);
+            } else if withdrawn {
                 self.emit_chat(&chat);
             }
         }
@@ -6176,8 +6319,12 @@ impl Worker {
             .flatten()
             .unwrap_or(message);
         self.polish(&mut stored);
-        // Notify only for live incoming messages, not history replay.
-        let incoming = (unread && !self.syncing).then(|| stored.clone());
+        // Every live incoming message reaches the interface, read or not, so
+        // its sender's typing state ends; only an unread one outside the
+        // history's quiet window notifies. A message delayed in that window
+        // still ends the dots.
+        let notify = unread && !self.syncing;
+        let incoming = (is_new && !stored.from_me).then(|| stored.clone());
         self.emit(Event::Messages {
             chat: chat.clone(),
             messages: vec![stored],
@@ -6195,6 +6342,7 @@ impl Worker {
             self.emit(Event::Incoming {
                 chat,
                 message: Box::new(message),
+                notify,
             });
         }
     }
@@ -6451,6 +6599,8 @@ impl Worker {
             }
         };
         self.apply_history_prelude(&prelude, &pairs);
+        // Only a chunk this large is streamed, so it always counts as bulk.
+        let paused = self.pause_search_index();
         // One parsed chat waits while the worker files the one before it.
         let (sender, mut chats) = mpsc::channel(1);
         let reader =
@@ -6481,6 +6631,7 @@ impl Worker {
             }
             filed.extend(self.apply_history_chat(chat, !on_demand, &mut media_changed_in));
         }
+        self.resume_search_index(paused);
         // The first pass read the same bytes through, so the second does not
         // fail in practice. If it does, the chats filed stay filed: history
         // is filed idempotently, as when the phone repeats a chunk.
@@ -6516,7 +6667,46 @@ impl Worker {
         parsed: ParsedHistory,
         metadata: bool,
     ) -> Vec<(ChatId, usize, Option<bool>)> {
-        self.in_one_commit(|worker| worker.file_history(parsed, metadata))
+        let bulk = parsed
+            .chats
+            .iter()
+            .map(|chat| chat.messages.len())
+            .sum::<usize>()
+            >= BULK_HISTORY_MESSAGES;
+        self.in_one_commit(|worker| {
+            let paused = bulk && worker.pause_search_index();
+            let filed = worker.file_history(parsed, metadata);
+            worker.resume_search_index(paused);
+            filed
+        })
+    }
+
+    /// Stops indexing each message filed for search, for a bulk history
+    /// chunk. Says whether it paused; if not, the chunk indexes as it files.
+    fn pause_search_index(&self) -> bool {
+        match self.archive.pause_search_index() {
+            Ok(()) => true,
+            Err(error) => {
+                log::warn!("search index not paused for history: {error}");
+                false
+            }
+        }
+    }
+
+    /// Ends a pause from `pause_search_index` and has the tick index what
+    /// the chunk filed.
+    fn resume_search_index(&mut self, paused: bool) {
+        if !paused {
+            return;
+        }
+        match self.archive.resume_search_index() {
+            Ok(true) => self.search_index_filled = false,
+            Ok(false) => {}
+            Err(error) => {
+                // The next open resumes it; until then a search scans.
+                log::warn!("could not resume the search index: {error}");
+            }
+        }
     }
 
     /// Runs `work` with its archive writes committed together at the end.
@@ -7811,7 +8001,7 @@ impl Worker {
                 chat,
                 message,
             } => self.download_media(chat, message, card, manual),
-            Command::FetchAvatar { id, full } => self.fetch_avatar(id, full),
+            Command::FetchAvatar { id, full, force } => self.fetch_avatar(id, full, force),
             Command::LoadChatMedia { chat, around } => self.emit_chat_media(chat, around),
             Command::EditText {
                 chat,
@@ -7888,8 +8078,9 @@ impl Worker {
             }
             Command::MediaPruned(removed) => {
                 // The archive forgets the files that are gone, so they
-                // download again instead of drawing as broken.
-                self.relocate_media();
+                // download again instead of drawing as broken. The automatic
+                // cleanup runs at launch too, so it walks in the background.
+                self.start_media_sweep();
                 self.emit(Event::MediaPruned(removed));
             }
             Command::StorageMeasured {
@@ -8245,8 +8436,8 @@ impl Worker {
                     let me = self.me();
                     let _ = std::fs::remove_file(self.avatar_file(&me, false));
                     let _ = std::fs::remove_file(self.avatar_file(&me, true));
-                    self.fetch_avatar(me.clone(), false);
-                    self.fetch_avatar(me, true);
+                    self.fetch_avatar(me.clone(), false, false);
+                    self.fetch_avatar(me, true, false);
                 }
                 self.emit(self.me_event());
             }
@@ -9355,9 +9546,12 @@ impl Worker {
             Command::AvatarFetched { id, full, path } => {
                 self.emit(Event::Avatar { id, full, path })
             }
-            Command::AvatarFailed { id, full } => {
-                *self.pending_avatars.entry((id, full)).or_insert(0) += 1;
-            }
+            Command::AvatarFailed {
+                id,
+                full,
+                force,
+                attempt,
+            } => self.avatar_failed(id, full, force, attempt),
             Command::GroupRecipients {
                 chat,
                 id,
@@ -10484,10 +10678,14 @@ impl Worker {
     }
 
     fn load_chat(&mut self, chat: ChatId, before: Option<super::PageKey>) {
+        let started = Instant::now();
         if before.is_none() {
             self.file_deferred_chat(&chat);
         }
         self.send_page(&chat, before.clone());
+        if started.elapsed() >= SLOW_CHAT_LOAD {
+            log::info!("a chat page took {:.1?} to read", started.elapsed());
+        }
         if before.is_none()
             && let Ok(ids) = self.archive.starred_ids(&chat)
         {
@@ -11137,8 +11335,8 @@ impl Worker {
                 path: None,
             });
         } else {
-            self.fetch_avatar(id.clone(), false);
-            self.fetch_avatar(id, true);
+            self.fetch_avatar(id.clone(), false, false);
+            self.fetch_avatar(id, true, false);
         }
     }
 
@@ -11156,7 +11354,7 @@ impl Worker {
             if written.is_err() {
                 // The server has it either way.
                 let _ = std::fs::remove_file(&path);
-                self.fetch_avatar(id.clone(), full);
+                self.fetch_avatar(id.clone(), full, false);
                 continue;
             }
             self.emit(Event::Avatar {
@@ -11167,21 +11365,28 @@ impl Worker {
         }
     }
 
-    fn fetch_avatar(&mut self, id: String, full: bool) {
+    fn fetch_avatar(&mut self, id: String, full: bool, force: bool) {
+        self.fetch_avatar_try(id, full, force, 0);
+    }
+
+    /// Fetches a picture as attempt number `attempt`, so a failure carries
+    /// the count that the retry's fallback needs.
+    fn fetch_avatar_try(&mut self, id: String, full: bool, force: bool, attempt: u32) {
         let path = self.avatar_file(&id, full);
-        if let Ok(metadata) = std::fs::metadata(&path)
-            && metadata
-                .modified()
-                .ok()
-                .and_then(|modified| modified.elapsed().ok())
-                .is_some_and(|age| age < AVATAR_FRESH)
-        {
-            let path = (metadata.len() > 0).then_some(path);
+        let metadata = std::fs::metadata(&path).ok();
+        let age = metadata
+            .as_ref()
+            .and_then(|metadata| metadata.modified().ok())
+            .and_then(|modified| modified.elapsed().ok());
+        if !avatar_lookup_due(age, force) {
+            let path = metadata
+                .is_some_and(|metadata| metadata.len() > 0)
+                .then_some(path);
             self.emit(Event::Avatar { id, full, path });
             return;
         }
         if id.ends_with("@newsletter") {
-            self.fetch_channel_avatar(id, full);
+            self.fetch_channel_avatar(id, full, force, attempt);
             return;
         }
         // Try both of our ids for our profile picture.
@@ -11207,8 +11412,11 @@ impl Worker {
             .as_ref()
             .is_some_and(|client| client.is_socket_connected());
         let Some(client) = self.client.clone().filter(|_| connected) else {
-            // Defer profile-picture lookup until connected.
-            self.pending_avatars.entry((id, full)).or_insert(0);
+            // Defer profile-picture lookup until connected, keeping a forced
+            // lookup forced and its failure count across the wait.
+            let pending = self.pending_avatars.entry((id, full)).or_default();
+            pending.attempts = pending.attempts.max(attempt);
+            pending.force |= force;
             return;
         };
         let commands = self.commands.clone();
@@ -11264,10 +11472,24 @@ impl Worker {
                 }
                 Err(error) => {
                     log::debug!("no picture for {id} yet: {error}");
-                    let _ = commands.send(Command::AvatarFailed { id, full });
+                    let _ = commands.send(Command::AvatarFailed {
+                        id,
+                        full,
+                        force,
+                        attempt,
+                    });
                 }
             }
         });
+    }
+
+    /// Records a failed lookup. The count is kept across retries, so the
+    /// fallback in [`Self::retry_pending_avatars`] is reached and the asking
+    /// stops.
+    fn avatar_failed(&mut self, id: String, full: bool, force: bool, attempt: u32) {
+        let pending = self.pending_avatars.entry((id, full)).or_default();
+        pending.attempts = pending.attempts.max(attempt + 1);
+        pending.force |= force;
     }
 
     /// Retries deferred or failed profile-picture requests.
@@ -11279,21 +11501,24 @@ impl Worker {
         {
             return;
         }
+        self.retry_pending_avatars();
+    }
+
+    /// Asks again for every picture held for the connection, once the link
+    /// is up.
+    fn retry_pending_avatars(&mut self) {
         let due: Vec<(String, bool)> = self.pending_avatars.keys().cloned().collect();
         for (id, full) in due {
-            let attempts = self
+            let pending = self
                 .pending_avatars
                 .remove(&(id.clone(), full))
-                .unwrap_or(0);
-            if attempts >= 3 {
-                self.emit(Event::Avatar {
-                    id,
-                    full,
-                    path: None,
-                });
+                .unwrap_or_default();
+            if pending.attempts >= 3 {
+                let path = last_avatar(&self.avatar_file(&id, full));
+                self.emit(Event::Avatar { id, full, path });
                 continue;
             }
-            self.fetch_avatar(id, full);
+            self.fetch_avatar_try(id, full, pending.force, pending.attempts);
         }
     }
 
@@ -14028,6 +14253,20 @@ fn encode_jpeg(image: &image::DynamicImage, quality: u8) -> Result<Vec<u8>, Stri
         .encode_image(&image.to_rgb8())
         .map_err(|error| error.to_string())?;
     Ok(bytes)
+}
+
+/// Returns a previously cached non-empty profile picture on disk.
+fn last_avatar(path: &Path) -> Option<PathBuf> {
+    std::fs::metadata(path)
+        .ok()
+        .is_some_and(|metadata| metadata.len() > 0)
+        .then(|| path.to_path_buf())
+}
+
+/// Whether a profile picture's cached copy must be looked up again. An
+/// unknown age is due, as a forced lookup always is.
+fn avatar_lookup_due(age: Option<Duration>, force: bool) -> bool {
+    force || age.is_none_or(|age| age >= AVATAR_FRESH)
 }
 
 /// Downloads a picture through the proxy settings into the avatar cache,
@@ -21260,6 +21499,7 @@ mod receipt_tests {
             pending_older: HashMap::new(),
             older_warned: HashSet::new(),
             deferred_history: VecDeque::new(),
+            media_sweep: None,
             pending_avatars: HashMap::new(),
             channel_pictures: Default::default(),
             sticker_fetches: HashSet::new(),
@@ -24723,7 +24963,151 @@ mod receipt_tests {
         assert!(
             !events
                 .try_iter()
-                .any(|event| matches!(event, Event::Incoming { .. }))
+                .any(|event| matches!(event, Event::Incoming { notify: true, .. })),
+            "a late message does not notify"
+        );
+    }
+
+    /// A message the phone already read still reaches the interface, without
+    /// notifying, so its sender's typing state ends.
+    #[test]
+    fn a_read_message_still_ends_its_senders_typing_state() {
+        let (mut worker, events, _inbox, _wa) = worker();
+        worker.store_message(own_message("reply", 200), None, None);
+        while events.try_recv().is_ok() {}
+        worker.store_message(incoming("late", 150), None, None);
+        let notifies: Vec<bool> = events
+            .try_iter()
+            .filter_map(|event| match event {
+                Event::Incoming { notify, .. } => Some(notify),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notifies, vec![false], "read on the phone: no notification");
+    }
+
+    /// A live message during history sync is still an arrival: it ends the
+    /// sender's typing state, while the quiet window keeps it from notifying.
+    #[test]
+    fn a_message_during_history_sync_still_ends_its_senders_typing_state() {
+        let (mut worker, events, _inbox, _wa) = worker();
+        worker.set_syncing(true);
+        while events.try_recv().is_ok() {}
+        worker.store_message(incoming("live", 300), None, None);
+        let notifies: Vec<bool> = events
+            .try_iter()
+            .filter_map(|event| match event {
+                Event::Incoming { notify, .. } => Some(notify),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notifies, vec![false], "the history window stays quiet");
+    }
+
+    /// A forced lookup asks WhatsApp even for a recent picture, while an
+    /// automatic one waits out the cache.
+    #[test]
+    fn a_forced_avatar_lookup_ignores_the_cache_age() {
+        let hour = Duration::from_secs(60 * 60);
+        assert!(
+            !avatar_lookup_due(Some(hour), false),
+            "an hour-old picture is still fresh"
+        );
+        assert!(
+            avatar_lookup_due(Some(hour), true),
+            "a forced lookup asks anyway"
+        );
+        assert!(
+            avatar_lookup_due(Some(AVATAR_FRESH / 2), true),
+            "a forced lookup is due at any age"
+        );
+        assert!(
+            avatar_lookup_due(None, false),
+            "an unknown age is looked up"
+        );
+    }
+
+    /// A forced lookup waiting for the connection asks WhatsApp when the
+    /// retry runs, even with a cached copy an hour old.
+    #[test]
+    fn a_forced_avatar_lookup_keeps_its_intent_until_it_is_retried() {
+        let (mut worker, _events, _, _) = worker();
+        let path = worker.avatar_file(PEER, false);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"picture").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(60 * 60))
+            .unwrap();
+        worker.fetch_avatar(PEER.to_owned(), false, true);
+        let pending = |worker: &Worker| {
+            worker
+                .pending_avatars
+                .get(&(PEER.to_owned(), false))
+                .copied()
+        };
+        assert!(
+            pending(&worker).is_some_and(|pending| pending.force),
+            "an offline forced lookup waits with its intent"
+        );
+        // The retry runs once the link is up. Still offline here, a lookup
+        // that keeps the intent queues itself again instead of returning the
+        // hour-old picture.
+        worker.retry_pending_avatars();
+        assert!(
+            pending(&worker).is_some_and(|pending| pending.force),
+            "the retry stays forced"
+        );
+    }
+
+    /// Consecutive failures count toward the fallback, so the retry loop ends
+    /// with the cached picture instead of asking every tick.
+    #[tokio::test]
+    async fn a_picture_lookup_that_keeps_failing_stops_at_the_fallback() {
+        let (mut worker, events, _, _) = worker();
+        let path = worker.avatar_file(PEER, false);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"picture").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(60 * 60))
+            .unwrap();
+        let mut attempt = 0;
+        for _ in 0..3 {
+            worker
+                .handle_command(Command::AvatarFailed {
+                    id: PEER.to_owned(),
+                    full: false,
+                    force: true,
+                    attempt,
+                })
+                .await;
+            worker.retry_pending_avatars();
+            attempt = worker
+                .pending_avatars
+                .get(&(PEER.to_owned(), false))
+                .map_or(3, |pending| pending.attempts);
+        }
+        assert!(
+            !worker
+                .pending_avatars
+                .contains_key(&(PEER.to_owned(), false)),
+            "the fallback ends the retries"
+        );
+        let shown: Vec<_> = events
+            .try_iter()
+            .filter_map(|event| match event {
+                Event::Avatar { path, .. } => Some(path),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            shown.contains(&Some(path)),
+            "the cached picture is shown for the fallback"
         );
     }
 
@@ -26306,6 +26690,49 @@ mod chat_removal_tests {
 
         worker.apply_history(history(CHAT, &[300]), false);
         assert_eq!(stored(&worker, CHAT), ["m300"]);
+    }
+
+    /// A bulk history chunk files without indexing each message for search;
+    /// the tick's batches index it afterwards, and the index then finds what
+    /// a scan of the archive found. A small chunk indexes as it files.
+    #[test]
+    fn bulk_history_is_indexed_for_search_after_it_files() {
+        let (mut worker, _, _, _) = receipt_tests::worker();
+        while !worker.search_index_filled {
+            worker.fill_search_index();
+        }
+        let ids = |worker: &Worker, needle: &str| -> Vec<String> {
+            worker
+                .archive
+                .search_messages(needle, 50)
+                .unwrap()
+                .into_iter()
+                .map(|hit| hit.id)
+                .collect()
+        };
+        let bulk: Vec<i64> = (1..=BULK_HISTORY_MESSAGES as i64).collect();
+        worker.apply_history(history(CHAT, &bulk), true);
+        assert!(!worker.search_index_filled, "the tick has rows to index");
+        assert!(!worker.archive.search_index_ready().unwrap());
+        let scanned = ids(&worker, "sent at 12");
+        assert_eq!(scanned.len(), 11, "12 and 120 to 129");
+
+        let mut ticks = 0;
+        while !worker.search_index_filled {
+            worker.fill_search_index();
+            ticks += 1;
+            assert!(ticks < 10, "the batches end");
+        }
+        assert!(worker.archive.search_index_ready().unwrap());
+        assert_eq!(
+            ids(&worker, "sent at 12"),
+            scanned,
+            "the index finds the same"
+        );
+
+        worker.apply_history(history(CHAT, &[1_000]), true);
+        assert!(worker.search_index_filled, "a small chunk needs no batch");
+        assert_eq!(ids(&worker, "sent at 1000"), ["m1000"]);
     }
 
     #[tokio::test]
