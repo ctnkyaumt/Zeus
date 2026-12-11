@@ -2051,6 +2051,7 @@ mod monospace_tests {
     #[test]
     fn a_drawn_text_is_parsed_once_and_laid_out_the_same() {
         let ctx = egui::Context::default();
+        theme::install(&ctx);
         let text = "*bold* and https://example.com with @Ada 😀";
         let mentions = [Mention {
             user: "ada".into(),

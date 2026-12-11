@@ -267,7 +267,7 @@ pub(super) fn picture_bleed(
     if palette.bubbles != theme::BubbleStyle::Nothing {
         // Messages and WhatsApp: the picture keeps the room the bubble gives
         // above it on every side, so its rim is even.
-        let margin = bubble_margin(palette, message, false);
+        let margin = bubble_margin(palette, message, !captioned && time_over_picture(message));
         let side = margin.top - margin.left;
         return Margin {
             left: side,

@@ -9324,7 +9324,8 @@ mod tests {
         for own in [false, true] {
             let mut app = app();
             app.sidebar_visible = true;
-            app.settings.sidebar_width = 400.0;
+            // Squeeze the conversation below `NOTE_SIDE` even without a rail beside the list.
+            app.settings.sidebar_width = 460.0;
             let ctx = egui::Context::default();
             app.attach(&ctx);
             let chat = sample_ids()[0].to_owned();
@@ -11444,24 +11445,29 @@ mod tests {
         ));
         let ctx = egui::Context::default();
         app.attach(&ctx);
-        let mut output = ctx.run_ui(
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(1180.0, 780.0),
-                )),
-                ..Default::default()
-            },
-            |ui| {
-                let ctx = ui.ctx().clone();
-                app.background_frame(&ctx);
-                app.frame_ui(ui);
-            },
-        );
-        output.textures_delta.clear();
+        // The viewer header fades in once the opening flight lands.
         let mut texts = Vec::new();
-        for clipped in &output.shapes {
-            collect(&clipped.shape, &mut texts);
+        for time in [0.0, 0.5] {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1180.0, 780.0),
+                    )),
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ui| {
+                    let ctx = ui.ctx().clone();
+                    app.background_frame(&ctx);
+                    app.frame_ui(ui);
+                },
+            );
+            output.textures_delta.clear();
+            texts.clear();
+            for clipped in &output.shapes {
+                collect(&clipped.shape, &mut texts);
+            }
         }
         assert!(
             texts.iter().any(|text| text == "Pablo · Launch Squad"),
@@ -11514,24 +11520,29 @@ mod tests {
         ));
         let ctx = egui::Context::default();
         app.attach(&ctx);
-        let mut output = ctx.run_ui(
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(1180.0, 780.0),
-                )),
-                ..Default::default()
-            },
-            |ui| {
-                let ctx = ui.ctx().clone();
-                app.background_frame(&ctx);
-                app.frame_ui(ui);
-            },
-        );
-        output.textures_delta.clear();
+        // The viewer header fades in once the opening flight lands.
         let mut texts = Vec::new();
-        for clipped in &output.shapes {
-            collect(&clipped.shape, &mut texts);
+        for time in [0.0, 0.5] {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1180.0, 780.0),
+                    )),
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ui| {
+                    let ctx = ui.ctx().clone();
+                    app.background_frame(&ctx);
+                    app.frame_ui(ui);
+                },
+            );
+            output.textures_delta.clear();
+            texts.clear();
+            for clipped in &output.shapes {
+                collect(&clipped.shape, &mut texts);
+            }
         }
         assert!(
             texts.iter().any(|text| text == "Pablo · Launch Squad"),
@@ -13628,8 +13639,25 @@ mod tests {
             let ctx = egui::Context::default();
             ctx.enable_accesskit();
             app.attach(&ctx);
-            for _ in 0..3 {
+            let missing_pdf = std::path::Path::new("synthetic-selection-document.pdf");
+            let card_id = crate::ui::conversation::bubble_id(&chat, "pdf-1").with("card");
+            let mut last_card = None;
+            let mut settled = 0;
+            for _ in 0..200 {
                 render(&mut app, &ctx);
+                let card = ctx.data(|data| data.get_temp::<egui::Rect>(card_id));
+                let preview = crate::pdf::preview(&ctx, missing_pdf, 1, 1.0);
+                let done = !matches!(preview, crate::pdf::Preview::Pending);
+                if done && card.is_some() && card == last_card {
+                    settled += 1;
+                    if settled >= 2 {
+                        break;
+                    }
+                } else {
+                    settled = 0;
+                }
+                last_card = card;
+                std::thread::sleep(std::time::Duration::from_millis(10));
             }
             let click = |app: &mut App, pos, button| {
                 let event = |pressed| egui::Event::PointerButton {
@@ -17088,9 +17116,10 @@ mod tests {
             ends.len() < 200,
             "only rows near the view are kept: {ends:?}"
         );
-        // Most of the way up, far from the selection.
+        // Halfway up, far from both the start and the selection: unmeasured
+        // rows above inflate `end`, so 0.4 lands near the middle of the chat.
         let (end, _) = scroll_metrics(&ctx, &chat);
-        wheel_messages(&mut app, &ctx, &chat, end * 0.6);
+        wheel_messages(&mut app, &ctx, &chat, end * 0.4);
         assert!(text_selected(&ctx), "scrolling away keeps the selection");
         let passes = row_passes(&app, &chat, 400);
         let latest = passes.iter().flatten().max().copied();
@@ -17598,6 +17627,9 @@ mod tests {
                 let ctx = egui::Context::default();
                 app.attach(&ctx);
                 apply_flags(&mut app, Some("settings"));
+                // Settings lists its categories where the chats are, so only
+                // the rail view shows every section together at wide widths.
+                app.sidebar_visible = false;
                 let me = app.me.clone().expect("the demo is linked");
                 let phone = crate::model::phone_of(&me)
                     .map(crate::util::phone)

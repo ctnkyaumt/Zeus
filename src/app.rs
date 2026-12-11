@@ -2265,11 +2265,27 @@ impl App {
         // The window is gone with the full screen it was in; a new one starts
         // at its normal size.
         self.call_fullscreen = false;
-        // TextureHandles belong to the destroyed window's graphics context.
+        self.release_window_textures();
+    }
+
+    /// Releases egui texture handles tied to a destroyed or replaced window's
+    /// graphics context while keeping the underlying pixel frames intact.
+    fn release_window_textures(&mut self) {
         self.call_local_texture = None;
         self.call_remote_texture = None;
         self.call_member_textures.clear();
         self.camera_preview.texture = None;
+        self.picture_texture = None;
+        for staged in self.pending.iter_mut().chain(
+            self.accounts
+                .iter_mut()
+                .flat_map(|account| account.attachment_drafts.values_mut())
+                .flat_map(|draft| draft.pending.iter_mut()),
+        ) {
+            if let Pending::Picture { texture, .. } = &mut staged.item {
+                *texture = None;
+            }
+        }
     }
 
     /// What the conversation shows behind its bubbles, for the chat and the
@@ -2748,6 +2764,7 @@ impl App {
 
     /// Initializes a newly created window.
     pub fn attach(&mut self, ctx: &egui::Context) {
+        self.release_window_textures();
         // The Dock icon belongs to a window on macOS. A hidden app lives in
         // the menu-bar tray only.
         fastframe_dock::set_dock_icon_visible(true);

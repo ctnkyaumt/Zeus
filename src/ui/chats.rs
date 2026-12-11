@@ -3682,9 +3682,9 @@ fn context_menu(app: &mut App, ui: &mut egui::Ui, chat: &Chat, palette: &Palette
             app.actions.push(Action::SetMuted(chat.id.clone(), None));
         }
     } else {
-        let mute_8 = crate::i18n::gettext(locale, "Mute for 8 hours");
-        let mute_week = crate::i18n::gettext(locale, "Mute for a week");
-        let mute_forever = crate::i18n::gettext(locale, "Mute indefinitely");
+        let mute_8 = crate::i18n::gettext(locale, "8 hours");
+        let mute_week = crate::i18n::gettext(locale, "1 week");
+        let mute_forever = crate::i18n::gettext(locale, "Always");
         let mute_label = crate::i18n::gettext(locale, "Mute");
         let options = [
             (mute_8.as_ref(), Some(now + 8 * 3600)),

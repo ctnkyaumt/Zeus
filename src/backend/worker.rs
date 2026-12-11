@@ -16202,10 +16202,7 @@ mod tests {
             .archive
             .set_content(chat, "m0000", &Content::text("edited fixture"), true)
             .unwrap();
-        worker
-            .archive
-            .set_content(chat, "m0001", &Content::Revoked, false)
-            .unwrap();
+        worker.archive.mark_revoking(chat, "m0001").unwrap();
         let image = {
             let mut proto = wa::Message::default();
             proto.image_message = MessageField::some({
