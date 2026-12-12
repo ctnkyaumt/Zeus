@@ -1749,6 +1749,10 @@ pub struct AccountSettings {
     /// Chats with a picture of their own as wallpaper, by chat id, each
     /// this account's copy of the image.
     pub chat_wallpapers: std::collections::BTreeMap<String, std::path::PathBuf>,
+    /// Keys of built-in filters and custom categories hidden from the chat
+    /// list's chip strip, as [`crate::model::ListFilter::key`] writes them
+    /// (`"unread"`, `"label:<id>"`, etc.). `"all"` is never hidden.
+    pub hidden_categories: Vec<String>,
 }
 
 impl Default for AccountSettings {
@@ -1766,6 +1770,7 @@ impl Default for AccountSettings {
             list_filter: None,
             call_filter: None,
             chat_wallpapers: Default::default(),
+            hidden_categories: Vec::new(),
         }
     }
 }
@@ -1785,6 +1790,7 @@ impl AccountSettings {
             list_filter: None,
             call_filter: None,
             chat_wallpapers: Default::default(),
+            hidden_categories: Vec::new(),
         }
     }
 
@@ -2666,6 +2672,20 @@ mod tests {
         let json = serde_json::to_string(&saved).expect("serializes");
         let loaded: AccountSettings = serde_json::from_str(&json).expect("deserializes");
         assert_eq!(loaded, saved);
+    }
+
+    #[test]
+    fn hidden_categories_default_empty_and_round_trip_through_json() {
+        let legacy: AccountSettings = serde_json::from_str(r#"{"send_typing":true}"#).unwrap();
+        assert!(legacy.hidden_categories.is_empty());
+
+        let saved = AccountSettings {
+            hidden_categories: vec!["groups".into(), "label:work".into()],
+            ..AccountSettings::default()
+        };
+        let json = serde_json::to_string(&saved).expect("serializes");
+        let loaded: AccountSettings = serde_json::from_str(&json).expect("deserializes");
+        assert_eq!(loaded.hidden_categories, ["groups", "label:work"]);
     }
 
     #[test]

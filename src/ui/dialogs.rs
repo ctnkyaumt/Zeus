@@ -4,7 +4,7 @@ use egui::{Align, CornerRadius, Frame, Layout, Margin, Rect, Sense, Stroke, pos2
 
 use super::controls;
 use crate::app::App;
-use crate::model::{Action, Dialog};
+use crate::model::{Action, ChatFilter, Dialog, ForwardCategory, ForwardTab};
 use crate::theme::{self, Icon};
 
 pub fn show(app: &mut App, ctx: &egui::Context) {
@@ -677,10 +677,17 @@ fn forward(app: &mut App, ui: &mut egui::Ui, messages: &[String]) {
     // Lay out the real footer first, upwards from the bottom. Wrapped notes
     // and translated buttons then leave exactly their measured room for the
     // list, rather than relying on a guessed header/footer height.
-    // The search, its heading and a sliver of the recipient list stay above
-    // that note: a long translation in a short window used to eat the list.
+    // The tabs, search and a sliver of the list stay above that note: a
+    // long translation or pacing note in a short window must not collapse the list.
     let available = ui.available_rect_before_wrap();
-    let keep_above = 34.0 + 8.0 + 20.0 + 6.0 + 8.0 + 16.0 + 12.0;
+    let show_heading = !app.forward_reviewing && available.height() >= 200.0;
+    let keep_above = if app.forward_reviewing {
+        48.0
+    } else if show_heading {
+        30.0 + 38.0 + 20.0 + 20.0
+    } else {
+        30.0 + 38.0 + 20.0
+    };
     let footer_top = (available.top() + keep_above).min(available.bottom());
     let mut footer = ui.new_child(
         egui::UiBuilder::new()
@@ -707,10 +714,10 @@ fn forward(app: &mut App, ui: &mut egui::Ui, messages: &[String]) {
             theme::regular(theme::TEXT_BODY),
             palette.secondary,
         );
-        ui.add_space(crate::theme::SPACE_S);
+        ui.add_space(crate::theme::SPACE_XS);
         let list = egui::ScrollArea::vertical()
             .id_salt("forward-review")
-            .max_height((footer_rect.top() - ui.cursor().top() - 8.0).max(1.0))
+            .max_height((footer_rect.top() - ui.cursor().top() - 4.0).max(1.0))
             .min_scrolled_height(0.0)
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -734,7 +741,13 @@ fn forward(app: &mut App, ui: &mut egui::Ui, messages: &[String]) {
         let _ = list;
         return;
     }
-    let search_hint = crate::i18n::gettext(app.locale, "Search chats");
+
+    forward_tabs(app, ui);
+
+    let search_hint = match app.forward_tab {
+        ForwardTab::Chats => crate::i18n::gettext(app.locale, "Search chats"),
+        ForwardTab::Categories => crate::i18n::gettext(app.locale, "Search categories"),
+    };
     let width = ui.available_width();
     let search = super::widgets::search_field(
         ui,
@@ -747,8 +760,111 @@ fn forward(app: &mut App, ui: &mut egui::Ui, messages: &[String]) {
     if ui.memory(|memory| memory.focused().is_none()) {
         search.request_focus();
     }
-    ui.add_space(crate::theme::SPACE_S);
 
+    match app.forward_tab {
+        ForwardTab::Chats => forward_chats(app, ui, footer_rect, show_heading),
+        ForwardTab::Categories => forward_categories(app, ui, footer_rect, show_heading),
+    }
+}
+
+fn forward_tabs(app: &mut App, ui: &mut egui::Ui) {
+    let palette = app.palette;
+    let chats_label = crate::i18n::gettext(app.locale, "Chats");
+    let categories_label = crate::i18n::gettext(app.locale, "Categories");
+    let font = theme::medium(theme::TEXT_CONTROL);
+    let max_label = [chats_label.as_ref(), categories_label.as_ref()]
+        .into_iter()
+        .map(|text| {
+            ui.painter()
+                .layout_no_wrap(text.to_owned(), font.clone(), palette.text)
+                .size()
+                .x
+        })
+        .fold(0.0_f32, f32::max);
+    let pad = 2.0;
+    let height = 26.0;
+    let seg_width = (max_label + 28.0)
+        .max(92.0)
+        .min(((ui.available_width() - pad * 2.0) / 2.0).max(40.0));
+    let (outer, _) = ui.allocate_exact_size(
+        vec2(seg_width * 2.0 + pad * 2.0, height),
+        Sense::hover(),
+    );
+    ui.painter()
+        .rect_filled(outer, outer.height() / 2.0, palette.surface);
+    ui.painter().rect_stroke(
+        outer,
+        outer.height() / 2.0,
+        Stroke::new(theme::OUTLINE_STROKE, palette.outline),
+        egui::StrokeKind::Inside,
+    );
+    for (index, (tab, label, key)) in [
+        (ForwardTab::Chats, chats_label, "chats"),
+        (ForwardTab::Categories, categories_label, "categories"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let rect = Rect::from_min_size(
+            outer.min + vec2(pad + seg_width * index as f32, pad),
+            vec2(seg_width, height - pad * 2.0),
+        );
+        let response = ui.interact(rect, ui.id().with(("forward-tab", key)), Sense::click());
+        theme::reveal_focus(&response);
+        theme::focus_outline(ui, response.id, rect, rect.height() / 2.0);
+        let active = app.forward_tab == tab;
+        if ui.is_rect_visible(rect) {
+            let color = if active {
+                ui.painter()
+                    .rect_filled(rect, rect.height() / 2.0, palette.accent_fill);
+                palette.on_accent
+            } else if response.hovered() {
+                ui.painter()
+                    .rect_filled(rect, rect.height() / 2.0, palette.surface_hover);
+                palette.text
+            } else {
+                palette.secondary
+            };
+            let line = super::widgets::line(
+                ui,
+                label.as_ref(),
+                font.clone(),
+                color,
+                (rect.width() - 12.0).max(8.0),
+                1,
+            );
+            line.paint(
+                ui,
+                pos2(
+                    rect.center().x - line.size().x / 2.0,
+                    rect.center().y - line.size().y / 2.0,
+                ),
+                color,
+            );
+        }
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::RadioButton,
+                ui.is_enabled(),
+                active,
+                label.as_ref(),
+            )
+        });
+        #[cfg(any(test, feature = "demo"))]
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(egui::Id::new(("forward-tab", key)), rect));
+        if response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+            && !active
+        {
+            app.forward_tab = tab;
+        }
+    }
+}
+
+fn forward_chats(app: &mut App, ui: &mut egui::Ui, footer_rect: Rect, show_heading: bool) {
+    let palette = app.palette;
     let needle = crate::util::search_key(app.forward_search.trim());
     let mut chats: Vec<_> = app
         .chats
@@ -758,7 +874,7 @@ fn forward(app: &mut App, ui: &mut egui::Ui, messages: &[String]) {
         .cloned()
         .collect();
     chats.sort_by_key(|chat| std::cmp::Reverse(chat.last_activity));
-    if !chats.is_empty() {
+    if show_heading && !chats.is_empty() {
         let heading = if needle.is_empty() {
             crate::i18n::gettext(app.locale, "Recent chats")
         } else {
@@ -770,21 +886,29 @@ fn forward(app: &mut App, ui: &mut egui::Ui, messages: &[String]) {
             theme::semibold(theme::TEXT_CAPTION),
             palette.dim,
         );
-        ui.add_space(8.0);
     }
 
     let row_height = FORWARD_ROW + FORWARD_ROW_GAP;
-    let max_height = (footer_rect.top() - ui.cursor().top() - 8.0).max(1.0);
-    // With room for one recipient a click swaps it; otherwise a full list
-    // takes no more.
-    let full = app.forward_limit > 1 && app.forward_recipients.len() >= app.forward_limit;
-
-    let list = egui::ScrollArea::vertical()
+    let max_height = (footer_rect.top() - ui.cursor().top() - 4.0).max(1.0);
+    let scroll = egui::ScrollArea::vertical()
         .id_salt("forward-chats")
         .max_height(max_height)
         .min_scrolled_height(0.0)
-        .auto_shrink([false, false])
-        .show_rows(ui, row_height, chats.len(), |ui, range| {
+        .auto_shrink([false, false]);
+    let list = if chats.is_empty() {
+        scroll.show(ui, |ui| {
+            ui.add_space(crate::theme::SPACE_XL);
+            ui.vertical_centered(|ui| {
+                theme::text(
+                    ui,
+                    crate::i18n::gettext(app.locale, "No writable chats found"),
+                    theme::regular(theme::TEXT_BODY),
+                    palette.secondary,
+                );
+            });
+        })
+    } else {
+        scroll.show_rows(ui, row_height, chats.len(), |ui, range| {
             ui.spacing_mut().item_spacing.y = 0.0;
             for chat in &chats[range] {
                 let title = app.chat_title(chat);
@@ -797,11 +921,12 @@ fn forward(app: &mut App, ui: &mut egui::Ui, messages: &[String]) {
                     Sense::click(),
                 );
                 theme::reveal_focus(&response);
+                let selected = app.forward_recipients.contains(&chat.id);
                 response.widget_info(|| {
                     egui::WidgetInfo::selected(
                         egui::WidgetType::SelectableLabel,
                         ui.is_enabled(),
-                        app.forward_recipients.contains(&chat.id),
+                        selected,
                         &title,
                     )
                 });
@@ -809,8 +934,6 @@ fn forward(app: &mut App, ui: &mut egui::Ui, messages: &[String]) {
                 ui.ctx().data_mut(|data| {
                     data.insert_temp(egui::Id::new(("forward-recipient", &chat.id)), rect)
                 });
-                let selected = app.forward_recipients.contains(&chat.id);
-                let blocked = full && !selected;
                 let check = egui::Rect::from_center_size(
                     pos2(rect.right() - 18.0, rect.center().y),
                     egui::Vec2::splat(28.0),
@@ -835,53 +958,320 @@ fn forward(app: &mut App, ui: &mut egui::Ui, messages: &[String]) {
                             egui::CornerRadius::same(theme::RADIUS),
                             palette.accent.gamma_multiply(0.14),
                         );
-                    } else if (response.hovered() || checkbox.hovered()) && !blocked {
+                    } else if response.hovered() || checkbox.hovered() {
                         ui.painter().rect_filled(
                             rect,
                             egui::CornerRadius::same(theme::RADIUS),
                             palette.surface_hover,
                         );
                     }
-                    let colour = if blocked {
-                        palette.secondary
+                    forward_row_contents(app, ui, rect, chat, &title, palette.text, 42.0);
+                    let state = if selected {
+                        CheckState::Checked
                     } else {
-                        palette.text
+                        CheckState::Unchecked
                     };
-                    forward_row_contents(app, ui, rect, chat, &title, colour, 42.0);
-                    check_circle(ui, &palette, check.center(), selected, blocked);
+                    check_circle(ui, &palette, check.center(), state, false);
                 }
-                let response = if blocked {
-                    response
-                } else {
-                    response.on_hover_cursor(egui::CursorIcon::PointingHand)
-                };
-                if (response.clicked() || checkbox.clicked()) && !blocked {
+                let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                if response.clicked() || checkbox.clicked() {
                     app.actions
                         .push(Action::ToggleForwardRecipient(chat.id.clone()));
                 }
             }
-        });
+        })
+    };
     #[cfg(any(test, feature = "demo"))]
     ui.ctx().data_mut(|data| {
         data.insert_temp(egui::Id::new(("forward-layout", "list")), list.inner_rect)
     });
     #[cfg(not(any(test, feature = "demo")))]
     let _ = list;
-    if chats.is_empty() {
-        ui.add_space(crate::theme::SPACE_XL);
-        ui.vertical_centered(|ui| {
-            theme::text(
-                ui,
-                crate::i18n::gettext(app.locale, "No writable chats found"),
-                theme::regular(theme::TEXT_BODY),
-                palette.secondary,
-            );
-        });
+}
+
+enum CategoryBadge {
+    Color(egui::Color32),
+    Icon(Icon),
+}
+
+struct ForwardCategoryRow {
+    category: ForwardCategory,
+    name: String,
+    badge: CategoryBadge,
+    total: usize,
+    picked: usize,
+}
+
+#[cfg(any(test, feature = "demo"))]
+fn forward_category_key(category: &ForwardCategory) -> String {
+    match category {
+        ForwardCategory::Custom(id) => format!("custom:{id}"),
+        ForwardCategory::Favorites => "favorites".to_owned(),
+        ForwardCategory::Groups => "groups".to_owned(),
     }
+}
+
+fn forward_categories(app: &mut App, ui: &mut egui::Ui, footer_rect: Rect, show_heading: bool) {
+    let palette = app.palette;
+    let needle = crate::util::search_key(app.forward_search.trim());
+    let mut candidates = Vec::with_capacity(app.labels.len() + 2);
+    for label in &app.labels {
+        candidates.push((
+            ForwardCategory::Custom(label.id.clone()),
+            label.name.clone(),
+            CategoryBadge::Color(super::labels::color_of(&palette, &label.color_hex)),
+        ));
+    }
+    candidates.push((
+        ForwardCategory::Favorites,
+        ChatFilter::Favorites.label(app.locale).into_owned(),
+        CategoryBadge::Icon(Icon::Heart),
+    ));
+    candidates.push((
+        ForwardCategory::Groups,
+        ChatFilter::Groups.label(app.locale).into_owned(),
+        CategoryBadge::Icon(Icon::Users),
+    ));
+
+    let rows: Vec<ForwardCategoryRow> = candidates
+        .into_iter()
+        .filter(|(_, name, _)| needle.is_empty() || crate::util::search_key(name).contains(&needle))
+        .map(|(category, name, badge)| {
+            let members = app.forward_category_chats(&category);
+            let total = members.len();
+            let picked = members
+                .iter()
+                .filter(|id| app.forward_recipients.contains(id))
+                .count();
+            ForwardCategoryRow {
+                category,
+                name,
+                badge,
+                total,
+                picked,
+            }
+        })
+        .collect();
+
+    if show_heading && !rows.is_empty() {
+        theme::text(
+            ui,
+            crate::i18n::gettext(app.locale, "Categories").as_ref(),
+            theme::semibold(theme::TEXT_CAPTION),
+            palette.dim,
+        );
+    }
+
+    let row_height = FORWARD_ROW + FORWARD_ROW_GAP;
+    let max_height = (footer_rect.top() - ui.cursor().top() - 4.0).max(1.0);
+    let scroll = egui::ScrollArea::vertical()
+        .id_salt("forward-categories")
+        .max_height(max_height)
+        .min_scrolled_height(0.0)
+        .auto_shrink([false, false]);
+    let list = if rows.is_empty() {
+        scroll.show(ui, |ui| {
+            ui.add_space(crate::theme::SPACE_XL);
+            ui.vertical_centered(|ui| {
+                theme::text(
+                    ui,
+                    crate::i18n::gettext(app.locale, "No categories found"),
+                    theme::regular(theme::TEXT_BODY),
+                    palette.secondary,
+                );
+            });
+        })
+    } else {
+        scroll.show_rows(ui, row_height, rows.len(), |ui, range| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for row in &rows[range] {
+                let (slot, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), row_height), Sense::hover());
+                let rect = egui::Rect::from_min_size(slot.min, vec2(slot.width(), FORWARD_ROW));
+                let salt = match &row.category {
+                    ForwardCategory::Custom(id) => ("forward-category-row", id.as_str()),
+                    ForwardCategory::Favorites => ("forward-category-row", "__favorites"),
+                    ForwardCategory::Groups => ("forward-category-row", "__groups"),
+                };
+                let response = ui.interact(rect, ui.id().with(salt), Sense::click());
+                theme::reveal_focus(&response);
+                let disabled = row.total == 0;
+                let state = if row.total > 0 && row.picked == row.total {
+                    CheckState::Checked
+                } else if row.picked > 0 {
+                    CheckState::Partial
+                } else {
+                    CheckState::Unchecked
+                };
+                let all_selected = state == CheckState::Checked;
+                response.widget_info(|| {
+                    egui::WidgetInfo::selected(
+                        egui::WidgetType::SelectableLabel,
+                        !disabled,
+                        all_selected,
+                        &row.name,
+                    )
+                });
+                #[cfg(any(test, feature = "demo"))]
+                ui.ctx().data_mut(|data| {
+                    data.insert_temp(
+                        egui::Id::new(("forward-category", forward_category_key(&row.category))),
+                        rect,
+                    )
+                });
+                let check = egui::Rect::from_center_size(
+                    pos2(rect.right() - 18.0, rect.center().y),
+                    egui::Vec2::splat(28.0),
+                );
+                let check_salt = match &row.category {
+                    ForwardCategory::Custom(id) => ("forward-category-check", id.as_str()),
+                    ForwardCategory::Favorites => ("forward-category-check", "__favorites"),
+                    ForwardCategory::Groups => ("forward-category-check", "__groups"),
+                };
+                let checkbox = ui.interact(check, ui.id().with(check_salt), Sense::click());
+                checkbox.widget_info(|| {
+                    egui::WidgetInfo::selected(
+                        egui::WidgetType::Checkbox,
+                        !disabled,
+                        all_selected,
+                        &row.name,
+                    )
+                });
+                if ui.is_rect_visible(rect) {
+                    match state {
+                        CheckState::Checked => {
+                            ui.painter().rect_filled(
+                                rect,
+                                egui::CornerRadius::same(theme::RADIUS),
+                                palette.accent.gamma_multiply(0.14),
+                            );
+                        }
+                        CheckState::Partial => {
+                            ui.painter().rect_filled(
+                                rect,
+                                egui::CornerRadius::same(theme::RADIUS),
+                                palette.accent.gamma_multiply(0.08),
+                            );
+                        }
+                        CheckState::Unchecked => {
+                            if (response.hovered() || checkbox.hovered()) && !disabled {
+                                ui.painter().rect_filled(
+                                    rect,
+                                    egui::CornerRadius::same(theme::RADIUS),
+                                    palette.surface_hover,
+                                );
+                            }
+                        }
+                    }
+                    let side = 42.0;
+                    let badge_center = pos2(rect.left() + 10.0 + side / 2.0, rect.center().y);
+                    match row.badge {
+                        CategoryBadge::Color(color) => {
+                            ui.painter().circle_filled(
+                                badge_center,
+                                side / 2.0,
+                                color.gamma_multiply(if disabled { 0.10 } else { 0.18 }),
+                            );
+                            ui.painter().circle_filled(
+                                badge_center,
+                                7.0,
+                                if disabled {
+                                    color.gamma_multiply(0.45)
+                                } else {
+                                    color
+                                },
+                            );
+                        }
+                        CategoryBadge::Icon(icon) => {
+                            let fill = if disabled {
+                                palette.surface
+                            } else {
+                                palette.accent.gamma_multiply(0.14)
+                            };
+                            let tint = if disabled {
+                                palette.dim
+                            } else {
+                                palette.accent
+                            };
+                            ui.painter().circle_filled(badge_center, side / 2.0, fill);
+                            let icon_rect = egui::Rect::from_center_size(
+                                badge_center,
+                                egui::Vec2::splat(18.0),
+                            );
+                            icon.image(tint, 18.0).paint_at(ui, icon_rect);
+                        }
+                    }
+                    let left = rect.left() + 10.0 + side + 12.0;
+                    let text_color = if disabled {
+                        palette.secondary
+                    } else {
+                        palette.text
+                    };
+                    let sub_color = if disabled {
+                        palette.dim
+                    } else {
+                        palette.secondary
+                    };
+                    let base = crate::i18n::ngettext(
+                        app.locale,
+                        "{count} writable chat",
+                        "{count} writable chats",
+                        row.total as u32,
+                    )
+                    .replace("{count}", &row.total.to_string());
+                    let subtitle = if row.picked > 0 {
+                        let picked_text = crate::i18n::gettext(app.locale, "{count} selected")
+                            .replace("{count}", &row.picked.to_string());
+                        format!("{base} · {picked_text}")
+                    } else {
+                        base
+                    };
+                    let max_text = (rect.right() - 44.0 - left).max(0.0);
+                    let title_line = super::widgets::line(
+                        ui,
+                        &row.name,
+                        theme::medium(theme::TEXT_BODY),
+                        text_color,
+                        max_text,
+                        1,
+                    );
+                    let sub_line = super::widgets::line(
+                        ui,
+                        &subtitle,
+                        theme::regular(theme::TEXT_CAPTION),
+                        sub_color,
+                        max_text,
+                        1,
+                    );
+                    let height = title_line.size().y + 1.0 + sub_line.size().y;
+                    let top = rect.center().y - height / 2.0;
+                    title_line.paint(ui, pos2(left, top), text_color);
+                    sub_line.paint(ui, pos2(left, top + title_line.size().y + 1.0), sub_color);
+                    check_circle(ui, &palette, check.center(), state, disabled);
+                }
+                let response = if disabled {
+                    response
+                } else {
+                    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+                };
+                if (response.clicked() || checkbox.clicked()) && !disabled {
+                    app.actions
+                        .push(Action::ToggleForwardCategory(row.category.clone()));
+                }
+            }
+        })
+    };
+    #[cfg(any(test, feature = "demo"))]
+    ui.ctx().data_mut(|data| {
+        data.insert_temp(egui::Id::new(("forward-layout", "list")), list.inner_rect)
+    });
+    #[cfg(not(any(test, feature = "demo")))]
+    let _ = list;
 }
 
 fn forward_footer(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
+    ui.spacing_mut().item_spacing.y = 4.0;
     if app.forward_reviewing {
         ui.horizontal(|ui| {
             if theme::pill_button(
@@ -956,34 +1346,17 @@ fn forward_footer(app: &mut App, ui: &mut egui::Ui) {
             app.actions.push(action);
         }
     });
-    // This UI lays out bottom-up: the note sits above the action row.
-    let full = app.forward_limit > 1 && app.forward_recipients.len() >= app.forward_limit;
-    let limit = if app.forward_limit == 1 {
-        Some(
-            crate::i18n::gettext(
-                app.locale,
-                "Messages forwarded many times can be sent to one chat at a time",
-            )
-            .into_owned(),
+    // This UI lays out bottom-up: the pacing note sits above the action row.
+    if count > crate::model::FORWARD_PACING_THRESHOLD {
+        let note = crate::i18n::gettext(
+            app.locale,
+            "{count} chats: sent sequentially with short pauses to avoid rate limits.",
         )
-    } else if full {
-        Some(
-            crate::i18n::ngettext(
-                app.locale,
-                "You can forward to up to {count} chat",
-                "You can forward to up to {count} chats",
-                app.forward_limit as u32,
-            )
-            .replace("{count}", &app.forward_limit.to_string()),
-        )
-    } else {
-        None
-    };
-    if let Some(limit) = limit {
+        .replace("{count}", &count.to_string());
         ui.add(
             egui::Label::new(
-                egui::RichText::new(limit)
-                    .font(theme::regular(theme::TEXT_CONTROL))
+                egui::RichText::new(note)
+                    .font(theme::regular(theme::TEXT_CAPTION))
                     .color(palette.secondary),
             )
             .wrap(),
@@ -1045,30 +1418,49 @@ fn forward_row_contents(
     }
 }
 
-/// A round check: an outline to tick, filled with a check once ticked.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CheckState {
+    Unchecked,
+    Partial,
+    Checked,
+}
+
+/// A round check: an outline to tick, a tinted dash when partially chosen, or
+/// filled with a check once fully chosen.
 fn check_circle(
     ui: &egui::Ui,
     palette: &crate::theme::Palette,
     center: egui::Pos2,
-    checked: bool,
+    state: CheckState,
     blocked: bool,
 ) {
     let radius = 11.0;
-    if checked {
-        ui.painter()
-            .circle_filled(center, radius, palette.accent_fill);
-        let icon = egui::Rect::from_center_size(center, egui::Vec2::splat(14.0));
-        Icon::Check
-            .image(palette.on_accent, 14.0)
-            .paint_at(ui, icon);
-    } else {
-        let colour = if blocked {
-            palette.outline
-        } else {
-            palette.dim
-        };
-        ui.painter()
-            .circle_stroke(center, radius - 0.75, Stroke::new(1.5, colour));
+    match state {
+        CheckState::Checked => {
+            ui.painter()
+                .circle_filled(center, radius, palette.accent_fill);
+            let icon = egui::Rect::from_center_size(center, egui::Vec2::splat(14.0));
+            Icon::Check
+                .image(palette.on_accent, 14.0)
+                .paint_at(ui, icon);
+        }
+        CheckState::Partial => {
+            ui.painter()
+                .circle_filled(center, radius, palette.accent.gamma_multiply(0.20));
+            ui.painter()
+                .circle_stroke(center, radius - 0.75, Stroke::new(1.5, palette.accent));
+            let icon = egui::Rect::from_center_size(center, egui::Vec2::splat(14.0));
+            Icon::Minus.image(palette.accent, 14.0).paint_at(ui, icon);
+        }
+        CheckState::Unchecked => {
+            let colour = if blocked {
+                palette.outline
+            } else {
+                palette.dim
+            };
+            ui.painter()
+                .circle_stroke(center, radius - 0.75, Stroke::new(1.5, colour));
+        }
     }
 }
 
@@ -2525,6 +2917,202 @@ mod tests {
 
         chat.kind = ChatKind::Broadcast;
         assert!(!super::forwardable(&chat));
+    }
+
+    fn draw_forward(
+        app: &mut crate::app::App,
+        ctx: &egui::Context,
+        size: egui::Vec2,
+        events: Vec<egui::Event>,
+    ) {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                super::show(app, ui.ctx());
+            },
+        );
+        output.textures_delta.clear();
+    }
+
+    fn click_at(app: &mut crate::app::App, ctx: &egui::Context, size: egui::Vec2, pos: egui::Pos2) {
+        draw_forward(
+            app,
+            ctx,
+            size,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        draw_forward(
+            app,
+            ctx,
+            size,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+    }
+
+    #[test]
+    fn forward_categories_tab_lists_and_toggles_and_chats_tab_never_blocks_over_five() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, _events) = crate::app::App::headless(
+            crate::paths::AppDirs::under(directory.path()),
+            crate::settings::Settings::default(),
+        );
+        app.labels = vec![crate::model::Label {
+            id: "vip".into(),
+            name: "VIP".into(),
+            color_hex: "#3b82f6".into(),
+            created_at: 1,
+        }];
+        for index in 0..7 {
+            let mut chat = Chat::new(format!("c{index}@s.whatsapp.net"), format!("Chat {index}"));
+            chat.labels = vec!["vip".into()];
+            chat.last_activity = 100 - i64::from(index);
+            app.chats.push(chat);
+        }
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        app.dialog = Some(crate::model::Dialog::Forward {
+            chat: "source@s.whatsapp.net".into(),
+            messages: vec!["m1".into()],
+        });
+
+        let size = egui::vec2(720.0, 760.0);
+        for _ in 0..2 {
+            draw_forward(&mut app, &ctx, size, Vec::new());
+        }
+
+        // Select 6 chats directly on Chats tab without blocking the 6th or 7th.
+        for index in 0..6 {
+            let id = format!("c{index}@s.whatsapp.net");
+            let rect = ctx
+                .data(|data| data.get_temp::<egui::Rect>(egui::Id::new(("forward-recipient", &id))))
+                .expect("recipient row drawn");
+            click_at(&mut app, &ctx, size, rect.center());
+            let actions = std::mem::take(&mut app.actions);
+            assert!(
+                actions.contains(&crate::model::Action::ToggleForwardRecipient(id.clone())),
+                "row {index} must remain selectable above 5"
+            );
+            for action in actions {
+                app.apply(action, &ctx);
+            }
+            draw_forward(&mut app, &ctx, size, Vec::new());
+        }
+        assert_eq!(app.forward_recipients.len(), 6);
+
+        // Switch to Categories tab by clicking the segmented button.
+        let cat_tab = ctx
+            .data(|data| data.get_temp::<egui::Rect>(egui::Id::new(("forward-tab", "categories"))))
+            .expect("categories tab rect");
+        click_at(&mut app, &ctx, size, cat_tab.center());
+        assert_eq!(app.forward_tab, crate::model::ForwardTab::Categories);
+        for _ in 0..2 {
+            draw_forward(&mut app, &ctx, size, Vec::new());
+        }
+
+        for key in ["custom:vip", "favorites", "groups"] {
+            assert!(
+                ctx.data(|data| {
+                    data.get_temp::<egui::Rect>(egui::Id::new(("forward-category", key)))
+                })
+                .is_some(),
+                "category row {key} should be rendered"
+            );
+        }
+
+        let vip_rect = ctx
+            .data(|data| {
+                data.get_temp::<egui::Rect>(egui::Id::new(("forward-category", "custom:vip")))
+            })
+            .unwrap();
+        click_at(&mut app, &ctx, size, vip_rect.center());
+        let expected = crate::model::Action::ToggleForwardCategory(
+            crate::model::ForwardCategory::Custom("vip".into()),
+        );
+        assert!(app.actions.contains(&expected));
+    }
+
+    #[test]
+    fn forward_dialog_fits_360x240_with_over_five_recipients_on_both_tabs() {
+        for tab in [
+            crate::model::ForwardTab::Chats,
+            crate::model::ForwardTab::Categories,
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let (mut app, _events) = crate::app::App::headless(
+                crate::paths::AppDirs::under(directory.path()),
+                crate::settings::Settings::default(),
+            );
+            app.locale = crate::i18n::Locale::PortugueseBrazil;
+            app.labels = vec![crate::model::Label {
+                id: "vip".into(),
+                name: "VIP".into(),
+                color_hex: "#22c55e".into(),
+                created_at: 1,
+            }];
+            for index in 0..7 {
+                let mut chat =
+                    Chat::new(format!("c{index}@s.whatsapp.net"), format!("Chat {index}"));
+                chat.labels = vec!["vip".into()];
+                chat.favorite = true;
+                chat.last_activity = 100 - i64::from(index);
+                app.chats.push(chat);
+                app.forward_recipients.push(chat.id);
+            }
+            app.forward_tab = tab;
+            app.dialog = Some(crate::model::Dialog::Forward {
+                chat: "source@s.whatsapp.net".into(),
+                messages: vec!["m1".into()],
+            });
+
+            let ctx = egui::Context::default();
+            app.attach(&ctx);
+            let size = egui::vec2(360.0, 240.0);
+            for _ in 0..3 {
+                draw_forward(&mut app, &ctx, size, Vec::new());
+            }
+            let viewport = ctx.content_rect();
+            for part in ["modal", "footer", "list", "close"] {
+                let rect = ctx
+                    .data(|data| {
+                        data.get_temp::<egui::Rect>(egui::Id::new(("forward-layout", part)))
+                    })
+                    .expect(part);
+                assert!(
+                    rect.is_positive() && viewport.expand(1.0).contains_rect(rect),
+                    "{tab:?} {part}: {rect:?} outside {viewport:?}"
+                );
+            }
+            let list = ctx
+                .data(|data| data.get_temp::<egui::Rect>(egui::Id::new(("forward-layout", "list"))))
+                .unwrap();
+            let footer = ctx
+                .data(|data| {
+                    data.get_temp::<egui::Rect>(egui::Id::new(("forward-layout", "footer")))
+                })
+                .unwrap();
+            assert!(
+                list.bottom() <= footer.top() + 1.0,
+                "{tab:?}: list overlaps footer ({list:?} vs {footer:?})"
+            );
+            assert!(list.height() >= 16.0, "{tab:?}: list collapsed ({list:?})");
+        }
     }
 }
 

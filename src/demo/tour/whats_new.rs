@@ -217,13 +217,15 @@ pub(super) fn script() -> Vec<Cue> {
     // Favorites and label chips, and a chat's menu.
     add(47.4, Move(Label("Favorites")));
     add(47.8, Click(left));
+    add(48.4, Wheel(-320.0));
     add(49.0, Move(Label("Work")));
     add(49.4, Click(left));
+    add(50.0, Wheel(320.0));
     add(50.6, Move(Label("All")));
     add(51.0, Click(left));
     add(51.6, Move(Label("Bianca Rossi")));
     add(52.0, Click(right));
-    add(52.8, Move(Label("Labels")));
+    add(52.8, Move(Label("Categories")));
     add(55.0, esc("Esc · Close the menu"));
 
     // Record a voice message, then pick a playback speed.

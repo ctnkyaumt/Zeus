@@ -255,15 +255,7 @@ impl ListFilter {
         if let Some(label) = label {
             return Some(format!("{}{label}", Self::LABEL));
         }
-        let key = match chip {
-            ChatFilter::All => return None,
-            ChatFilter::Unread => "unread",
-            ChatFilter::Private => "private",
-            ChatFilter::Favorites => "favorites",
-            ChatFilter::Groups => "groups",
-            ChatFilter::Channels => "channels",
-        };
-        Some(key.to_owned())
+        chip.key().map(str::to_owned)
     }
 
     /// Reads a stored filter. Anything unknown, as a later version may
@@ -293,6 +285,18 @@ impl ChatFilter {
         Self::Groups,
         Self::Channels,
     ];
+
+    /// The stored settings key for this filter, or `None` for [`Self::All`].
+    pub fn key(self) -> Option<&'static str> {
+        match self {
+            Self::All => None,
+            Self::Unread => Some("unread"),
+            Self::Private => Some("private"),
+            Self::Favorites => Some("favorites"),
+            Self::Groups => Some("groups"),
+            Self::Channels => Some("channels"),
+        }
+    }
 
     pub fn label(self, locale: crate::i18n::Locale) -> std::borrow::Cow<'static, str> {
         use crate::i18n::gettext;
@@ -2963,17 +2967,27 @@ pub enum Scroll {
     Bottom,
 }
 
-/// How many chats a message may be forwarded to at once, as on WhatsApp.
-pub const FORWARD_LIMIT: usize = 5;
+/// Above this recipient count, forwarding adds short random pauses between
+/// recipients and informs the user.
+pub const FORWARD_PACING_THRESHOLD: usize = 5;
 
-/// The forwarding limit for messages: one chat when any of them was
-/// forwarded many times, [`FORWARD_LIMIT`] otherwise.
-pub fn forward_limit(frequently_forwarded: bool) -> usize {
-    if frequently_forwarded {
-        1
-    } else {
-        FORWARD_LIMIT
-    }
+/// Which list the Forward dialog shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ForwardTab {
+    #[default]
+    Chats,
+    Categories,
+}
+
+/// A category that can be bulk-selected in the Forward dialog.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ForwardCategory {
+    /// One of the account's custom categories (stored in `local_labels`), by id.
+    Custom(String),
+    /// Built-in Favorites.
+    Favorites,
+    /// Built-in Groups.
+    Groups,
 }
 
 /// How long a pinned message stays pinned: the three choices WhatsApp's
@@ -3323,9 +3337,12 @@ pub enum Action {
     CancelReply,
     /// Starts selecting messages in the open chat with none picked yet.
     StartSelection,
-    /// Adds a chat to the forwarding dialog's recipients or removes it,
-    /// within the forwarding limit. Nothing is sent.
+    /// Adds a chat to the forwarding dialog's recipients or removes it. Nothing
+    /// is sent.
     ToggleForwardRecipient(ChatId),
+    /// Selects or deselects every writable, unlocked chat in a category inside
+    /// the forwarding dialog. Nothing is sent.
+    ToggleForwardCategory(ForwardCategory),
     /// Shows the chosen recipients for confirmation (two or more).
     ReviewForward,
     /// Returns from the confirmation to the recipient list, keeping it.
@@ -3618,6 +3635,8 @@ pub enum Action {
     },
     /// Deletes a label and takes it off every chat.
     DeleteLabel(String),
+    /// Hides or unhides a built-in filter or custom category in the active account.
+    ToggleCategoryVisibility(String),
     /// Shows or leaves the archived chats.
     ShowArchived(bool),
     /// Shows or hides the starred messages in the left panel.
@@ -4463,12 +4482,14 @@ mod tests {
     fn list_filters_survive_their_stored_form() {
         for chip in ChatFilter::EVERY {
             let key = ListFilter::key(chip, None);
+            assert_eq!(key.as_deref(), chip.key());
             let read = key.as_deref().and_then(ListFilter::parse);
             match chip {
                 ChatFilter::All => assert_eq!(read, None),
                 _ => assert_eq!(read, Some(ListFilter::Chip(chip))),
             }
         }
+        assert_eq!(ChatFilter::All.key(), None);
         let key = ListFilter::key(ChatFilter::All, Some("label-7")).unwrap();
         assert_eq!(
             ListFilter::parse(&key),

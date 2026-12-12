@@ -841,13 +841,18 @@ const MENU_FRAME_EXTRA: f32 = 2.0 * (6.0 + 1.0);
 /// The room a submenu leaves between itself and the window's edges.
 const SUBMENU_WINDOW_GAP: f32 = 8.0;
 
-/// The width of a submenu's rows: as wide as the widest of `items`, but
-/// never wider than the window, where a long label (a custom sound's file
-/// name) ends in an ellipsis instead of running off screen.
-fn submenu_width(ui: &Ui, items: &[&str]) -> f32 {
+/// Extra right-side width reserved in a submenu that contains
+/// [`menu_toggle_row`] switches (12 px gap + 32 px pill switch).
+pub const MENU_TOGGLE_TRAIL: f32 = 44.0;
+
+/// The width of a submenu's rows: as wide as the widest of `items` plus any
+/// `trail` reserved on the right, but never wider than the window, where a
+/// long label (a custom sound's file name) ends in an ellipsis instead of
+/// running off screen.
+fn submenu_width(ui: &Ui, items: &[&str], trail: f32) -> f32 {
     // `menu_width` counts `menu_frame`'s margin and stroke, and the submenu
     // brings its own frame around the rows.
-    let fit = menu_width(ui, items, true) - MENU_FRAME_EXTRA;
+    let fit = menu_width(ui, items, true) - MENU_FRAME_EXTRA + trail;
     let room = ui.ctx().content_rect().width() - MENU_FRAME_EXTRA - 2.0 * SUBMENU_WINDOW_GAP;
     fit.min(room.max(0.0))
 }
@@ -864,7 +869,24 @@ pub fn submenu<R>(
     items: &[&str],
     add_contents: impl FnOnce(&mut Ui) -> R,
 ) -> Option<egui::InnerResponse<R>> {
-    submenu_with(ui, palette, Some(icon), true, label, items, add_contents)
+    let width = submenu_width(ui, items, 0.0);
+    submenu_with(ui, palette, Some(icon), true, label, width, add_contents)
+}
+
+/// [`submenu`] with `trail` points of extra width reserved after each item's
+/// label, such as [`MENU_TOGGLE_TRAIL`] for rows built with
+/// [`menu_toggle_row`].
+pub fn submenu_trail<R>(
+    ui: &mut Ui,
+    palette: &Palette,
+    icon: Icon,
+    label: &str,
+    items: &[&str],
+    trail: f32,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> Option<egui::InnerResponse<R>> {
+    let width = submenu_width(ui, items, trail);
+    submenu_with(ui, palette, Some(icon), true, label, width, add_contents)
 }
 
 /// [`submenu`] without an icon whose text still lines up with the entries
@@ -876,7 +898,8 @@ pub fn submenu_inset<R>(
     items: &[&str],
     add_contents: impl FnOnce(&mut Ui) -> R,
 ) -> Option<egui::InnerResponse<R>> {
-    submenu_with(ui, palette, None, true, label, items, add_contents)
+    let width = submenu_width(ui, items, 0.0);
+    submenu_with(ui, palette, None, true, label, width, add_contents)
 }
 
 /// [`submenu`] with no icon and no room kept for one.
@@ -887,7 +910,8 @@ pub fn submenu_plain<R>(
     items: &[&str],
     add_contents: impl FnOnce(&mut Ui) -> R,
 ) -> Option<egui::InnerResponse<R>> {
-    submenu_with(ui, palette, None, false, label, items, add_contents)
+    let width = submenu_width(ui, items, 0.0);
+    submenu_with(ui, palette, None, false, label, width, add_contents)
 }
 
 fn submenu_with<R>(
@@ -896,7 +920,7 @@ fn submenu_with<R>(
     icon: Option<Icon>,
     inset: bool,
     label: &str,
-    items: &[&str],
+    submenu_width: f32,
     add_contents: impl FnOnce(&mut Ui) -> R,
 ) -> Option<egui::InnerResponse<R>> {
     let width = ui.available_width();
@@ -956,9 +980,8 @@ fn submenu_with<R>(
             palette.text,
         );
     }
-    let width = submenu_width(ui, items);
     frosted_submenu(ui, palette, &response, |ui| {
-        ui.set_width(width);
+        ui.set_width(submenu_width);
         add_contents(ui)
     })
 }
@@ -1169,6 +1192,110 @@ fn menu_row(
     if enabled {
         response.on_hover_cursor(egui::CursorIcon::PointingHand);
     }
+    clicked
+}
+
+/// A 28-point menu row with an optional 8-point coloured dot, truncated label,
+/// and compact right-aligned pill toggle switch. Clicking anywhere on the row
+/// returns `true` without closing the menu, so multiple toggles can be flipped
+/// in one visit.
+pub fn menu_toggle_row(
+    ui: &mut Ui,
+    palette: &Palette,
+    dot: Option<Color32>,
+    label: &str,
+    on: bool,
+) -> bool {
+    let width = ui.available_width();
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 28.0), Sense::click());
+    theme::reveal_focus(&response);
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), on, label)
+    });
+    let lit = theme::animate(
+        ui.ctx(),
+        response.id.with("menu-hover"),
+        response.hovered() || response.has_focus(),
+        theme::MOTION_QUICK,
+    );
+    let toggle = theme::animate(
+        ui.ctx(),
+        response.id.with("toggle"),
+        on,
+        theme::MOTION_QUICK,
+    );
+    if ui.is_rect_visible(rect) {
+        if lit > 0.0 {
+            ui.painter().rect_filled(
+                rect,
+                CornerRadius::same(theme::RADIUS),
+                palette.surface_hover.gamma_multiply(lit),
+            );
+        }
+        if let Some(dot) = dot {
+            ui.painter()
+                .circle_filled(pos2(rect.left() + 18.0, rect.center().y), 4.0, dot);
+        }
+        let switch_size = vec2(32.0, 18.0);
+        let switch_rect = Rect::from_center_size(
+            pos2(rect.right() - 10.0 - switch_size.x / 2.0, rect.center().y),
+            switch_size,
+        );
+        let switch_radius = switch_rect.height() / 2.0;
+        let fill = egui::lerp(
+            egui::Rgba::from(palette.surface_active)..=egui::Rgba::from(palette.accent_fill),
+            toggle,
+        );
+        ui.painter()
+            .rect_filled(switch_rect, switch_radius, Color32::from(fill));
+        if toggle < 1.0 {
+            ui.painter().rect_stroke(
+                switch_rect,
+                switch_radius,
+                Stroke::new(1.5, palette.secondary.gamma_multiply(1.0 - toggle)),
+                egui::StrokeKind::Inside,
+            );
+        }
+        let knob_center = pos2(
+            egui::lerp(switch_rect.left() + 9.0..=switch_rect.right() - 9.0, toggle),
+            switch_rect.center().y,
+        );
+        let knob_color = egui::lerp(
+            egui::Rgba::from(palette.secondary)..=egui::Rgba::from(switch_knob(palette)),
+            toggle,
+        );
+        ui.painter().circle_filled(
+            knob_center,
+            egui::lerp(5.0..=6.5, toggle),
+            Color32::from(knob_color),
+        );
+        if toggle > 0.5 {
+            let check = Rect::from_center_size(knob_center, Vec2::splat(10.0));
+            Icon::Check
+                .image(palette.accent.gamma_multiply((toggle - 0.5) * 2.0), 10.0)
+                .paint_at(ui, check);
+        }
+        let x = rect.left() + 36.0;
+        let mut job = egui::text::LayoutJob::simple_singleline(
+            label.to_string(),
+            theme::regular(theme::TEXT_BODY),
+            palette.text,
+        );
+        job.wrap = egui::text::TextWrapping {
+            max_width: (switch_rect.left() - 12.0 - x).max(0.0),
+            max_rows: 1,
+            break_anywhere: true,
+            overflow_character: Some('\u{2026}'),
+        };
+        let galley = crate::bidi::layout_job(ui, job);
+        ui.painter().galley(
+            pos2(x, rect.center().y - galley.size().y / 2.0),
+            galley,
+            palette.text,
+        );
+    }
+    let clicked = response.clicked();
+    let _ = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     clicked
 }
 
@@ -2212,21 +2339,29 @@ fn wheel_sideways<R>(ctx: &egui::Context, output: &egui::scroll_area::ScrollArea
     {
         return;
     }
-    let delta = ctx.input(|input| input.smooth_scroll_delta.x + input.smooth_scroll_delta.y);
+    let room = (output.content_size.x - output.inner_rect.width()).max(0.0);
+    if room <= 0.5 {
+        return;
+    }
+    let delta = ctx.input(|input| {
+        let scroll = input.smooth_scroll_delta;
+        if scroll.x.abs() >= scroll.y.abs() {
+            scroll.x
+        } else {
+            scroll.y
+        }
+    });
     if delta == 0.0 {
         return;
     }
-    let room = (output.content_size.x - output.inner_rect.width()).max(0.0);
     let mut state = output.state;
     let offset = (state.offset.x - delta).clamp(0.0, room);
-    if (offset - state.offset.x).abs() < f32::EPSILON {
-        // At its end: the list below takes the rest, as egui's rows do.
-        return;
+    if (offset - state.offset.x).abs() >= f32::EPSILON {
+        state.offset.x = offset;
+        state.store(ctx, output.id);
+        ctx.request_repaint();
     }
-    state.offset.x = offset;
-    state.store(ctx, output.id);
     ctx.input_mut(|input| input.smooth_scroll_delta = Vec2::ZERO);
-    ctx.request_repaint();
 }
 
 /// A hairline in the palette's outline colour along the bottom `edge` of a
@@ -3974,6 +4109,154 @@ mod tests {
         assert!(off_outline > 0.0, "the off track is outlined");
         assert_eq!(on_outline, 0.0, "the on track is filled, not outlined");
         assert!(on_knob > off_knob, "the knob grows when on");
+    }
+
+    #[test]
+    fn menu_toggle_row_toggles_without_closing_the_menu() {
+        let palette = Palette::dark();
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut on = false;
+        let mut row_rect = Rect::NOTHING;
+        let mut popup_id = None;
+        let mut open_cmd = Some(egui::SetOpenCommand::Bool(true));
+        let mut frame = |events| {
+            let mut clicked = false;
+            let open_memory = open_cmd.take();
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 400.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let button = ui.button("Open");
+                    let popup = egui::Popup::menu(&button)
+                        .open_memory(open_memory)
+                        .at_position(pos2(20.0, 20.0))
+                        .width(200.0)
+                        .frame(menu_frame(&palette));
+                    popup_id = Some(popup.get_id());
+                    popup.show(|ui| {
+                        let before = ui.cursor().min;
+                        if menu_toggle_row(
+                            ui,
+                            &palette,
+                            Some(Color32::from_rgb(59, 130, 246)),
+                            "Work",
+                            on,
+                        ) {
+                            on = !on;
+                            clicked = true;
+                        }
+                        row_rect = Rect::from_min_size(before, vec2(ui.available_width(), 28.0));
+                    });
+                },
+            );
+            output.textures_delta.clear();
+            clicked
+        };
+        frame(Vec::new());
+        assert_ne!(row_rect, Rect::NOTHING);
+        assert!(egui::Popup::is_id_open(&ctx, popup_id.unwrap()));
+        let pos = row_rect.center();
+        frame(vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        let clicked = frame(vec![egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert!(clicked, "clicking the row reports true");
+        assert!(on, "the toggle state flipped");
+        assert!(
+            egui::Popup::is_id_open(&ctx, popup_id.unwrap()),
+            "menu_toggle_row must leave the menu open"
+        );
+    }
+
+    #[test]
+    fn submenu_trail_reserves_extra_width_for_toggle_switches() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let items = ["Unread", "Work"];
+        let mut plain = 0.0_f32;
+        let mut with_trail = 0.0_f32;
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 400.0))),
+                ..Default::default()
+            },
+            |ui| {
+                plain = submenu_width(ui, &items, 0.0);
+                with_trail = submenu_width(ui, &items, MENU_TOGGLE_TRAIL);
+            },
+        );
+        output.textures_delta.clear();
+        assert!((with_trail - plain - MENU_TOGGLE_TRAIL).abs() < 0.01);
+    }
+
+    #[test]
+    fn wheel_sideways_handles_diagonal_deltas_and_consumes_at_edge() {
+        let ctx = egui::Context::default();
+        let mut leftover = Vec2::ZERO;
+        let mut offset = 0.0_f32;
+        let mut frame = |events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(120.0, 120.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let row = chip_scroll_row(ui, "test-wheel-chips", |ui| {
+                        ui.horizontal(|ui| {
+                            ui.allocate_exact_size(vec2(320.0, 28.0), Sense::hover());
+                        });
+                    });
+                    offset = row.state.offset.x;
+                    leftover = ui.input(|input| input.smooth_scroll_delta);
+                },
+            );
+            output.textures_delta.clear();
+        };
+        let pointer = pos2(40.0, 14.0);
+        frame(vec![egui::Event::PointerMoved(pointer)]);
+        assert_eq!(offset, 0.0);
+
+        // At the left edge (offset == 0), scrolling further left still consumes delta.
+        frame(vec![
+            egui::Event::PointerMoved(pointer),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, 80.0),
+                modifiers: egui::Modifiers::NONE,
+                phase: egui::TouchPhase::Move,
+            },
+        ]);
+        assert_eq!(leftover, Vec2::ZERO);
+
+        // Equal opposite diagonal components (x = -30, y = 30) must not cancel out.
+        frame(vec![
+            egui::Event::PointerMoved(pointer),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(-30.0, 30.0),
+                modifiers: egui::Modifiers::NONE,
+                phase: egui::TouchPhase::Move,
+            },
+        ]);
+        frame(vec![egui::Event::PointerMoved(pointer)]);
+        assert!(offset > 1.0, "diagonal wheel scrolled right: offset={offset}");
+        assert_eq!(leftover, Vec2::ZERO);
     }
 
     #[test]

@@ -14,8 +14,9 @@ use crate::i18n::Locale;
 use crate::image_preview::PreviewState;
 use crate::model::{
     AccountId, Action, Chat, ChatFilter, ChatId, ChatMedia, Contact, Content, Delivery, Dialog,
-    Gif, GifError, InfoPanel, InfoView, Label, Media, MediaState, Message, Page, PickerTab, Scroll,
-    SidebarDisplayMode, StickerPack, StickerShelf, Toast, ToastKind,
+    ForwardCategory, ForwardTab, Gif, GifError, InfoPanel, InfoView, Label, Media, MediaState,
+    Message, Page, PickerTab, Scroll, SidebarDisplayMode, StickerPack, StickerShelf, Toast,
+    ToastKind,
 };
 use crate::nav::{History, Location};
 use crate::paths::AppDirs;
@@ -884,8 +885,8 @@ pub struct App {
     pub forward_recipients: Vec<ChatId>,
     /// Whether the forwarding dialog shows its recipients for confirmation.
     pub forward_reviewing: bool,
-    /// How many recipients the forwarding dialog's messages may have.
-    pub forward_limit: usize,
+    /// Active tab in the forwarding destination dialog.
+    pub forward_tab: ForwardTab,
     /// The group name being typed in the group info dialog.
     pub group_name_edit: Option<String>,
     /// The group description being edited in the info panel.
@@ -1792,7 +1793,7 @@ impl App {
             forward_search: String::new(),
             forward_recipients: Vec::new(),
             forward_reviewing: false,
-            forward_limit: crate::model::FORWARD_LIMIT,
+            forward_tab: ForwardTab::Chats,
             group_name_edit: None,
             group_description_edit: None,
             new_contact_to_phone: true,
@@ -2072,6 +2073,7 @@ impl App {
         self.bubbles.clear();
         self.forward_recipients.clear();
         self.forward_reviewing = false;
+        self.forward_tab = ForwardTab::Chats;
         // The locked folder and the picker show the previous account's chats
         // and stickers.
         if self.locked_folder {
@@ -3036,6 +3038,84 @@ impl App {
             .count()
     }
 
+    /// Returns the writable, unlocked chats belonging to `category`, ordered
+    /// deterministically with the most recently active chats first.
+    pub fn forward_category_chats(&self, category: &ForwardCategory) -> Vec<ChatId> {
+        let mut chats: Vec<&Chat> = self
+            .chats
+            .iter()
+            .filter(|chat| {
+                chat.can_send()
+                    && !chat.locked
+                    && match category {
+                        ForwardCategory::Custom(id) => self.chat_wears(chat, id),
+                        ForwardCategory::Favorites => chat.favorite,
+                        ForwardCategory::Groups => chat.is_group(),
+                    }
+            })
+            .collect();
+        chats.sort_by(|a, b| {
+            let by_activity = b.last_activity.cmp(&a.last_activity);
+            by_activity.then_with(|| a.id.cmp(&b.id))
+        });
+        chats.into_iter().map(|chat| chat.id.clone()).collect()
+    }
+
+    /// Whether the category identified by `key` (as
+    /// [`crate::model::ListFilter::key`] writes it) is hidden from the active
+    /// account's chip bar.
+    pub fn category_hidden(&self, key: &str) -> bool {
+        !key.is_empty()
+            && key != "all"
+            && self
+                .account()
+                .settings
+                .hidden_categories
+                .iter()
+                .any(|entry| entry == key)
+    }
+
+    /// Whether `filter` is hidden from the active account's chip bar.
+    /// [`ChatFilter::All`] can never be hidden.
+    pub fn is_filter_hidden(&self, filter: ChatFilter) -> bool {
+        filter.key().is_some_and(|key| self.category_hidden(key))
+    }
+
+    /// Whether custom category `id` is hidden from the active account's chip bar.
+    pub fn is_label_hidden(&self, id: &str) -> bool {
+        crate::model::ListFilter::key(ChatFilter::All, Some(id))
+            .is_some_and(|key| self.category_hidden(&key))
+    }
+
+    /// Hides or unhides a built-in filter or custom category (`key`), resetting
+    /// the active list filter back to All if the active category was hidden.
+    pub fn toggle_category_visibility(&mut self, key: String) {
+        if key.is_empty() || key == "all" {
+            return;
+        }
+        let hidden = &mut self.account_mut().settings.hidden_categories;
+        let now_hidden = if let Some(index) = hidden.iter().position(|entry| entry == &key) {
+            hidden.remove(index);
+            false
+        } else {
+            hidden.push(key.clone());
+            true
+        };
+        self.account_mut().mark_settings_dirty();
+        let active_matches = if let Some(label) = self.label_filter.as_deref() {
+            crate::model::ListFilter::key(ChatFilter::All, Some(label)).as_deref()
+                == Some(key.as_str())
+        } else {
+            self.chat_filter.key() == Some(key.as_str())
+        };
+        if now_hidden && active_matches {
+            self.chat_filter = ChatFilter::All;
+            self.label_filter = None;
+            self.unread_kept.clear();
+            self.remember_list_filter();
+        }
+    }
+
     /// Drops filters, edits and chat labels that point at labels which are
     /// gone, so a deleted label leaves the list before the chats reload.
     fn prune_labels(&mut self) {
@@ -3058,6 +3138,15 @@ impl App {
             .is_some_and(|(id, _)| !known.contains(id))
         {
             self.label_editing = None;
+        }
+        let before = self.account().settings.hidden_categories.len();
+        self.account_mut().settings.hidden_categories.retain(|entry| {
+            entry
+                .strip_prefix("label:")
+                .is_none_or(|id| known.iter().any(|existing| existing == id))
+        });
+        if self.account().settings.hidden_categories.len() != before {
+            self.account_mut().mark_settings_dirty();
         }
     }
 
@@ -3096,7 +3185,9 @@ impl App {
             .as_deref()
             .and_then(crate::model::ListFilter::parse)
         {
-            Some(crate::model::ListFilter::Label(label)) => Some(label),
+            Some(crate::model::ListFilter::Label(label)) if !self.is_label_hidden(&label) => {
+                Some(label)
+            }
             _ => None,
         }
     }
@@ -3108,7 +3199,7 @@ impl App {
             Some(label.id.as_str()) != except && label.name.to_lowercase() == name.to_lowercase()
         });
         taken.then(|| {
-            crate::i18n::gettext(self.locale, "A label named “{name}” already exists.")
+            crate::i18n::gettext(self.locale, "A category named “{name}” already exists.")
                 .replace("{name}", name)
         })
     }
@@ -4400,27 +4491,6 @@ impl App {
                     self.interactive_sending.insert((chat, message));
                 } else {
                     self.interactive_sending.remove(&(chat, message));
-                }
-            }
-            Event::ForwardLimit {
-                from_chat,
-                messages,
-                limit,
-            } => {
-                // The answer for the dialog on screen, not one asked earlier
-                // or by an account that is not on screen.
-                if live
-                    && self.dialog
-                        == Some(Dialog::Forward {
-                            chat: from_chat,
-                            messages,
-                        })
-                {
-                    self.forward_limit = limit;
-                    self.forward_recipients.truncate(limit);
-                    if self.forward_recipients.len() < 2 {
-                        self.forward_reviewing = false;
-                    }
                 }
             }
             Event::PollCreated { chat, error } => {
@@ -8685,18 +8755,38 @@ impl App {
             Action::ToggleForwardRecipient(id) => {
                 if !matches!(self.dialog, Some(Dialog::Forward { .. }))
                     || self.forward_reviewing
-                    || !self.chat(&id).is_some_and(Chat::can_send)
+                    || !self
+                        .chat(&id)
+                        .is_some_and(|chat| chat.can_send() && !chat.locked)
                 {
                     return;
                 }
-                if self.forward_recipients.contains(&id) {
-                    self.forward_recipients.retain(|recipient| recipient != &id);
-                } else if self.forward_limit == 1 {
-                    // A message that may go to one chat only: the new choice
-                    // replaces the old one, as a radio button would.
-                    self.forward_recipients = vec![id];
-                } else if self.forward_recipients.len() < self.forward_limit {
+                if let Some(pos) = self
+                    .forward_recipients
+                    .iter()
+                    .position(|recipient| recipient == &id)
+                {
+                    self.forward_recipients.remove(pos);
+                } else {
                     self.forward_recipients.push(id);
+                }
+            }
+            Action::ToggleForwardCategory(category) => {
+                if !matches!(self.dialog, Some(Dialog::Forward { .. })) || self.forward_reviewing {
+                    return;
+                }
+                let members = self.forward_category_chats(&category);
+                if members.is_empty() {
+                    return;
+                }
+                if members.iter().all(|id| self.forward_recipients.contains(id)) {
+                    self.forward_recipients.retain(|id| !members.contains(id));
+                } else {
+                    for id in members {
+                        if !self.forward_recipients.contains(&id) {
+                            self.forward_recipients.push(id);
+                        }
+                    }
                 }
             }
             Action::ReviewForward => {
@@ -8718,10 +8808,7 @@ impl App {
                     1 => true,
                     _ => self.forward_reviewing,
                 };
-                if !confirmed
-                    || messages.is_empty()
-                    || self.forward_recipients.len() > self.forward_limit
-                {
+                if !confirmed || messages.is_empty() {
                     return;
                 }
                 // Recheck the complete selection before dispatch. A destination may
@@ -8745,15 +8832,26 @@ impl App {
                     return;
                 }
                 let to_chats = std::mem::take(&mut self.forward_recipients);
+                let recipient_count = to_chats.len();
                 self.backend.send(Command::Forward {
                     from_chat: chat,
                     messages,
                     to_chats,
                 });
+                if recipient_count > crate::model::FORWARD_PACING_THRESHOLD {
+                    self.toast(
+                        crate::i18n::gettext(
+                            self.locale,
+                            "Forwarding to {count} chats with short pauses between recipients",
+                        )
+                        .replace("{count}", &recipient_count.to_string()),
+                    );
+                }
                 self.follow_sent_chat();
                 self.dialog = None;
                 self.forward_search.clear();
                 self.forward_reviewing = false;
+                self.forward_tab = ForwardTab::Chats;
                 self.selection = None;
             }
             Action::ForwardDropped {
@@ -9686,17 +9784,11 @@ impl App {
                 if matches!(&dialog, Dialog::SendLocation(_)) {
                     self.location_draft.clear();
                 }
-                if let Dialog::Forward { chat, messages } = &dialog {
+                if matches!(&dialog, Dialog::Forward { .. }) {
                     self.forward_search.clear();
                     self.forward_recipients.clear();
                     self.forward_reviewing = false;
-                    // Until the worker has read the messages' forwarding
-                    // scores; it refuses a batch over the real limit anyway.
-                    self.forward_limit = crate::model::FORWARD_LIMIT;
-                    self.backend.send(Command::ForwardLimit {
-                        from_chat: chat.clone(),
-                        messages: messages.clone(),
-                    });
+                    self.forward_tab = ForwardTab::Chats;
                 }
                 if dialog == Dialog::PairWithPhone {
                     self.pair_phone.clear();
@@ -9727,6 +9819,7 @@ impl App {
                 self.forward_search.clear();
                 self.forward_recipients.clear();
                 self.forward_reviewing = false;
+                self.forward_tab = ForwardTab::Chats;
                 self.contact_edit = None;
                 self.group_name_edit = None;
                 self.group_description_edit = None;
@@ -9882,7 +9975,7 @@ impl App {
                     self.toast_error(
                         crate::i18n::gettext(
                             self.locale,
-                            "You have {limit} labels, the most Zeus keeps.",
+                            "You have {limit} categories, the most Zeus keeps.",
                         )
                         .replace("{limit}", &crate::archive::LABEL_LIMIT.to_string()),
                     );
@@ -9919,6 +10012,7 @@ impl App {
                 self.backend.send(Command::DeleteLabel(id));
                 self.label_editing = None;
             }
+            Action::ToggleCategoryVisibility(key) => self.toggle_category_visibility(key),
             // Reading a chat must not pull its row out from under the pointer.
             // Only the filtered list sends this: search results and
             // notifications open chats without keeping them.
@@ -14677,12 +14771,9 @@ mod tests {
             app.chats.push(Chat::new(id.into(), id.into()));
         }
         let dialog = forward_dialog(&["m1", "m2"]);
+        app.forward_tab = ForwardTab::Categories;
         app.apply(Action::ShowDialog(dialog.clone()), &ctx);
-        assert!(
-            matches!(commands.try_recv(), Ok(Command::ForwardLimit { from_chat, messages })
-                if from_chat == "source" && messages == ["m1", "m2"]),
-            "opening the dialog asks for the limit"
-        );
+        assert_eq!(app.forward_tab, ForwardTab::Chats);
         app.apply(Action::ConfirmForward, &ctx);
         app.apply(Action::ToggleForwardRecipient("first".into()), &ctx);
         app.forward_search = "second".into();
@@ -14793,75 +14884,174 @@ mod tests {
     }
 
     #[test]
-    fn forwarding_takes_at_most_five_chats() {
+    fn forwarding_allows_more_than_five_recipients_and_toasts_pacing_notice() {
         let mut app = app();
         let (backend, mut commands) = Backend::recording();
         app.backend = backend;
         let ctx = egui::Context::default();
-        let ids: Vec<String> = (0..7).map(|index| format!("chat-{index}")).collect();
+        let ids: Vec<String> = (0..8).map(|index| format!("chat-{index}")).collect();
         for id in &ids {
             app.chats.push(Chat::new(id.clone(), id.clone()));
         }
+        let mut locked = Chat::new("locked".into(), "Locked".into());
+        locked.locked = true;
+        app.chats.push(locked);
+
+        // Five recipients (at threshold): allowed without a pacing toast.
         app.apply(Action::ShowDialog(forward_dialog(&["m"])), &ctx);
+        for id in &ids[..crate::model::FORWARD_PACING_THRESHOLD] {
+            app.apply(Action::ToggleForwardRecipient(id.clone()), &ctx);
+        }
+        app.apply(Action::ReviewForward, &ctx);
+        app.apply(Action::ConfirmForward, &ctx);
+        let sent = sent_forwards(&mut commands);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].2, ids[..crate::model::FORWARD_PACING_THRESHOLD]);
+        assert!(
+            !app.toasts
+                .iter()
+                .any(|toast| toast.message.contains("short pauses")),
+            "batches at or below the pacing threshold should not show a pacing toast"
+        );
+
+        // Eight recipients (over threshold): all 8 accepted, single batch, pacing toast shown.
+        app.forward_tab = ForwardTab::Categories;
+        app.apply(Action::ShowDialog(forward_dialog(&["m"])), &ctx);
+        assert_eq!(app.forward_tab, ForwardTab::Chats);
+        app.apply(Action::ToggleForwardRecipient("locked".into()), &ctx);
         for id in &ids {
             app.apply(Action::ToggleForwardRecipient(id.clone()), &ctx);
         }
-        assert_eq!(app.forward_recipients, ids[..crate::model::FORWARD_LIMIT]);
-        // Dropping one makes room for another.
-        app.apply(Action::ToggleForwardRecipient(ids[0].clone()), &ctx);
-        app.apply(Action::ToggleForwardRecipient(ids[6].clone()), &ctx);
-        assert_eq!(app.forward_recipients.len(), crate::model::FORWARD_LIMIT);
-        assert!(app.forward_recipients.contains(&ids[6]));
+        assert_eq!(app.forward_recipients, ids);
         app.apply(Action::ReviewForward, &ctx);
+        assert!(app.forward_reviewing);
         app.apply(Action::ConfirmForward, &ctx);
         let sent = sent_forwards(&mut commands);
         assert_eq!(sent.len(), 1);
-        assert_eq!(sent[0].2.len(), crate::model::FORWARD_LIMIT);
+        assert_eq!(sent[0].2, ids);
+        assert_eq!(app.forward_tab, ForwardTab::Chats);
+        let expected = "Forwarding to 8 chats with short pauses between recipients";
+        assert!(app.toasts.iter().any(|toast| toast.message == expected));
     }
 
     #[test]
-    fn a_message_forwarded_many_times_goes_to_one_chat() {
+    fn toggle_forward_category_adds_writable_members_dedups_and_toggles_off_cleanly() {
         let mut app = app();
-        let (backend, mut commands) = Backend::recording();
-        app.backend = backend;
         let ctx = egui::Context::default();
-        for id in ["first", "second", "third"] {
-            app.chats.push(Chat::new(id.into(), id.into()));
+        app.labels = vec![label("team", "Team")];
+        let mut manual = Chat::new("manual".into(), "Manual".into());
+        manual.last_activity = 50;
+        app.chats.push(manual);
+
+        let mut expected_ids = Vec::new();
+        for index in 0..7 {
+            let id = format!("team-{index}");
+            let mut chat = labeled(&id, 0, &["team"]);
+            chat.last_activity = 100 + i64::from(index);
+            app.chats.push(chat);
+            expected_ids.push(id);
         }
+        expected_ids.reverse();
+
+        let mut locked = labeled("team-locked", 0, &["team"]);
+        locked.locked = true;
+        locked.last_activity = 999;
+        app.chats.push(locked);
+
+        let mut read_only = labeled("team-readonly", 0, &["team"]);
+        read_only.read_only = true;
+        app.chats.push(read_only);
+
+        let mut left = labeled("team-left", 0, &["team"]);
+        left.left = true;
+        app.chats.push(left);
+
+        let mut channel = labeled("team-chan@newsletter", 0, &["team"]);
+        channel.kind = crate::model::ChatKind::Broadcast;
+        app.chats.push(channel);
+
+        let category = ForwardCategory::Custom("team".into());
+        assert_eq!(app.forward_category_chats(&category), expected_ids);
+
+        // Ignored while dialog is closed.
+        app.apply(Action::ToggleForwardCategory(category.clone()), &ctx);
+        assert!(app.forward_recipients.is_empty());
+
         app.apply(Action::ShowDialog(forward_dialog(&["m"])), &ctx);
-        // Picked before the worker answered.
-        app.apply(Action::ToggleForwardRecipient("first".into()), &ctx);
-        app.apply(Action::ToggleForwardRecipient("second".into()), &ctx);
+        app.apply(Action::ToggleForwardRecipient("manual".into()), &ctx);
+        app.apply(Action::ToggleForwardRecipient("team-2".into()), &ctx);
+
+        // Bulk add merges with manual picks without duplicating team-2.
+        app.apply(Action::ToggleForwardCategory(category.clone()), &ctx);
+        assert_eq!(app.forward_recipients.len(), 8);
+        assert!(app.forward_recipients.contains(&"manual".to_owned()));
+        for id in &expected_ids {
+            assert!(app.forward_recipients.contains(id));
+        }
+
+        // Ignored while reviewing.
         app.apply(Action::ReviewForward, &ctx);
-        assert!(app.forward_reviewing);
-        // An answer for other messages changes nothing.
-        app.apply_backend_event(
-            Event::ForwardLimit {
-                from_chat: "source".into(),
-                messages: vec!["other".into()],
-                limit: 1,
-            },
-            true,
-        );
-        assert_eq!(app.forward_limit, crate::model::FORWARD_LIMIT);
-        app.apply_backend_event(
-            Event::ForwardLimit {
-                from_chat: "source".into(),
-                messages: vec!["m".into()],
-                limit: 1,
-            },
-            true,
-        );
-        assert_eq!(app.forward_limit, 1);
-        assert_eq!(app.forward_recipients, ["first"], "the first pick stays");
-        assert!(!app.forward_reviewing);
-        // Another pick replaces it.
-        app.apply(Action::ToggleForwardRecipient("third".into()), &ctx);
-        assert_eq!(app.forward_recipients, ["third"]);
-        app.apply(Action::ConfirmForward, &ctx);
-        let sent = sent_forwards(&mut commands);
-        assert_eq!(sent.len(), 1);
-        assert_eq!(sent[0].2, ["third"]);
+        app.apply(Action::ToggleForwardCategory(category.clone()), &ctx);
+        assert_eq!(app.forward_recipients.len(), 8);
+        app.apply(Action::BackToForwardSelection, &ctx);
+
+        // Second toggle removes only the category's members, keeping manual.
+        app.apply(Action::ToggleForwardCategory(category), &ctx);
+        assert_eq!(app.forward_recipients, ["manual"]);
+    }
+
+    #[test]
+    fn toggle_forward_category_supports_builtin_favorites_and_groups() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+
+        let mut fav_a = Chat::new("fav-a".into(), "Fav A".into());
+        fav_a.favorite = true;
+        fav_a.last_activity = 20;
+        let mut fav_b = Chat::new("fav-b@g.us".into(), "Fav Group".into());
+        fav_b.favorite = true;
+        fav_b.last_activity = 10;
+        let mut fav_locked = Chat::new("fav-locked".into(), "Fav Locked".into());
+        fav_locked.favorite = true;
+        fav_locked.locked = true;
+        let mut fav_channel = Chat::new("news@newsletter".into(), "News".into());
+        fav_channel.favorite = true;
+        fav_channel.kind = crate::model::ChatKind::Broadcast;
+
+        let mut group_writable = Chat::new("grp-1@g.us".into(), "Group 1".into());
+        group_writable.last_activity = 30;
+        let mut group_left = Chat::new("grp-left@g.us".into(), "Group Left".into());
+        group_left.left = true;
+        let mut group_ro = Chat::new("grp-ro@g.us".into(), "Group RO".into());
+        group_ro.read_only = true;
+        let plain = Chat::new("plain".into(), "Plain".into());
+
+        app.chats = vec![
+            fav_a,
+            fav_b,
+            fav_locked,
+            fav_channel,
+            group_writable,
+            group_left,
+            group_ro,
+            plain,
+        ];
+        app.apply(Action::ShowDialog(forward_dialog(&["m"])), &ctx);
+
+        app.apply(Action::ToggleForwardCategory(ForwardCategory::Favorites), &ctx);
+        assert_eq!(app.forward_recipients, ["fav-a", "fav-b@g.us"]);
+
+        // Adding Groups merges cleanly without duplicating fav-b@g.us.
+        app.apply(Action::ToggleForwardCategory(ForwardCategory::Groups), &ctx);
+        assert_eq!(app.forward_recipients, ["fav-a", "fav-b@g.us", "grp-1@g.us"]);
+
+        // Deselecting Favorites removes both fav-a and fav-b@g.us, leaving grp-1@g.us.
+        app.apply(Action::ToggleForwardCategory(ForwardCategory::Favorites), &ctx);
+        assert_eq!(app.forward_recipients, ["grp-1@g.us"]);
+
+        // Deselecting Groups clears the rest.
+        app.apply(Action::ToggleForwardCategory(ForwardCategory::Groups), &ctx);
+        assert!(app.forward_recipients.is_empty());
     }
 
     #[test]
@@ -19279,6 +19469,111 @@ mod tests {
             app.label_editing.is_none(),
             "the editor let go of the label"
         );
+    }
+
+    #[test]
+    fn hiding_categories_updates_visibility_resets_active_filter_and_survives_restart() {
+        let ctx = egui::Context::default();
+        let restart = |settings: crate::settings::AccountSettings| {
+            let root = tempfile::tempdir().unwrap();
+            let dirs = AppDirs::under(root.path());
+            let (account, _events) =
+                Account::detached(&dirs, AccountId::first(), settings).unwrap();
+            let roster = AccountRoster {
+                active: account.id.0.clone(),
+                ..AccountRoster::default()
+            };
+            let app = App::with_accounts(
+                dirs,
+                Settings::default(),
+                roster,
+                vec![account],
+                0,
+                Waker::default(),
+            );
+            (app, root)
+        };
+        let mut app = app();
+        app.labels = vec![label("label-1", "Work"), label("label-2", "Home")];
+
+        // "all" and empty strings can never be hidden.
+        app.apply(Action::ToggleCategoryVisibility(String::new()), &ctx);
+        app.apply(Action::ToggleCategoryVisibility("all".into()), &ctx);
+        assert!(app.account().settings.hidden_categories.is_empty());
+        assert!(!app.is_filter_hidden(ChatFilter::All));
+
+        // Hiding the currently active built-in filter resets to All.
+        app.apply(Action::SetChatFilter(ChatFilter::Groups), &ctx);
+        app.unread_kept.insert("1@s.whatsapp.net".into());
+        app.apply(Action::ToggleCategoryVisibility("groups".into()), &ctx);
+        assert!(app.is_filter_hidden(ChatFilter::Groups));
+        assert_eq!(app.chat_filter, ChatFilter::All);
+        assert!(app.label_filter.is_none());
+        assert!(app.unread_kept.is_empty());
+        assert_eq!(app.account().settings.list_filter, None);
+        assert!(app.account().settings_dirty);
+
+        // Hiding an unrelated category leaves the active custom category intact.
+        app.apply(Action::SelectLabel(Some("label-1".into())), &ctx);
+        app.apply(Action::ToggleCategoryVisibility("unread".into()), &ctx);
+        assert!(app.is_filter_hidden(ChatFilter::Unread));
+        assert_eq!(app.label_filter.as_deref(), Some("label-1"));
+
+        // Hiding the active custom category resets back to All.
+        app.apply(
+            Action::ToggleCategoryVisibility("label:label-1".into()),
+            &ctx,
+        );
+        assert!(app.is_label_hidden("label-1"));
+        assert!(app.label_filter.is_none());
+        assert_eq!(app.chat_filter, ChatFilter::All);
+        assert_eq!(app.account().settings.list_filter, None);
+
+        // Unhiding restores visibility.
+        app.apply(Action::ToggleCategoryVisibility("groups".into()), &ctx);
+        assert!(!app.is_filter_hidden(ChatFilter::Groups));
+
+        // Hidden categories persist across restart and block hidden remembered filters.
+        let mut settings = app.account().settings.clone();
+        settings.list_filter = Some("unread".into());
+        let (restarted, _root) = restart(settings);
+        assert!(restarted.is_filter_hidden(ChatFilter::Unread));
+        assert_eq!(restarted.chat_filter, ChatFilter::All);
+        assert!(restarted.label_filter.is_none());
+
+        let mut label_settings = app.account().settings.clone();
+        label_settings.list_filter = Some("label:label-1".into());
+        let (restarted, _root) = restart(label_settings);
+        assert!(restarted.is_label_hidden("label-1"));
+        assert!(restarted.label_filter.is_none());
+
+        let mut visible_label_settings = app.account().settings.clone();
+        visible_label_settings.list_filter = Some("label:label-2".into());
+        let (restarted, _root) = restart(visible_label_settings);
+        assert_eq!(restarted.label_filter.as_deref(), Some("label-2"));
+    }
+
+    #[test]
+    fn pruning_deleted_labels_drops_hidden_entries_and_keeps_builtins() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, events) = App::headless(AppDirs::under(root.path()), Settings::default());
+        let ctx = egui::Context::default();
+        app.labels = vec![label("label-1", "Work"), label("label-2", "Home")];
+        app.account_mut().settings.hidden_categories = vec![
+            "unread".into(),
+            "label:label-1".into(),
+            "label:label-2".into(),
+        ];
+        app.account_mut().settings_dirty = false;
+        events
+            .send(Event::Labels(vec![label("label-1", "Work")]))
+            .unwrap();
+        app.background_frame(&ctx);
+        assert_eq!(
+            app.account().settings.hidden_categories,
+            vec!["unread".to_owned(), "label:label-1".to_owned()]
+        );
+        assert!(app.account().settings_dirty);
     }
 
     #[test]

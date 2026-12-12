@@ -1028,6 +1028,8 @@ pub async fn run(
         recovering_since: None,
         last_watch: None,
         forward_queue: None,
+        pending_paced_forward: None,
+        forward_timer: None,
     };
     worker.load_state();
     worker.backfill();
@@ -1721,6 +1723,10 @@ struct Worker {
     avatar_gate: Arc<tokio::sync::Semaphore>,
     /// Serial forward in flight. The next send waits for the running one.
     forward_queue: Option<ForwardQueue<ForwardJob>>,
+    /// Queued forward waiting out its pacing delay before dispatch.
+    pending_paced_forward: Option<(String, ForwardJob)>,
+    /// Timer task waking [`Worker::pending_paced_forward`].
+    forward_timer: Option<tokio::task::JoinHandle<()>>,
     call: Option<calls::CallRuntime>,
     call_frames: Arc<crate::backend::CallFrameMailbox>,
     /// Group calls ringing on the phone that this device does not join while group calls are off
@@ -1737,8 +1743,30 @@ struct Worker {
     device_discovery: Option<tokio::task::JoinHandle<crate::calls::DeviceList>>,
 }
 
-/// A queued forward: where it goes, the protobuf, and its disappearing timer.
-type ForwardJob = (ChatId, Jid, wa::Message, Option<u32>);
+/// A queued forward: where it goes, the protobuf, its disappearing timer,
+/// and the randomized pacing delay before dispatch.
+struct ForwardJob {
+    chat: ChatId,
+    jid: Jid,
+    message: wa::Message,
+    expiration: Option<u32>,
+    delay: Duration,
+}
+
+const FORWARD_PACING_MIN_MS: u64 = 1200;
+const FORWARD_PACING_MAX_MS: u64 = 2500;
+
+/// Randomized delay before dispatching `recipient_index` in a batch of
+/// `total_recipients`: zero for batches up to
+/// [`crate::model::FORWARD_PACING_THRESHOLD`] or for the first recipient,
+/// and 1.2–2.5 s between subsequent recipients in larger batches.
+fn forward_pacing_delay(recipient_index: usize, total_recipients: usize) -> Duration {
+    if total_recipients <= crate::model::FORWARD_PACING_THRESHOLD || recipient_index == 0 {
+        return Duration::ZERO;
+    }
+    let span = FORWARD_PACING_MAX_MS - FORWARD_PACING_MIN_MS + 1;
+    Duration::from_millis(FORWARD_PACING_MIN_MS + (rand::random::<u64>() % span))
+}
 
 /// Pure queue behind a serial forward. `T` is one job's payload.
 struct ForwardQueue<T> {
@@ -5065,6 +5093,10 @@ impl Worker {
         self.prefetch.reset_session();
         self.late_older.clear();
         self.older_ids_match = false;
+        if let Some(timer) = self.forward_timer.take() {
+            timer.abort();
+        }
+        self.pending_paced_forward = None;
         self.forward_queue = None;
         self.pending_older.clear();
         // Queued history belongs to the account that left.
@@ -7804,17 +7836,7 @@ impl Worker {
                 messages,
                 to_chats,
             } => self.forward_to_chats(from_chat, messages, to_chats),
-            Command::ForwardLimit {
-                from_chat,
-                messages,
-            } => {
-                let limit = self.forward_limit(&from_chat, &messages);
-                self.emit(Event::ForwardLimit {
-                    from_chat,
-                    messages,
-                    limit,
-                });
-            }
+            Command::ForwardPacedReady { id } => self.forward_paced_ready(id),
             // Stores the open chat's unsent text, or clears it when empty.
             Command::SaveDraft { chat, text } => {
                 let at = std::time::SystemTime::now()
@@ -10266,58 +10288,69 @@ impl Worker {
         ));
     }
 
-    /// How many chats these archived messages may go to at once. The
-    /// forwarding score lives in the raw protobuf, so messages archived before
-    /// the limit existed are judged the same way.
-    fn forward_limit(&self, from_chat: &str, messages: &[String]) -> usize {
-        crate::model::forward_limit(messages.iter().any(|id| {
-            self.archive
-                .raw(from_chat, id)
-                .ok()
-                .flatten()
-                .and_then(|raw| wa::Message::decode_from_slice(&raw).ok())
-                .is_some_and(|message| frequently_forwarded(message.base_message()))
-        }))
-    }
-
-    /// Forwards a batch to each recipient in turn, or refuses all of it when
-    /// it names more chats than WhatsApp allows for these messages.
+    /// Forwards a batch to each recipient in turn, adding short random pauses
+    /// between recipients when the batch exceeds
+    /// [`crate::model::FORWARD_PACING_THRESHOLD`].
     fn forward_to_chats(
         &mut self,
         from_chat: ChatId,
         messages: Vec<String>,
         to_chats: Vec<ChatId>,
     ) {
-        let limit = self.forward_limit(&from_chat, &messages);
-        if to_chats.len() > limit {
-            self.emit(Event::Error(if limit == 1 {
-                "Messages forwarded many times can be forwarded to only one chat".to_owned()
-            } else {
-                format!("Messages can be forwarded to up to {limit} chats at once")
-            }));
+        if to_chats.is_empty() {
             return;
         }
-        for to_chat in to_chats {
-            self.forward_messages(from_chat.clone(), messages.clone(), to_chat);
-        }
-    }
-
-    /// Prepares archived copies and queues each destination behind active sends.
-    fn forward_messages(&mut self, from_chat: ChatId, messages: Vec<String>, to_chat: ChatId) {
         let Some(client) = self.connected_client() else {
             self.emit(Event::Error("Not connected to WhatsApp".to_owned()));
             return;
         };
+        self.enqueue_forward_chats(client, from_chat, messages, to_chats);
+    }
+
+    fn enqueue_forward_chats(
+        &mut self,
+        client: Arc<Client>,
+        from_chat: ChatId,
+        messages: Vec<String>,
+        to_chats: Vec<ChatId>,
+    ) {
+        let total = to_chats.len();
+        for (index, to_chat) in to_chats.into_iter().enumerate() {
+            let delay = forward_pacing_delay(index, total);
+            self.forward_messages(&client, from_chat.clone(), &messages, to_chat, delay);
+        }
+    }
+
+    /// Prepares archived copies and queues each destination behind active sends.
+    fn forward_messages(
+        &mut self,
+        client: &Arc<Client>,
+        from_chat: ChatId,
+        messages: &[String],
+        to_chat: ChatId,
+        recipient_delay: Duration,
+    ) {
         let Some(jid) = Self::jid_of(&to_chat) else {
             self.emit(Event::Error("Not connected to WhatsApp".to_owned()));
             return;
         };
+        let mut pending_delay = recipient_delay;
         let jobs: Vec<_> = messages
             .iter()
             .filter_map(|message| {
                 self.forward_job(&from_chat, message, &to_chat)
                     .map(|(id, message, expiration)| {
-                        (id, (to_chat.clone(), jid.clone(), message, expiration))
+                        let delay = std::mem::take(&mut pending_delay);
+                        (
+                            id,
+                            ForwardJob {
+                                chat: to_chat.clone(),
+                                jid: jid.clone(),
+                                message,
+                                expiration,
+                                delay,
+                            },
+                        )
                     })
             })
             .collect();
@@ -10333,18 +10366,83 @@ impl Worker {
                 first
             }
         };
-        let Some((id, (to_chat, jid, message, expiration))) = first else {
+        let Some((id, job)) = first else {
             // A batch is already going: these follow it, in order.
             return;
         };
+        self.dispatch_forward_job(client.clone(), id, job);
+    }
+
+    fn dispatch_forward_job(&mut self, client: Arc<Client>, id: String, job: ForwardJob) {
+        if job.delay.is_zero() {
+            tokio::spawn(send_outgoing(
+                client,
+                self.commands.clone(),
+                job.chat,
+                job.jid,
+                id,
+                job.message,
+                job.expiration,
+            ));
+            return;
+        }
+        if let Some(timer) = self.forward_timer.take() {
+            timer.abort();
+        }
+        let delay = job.delay;
+        let timer_id = id.clone();
+        let commands = self.commands.clone();
+        self.pending_paced_forward = Some((id, job));
+        self.forward_timer = Some(tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let _ = commands.send(Command::ForwardPacedReady { id: timer_id });
+        }));
+    }
+
+    fn forward_paced_ready(&mut self, id: String) {
+        if self
+            .forward_queue
+            .as_ref()
+            .and_then(|queue| queue.current.as_deref())
+            != Some(id.as_str())
+        {
+            return;
+        }
+        let Some((pending_id, job)) = self.pending_paced_forward.take() else {
+            return;
+        };
+        if pending_id != id {
+            self.pending_paced_forward = Some((pending_id, job));
+            return;
+        }
+        self.forward_timer = None;
+        let Some(client) = self.client.clone() else {
+            let mut failed = vec![(job.chat, id)];
+            failed.extend(self.take_queued_forwards());
+            self.fail_forwards(failed);
+            return;
+        };
+        if !self.destination_writable(&job.chat) {
+            self.awaiting_ack.remove(&id);
+            let _ = self
+                .archive
+                .set_status(&job.chat, &id, Delivery::Failed, crate::util::now());
+            self.emit_message(&job.chat, &id);
+            self.emit_chat(&job.chat);
+            self.emit(Event::Error(
+                "This conversation is read-only in Zeus".to_owned(),
+            ));
+            self.advance_serial_forward(&id);
+            return;
+        }
         tokio::spawn(send_outgoing(
             client,
             self.commands.clone(),
-            to_chat,
-            jid,
+            job.chat,
+            job.jid,
             id,
-            message,
-            expiration,
+            job.message,
+            job.expiration,
         ));
     }
 
@@ -10356,21 +10454,12 @@ impl Worker {
         };
         let Some(client) = self.client.clone() else {
             // The link went away; the rest of the batch cannot be sent.
-            let mut failed = vec![(job.0, id)];
+            let mut failed = vec![(job.chat, id)];
             failed.extend(self.take_queued_forwards());
             self.fail_forwards(failed);
             return;
         };
-        let (to_chat, jid, message, expiration) = job;
-        tokio::spawn(send_outgoing(
-            client,
-            self.commands.clone(),
-            to_chat,
-            jid,
-            id,
-            message,
-            expiration,
-        ));
+        self.dispatch_forward_job(client, id, job);
     }
 
     /// Rechecks the current privacy and chat state at the worker's send boundary.
@@ -10398,16 +10487,16 @@ impl Worker {
                     return None;
                 }
             };
-            if self.destination_writable(&job.0) {
+            if self.destination_writable(&job.chat) {
                 return Some((id, job));
             }
             // Never sent, so never acked.
             self.awaiting_ack.remove(&id);
             let _ = self
                 .archive
-                .set_status(&job.0, &id, Delivery::Failed, crate::util::now());
-            self.emit_message(&job.0, &id);
-            self.emit_chat(&job.0);
+                .set_status(&job.chat, &id, Delivery::Failed, crate::util::now());
+            self.emit_message(&job.chat, &id);
+            self.emit_chat(&job.chat);
             if !reported_read_only {
                 self.emit(Event::Error(
                     "This conversation is read-only in Zeus".to_owned(),
@@ -10423,23 +10512,24 @@ impl Worker {
     /// are marked failed rather than left waiting forever. The running send
     /// still reports for itself.
     fn abandon_forwards(&mut self) {
+        if let Some(timer) = self.forward_timer.take() {
+            timer.abort();
+        }
         let queued = self.take_queued_forwards();
         self.fail_forwards(queued);
     }
 
     /// Empties the forward queue, returning the chat and id of each job that
-    /// had not started.
+    /// had not started (including any job waiting out a pacing delay).
     fn take_queued_forwards(&mut self) -> Vec<(ChatId, String)> {
-        self.forward_queue
-            .take()
-            .map(|queue| {
-                queue
-                    .remaining
-                    .into_iter()
-                    .map(|(id, (chat, ..))| (chat, id))
-                    .collect()
-            })
-            .unwrap_or_default()
+        let mut out = Vec::new();
+        if let Some((id, job)) = self.pending_paced_forward.take() {
+            out.push((job.chat, id));
+        }
+        if let Some(queue) = self.forward_queue.take() {
+            out.extend(queue.remaining.into_iter().map(|(id, job)| (job.chat, id)));
+        }
+        out
     }
 
     fn fail_forwards(&mut self, messages: Vec<(ChatId, String)>) {
@@ -13502,16 +13592,6 @@ fn recorded_mention_ids(base: &wa::Message) -> Vec<String> {
         crate::mentions::push_everyone_id(&mut ids);
     }
     ids
-}
-
-/// Whether WhatsApp shows this message as forwarded many times. whatsapp-rust
-/// raises the score of a forward to its frequently-forwarded sentinel (127)
-/// once it reaches 5, the threshold WhatsApp Web uses.
-fn frequently_forwarded(base: &wa::Message) -> bool {
-    const FREQUENTLY_FORWARDED_SCORE: u32 = 5;
-    context_of(base)
-        .and_then(|context| context.forwarding_score)
-        .is_some_and(|score| score >= FREQUENTLY_FORWARDED_SCORE)
 }
 
 fn forwarded_of(base: &wa::Message) -> bool {
@@ -21110,7 +21190,13 @@ mod receipt_tests {
             let chat = Chat::new(PEER.to_owned(), "Fixture".to_owned());
             worker.archive.upsert_chat(&chat).unwrap();
             let mut queue = ForwardQueue::new();
-            let payload = || (PEER.to_owned(), Jid::pn(PEER), wa::Message::default(), None);
+            let payload = || ForwardJob {
+                chat: PEER.to_owned(),
+                jid: Jid::pn(PEER),
+                message: wa::Message::default(),
+                expiration: None,
+                delay: Duration::ZERO,
+            };
             queue
                 .push(vec![
                     ("running".to_owned(), payload()),
@@ -21160,29 +21246,43 @@ mod receipt_tests {
             .push(vec![
                 (
                     "running".to_owned(),
-                    (PEER.to_owned(), Jid::pn(PEER), wa::Message::default(), None),
+                    ForwardJob {
+                        chat: PEER.to_owned(),
+                        jid: Jid::pn(PEER),
+                        message: wa::Message::default(),
+                        expiration: None,
+                        delay: Duration::ZERO,
+                    },
                 ),
                 (
                     "blocked".to_owned(),
-                    (
-                        blocked.clone(),
-                        Jid::pn(&blocked),
-                        wa::Message::default(),
-                        None,
-                    ),
+                    ForwardJob {
+                        chat: blocked.clone(),
+                        jid: Jid::pn(&blocked),
+                        message: wa::Message::default(),
+                        expiration: None,
+                        delay: Duration::ZERO,
+                    },
                 ),
                 (
                     "blocked-second".to_owned(),
-                    (
-                        blocked.clone(),
-                        Jid::pn(&blocked),
-                        wa::Message::default(),
-                        None,
-                    ),
+                    ForwardJob {
+                        chat: blocked.clone(),
+                        jid: Jid::pn(&blocked),
+                        message: wa::Message::default(),
+                        expiration: None,
+                        delay: Duration::ZERO,
+                    },
                 ),
                 (
                     "allowed".to_owned(),
-                    (PEER.to_owned(), Jid::pn(PEER), wa::Message::default(), None),
+                    ForwardJob {
+                        chat: PEER.to_owned(),
+                        jid: Jid::pn(PEER),
+                        message: wa::Message::default(),
+                        expiration: None,
+                        delay: Duration::ZERO,
+                    },
                 ),
             ])
             .unwrap();
@@ -21191,7 +21291,7 @@ mod receipt_tests {
             .next_writable_forward("running")
             .expect("the next authorized recipient");
         assert_eq!(id, "allowed");
-        assert_eq!(job.0, PEER);
+        assert_eq!(job.chat, PEER);
         let errors = std::iter::from_fn(|| events.try_recv().ok())
             .filter(|event| matches!(event, Event::Error(reason) if reason == "This conversation is read-only in Zeus"))
             .count();
@@ -21216,83 +21316,292 @@ mod receipt_tests {
             .unwrap();
     }
 
-    /// WhatsApp lets a message forwarded many times go to one chat at a time,
-    /// judged from the score in the archived protobuf.
     #[test]
-    fn the_forwarding_limit_follows_the_forwarding_score() {
-        let (worker, _events, _inbox, _wa) = worker();
-        store_forwarded(&worker, "plain", None);
-        store_forwarded(&worker, "twice", Some(4));
-        store_forwarded(&worker, "many", Some(5));
-        store_forwarded(&worker, "sentinel", Some(127));
-        let limit = |ids: &[&str]| {
-            worker.forward_limit(
-                PEER,
-                &ids.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>(),
-            )
-        };
-        assert_eq!(limit(&["plain"]), 5);
-        assert_eq!(limit(&["twice"]), 5);
-        assert_eq!(limit(&["missing"]), 5);
-        assert_eq!(limit(&["many"]), 1);
-        assert_eq!(limit(&["sentinel"]), 1);
-        assert_eq!(
-            limit(&["plain", "sentinel"]),
-            1,
-            "one such message is enough"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_batch_over_the_forwarding_limit_is_refused_whole() {
-        for (score, recipients) in [(Some(127), 2), (None, 6)] {
-            let (mut worker, events, _inbox, _wa) = worker();
-            worker.privacy_ready = true;
-            store_forwarded(&worker, "source", score);
-            let to_chats: Vec<ChatId> = (0..recipients)
-                .map(|index| format!("1555000{index:04}@s.whatsapp.net"))
-                .collect();
-            worker
-                .handle_command(Command::Forward {
-                    from_chat: PEER.into(),
-                    messages: vec!["source".into()],
-                    to_chats: to_chats.clone(),
-                })
-                .await;
-            let errors: Vec<String> = events
-                .try_iter()
-                .filter_map(|event| match event {
-                    Event::Error(error) => Some(error),
-                    _ => None,
-                })
-                .collect();
-            let expected = if score.is_some() {
-                "Messages forwarded many times can be forwarded to only one chat"
-            } else {
-                "Messages can be forwarded to up to 5 chats at once"
-            };
-            assert_eq!(errors, [expected]);
-            for chat in &to_chats {
-                assert!(worker.archive.messages(chat, None, 10).unwrap().is_empty());
+    fn forward_pacing_delay_only_paces_subsequent_recipients_above_threshold() {
+        for total in [1, 2, crate::model::FORWARD_PACING_THRESHOLD] {
+            for index in 0..total {
+                assert_eq!(
+                    forward_pacing_delay(index, total),
+                    Duration::ZERO,
+                    "batch of {total} at {index} should not pace"
+                );
+            }
+        }
+        let total = crate::model::FORWARD_PACING_THRESHOLD + 3;
+        assert_eq!(forward_pacing_delay(0, total), Duration::ZERO);
+        for _ in 0..64 {
+            for index in 1..total {
+                let delay = forward_pacing_delay(index, total);
+                assert!(
+                    (Duration::from_millis(FORWARD_PACING_MIN_MS)
+                        ..=Duration::from_millis(FORWARD_PACING_MAX_MS))
+                        .contains(&delay),
+                    "unexpected delay {delay:?} for index {index}/{total}"
+                );
             }
         }
     }
 
     #[tokio::test]
-    async fn the_forwarding_limit_is_answered_for_the_dialog() {
+    async fn command_forward_with_eight_recipients_is_accepted_and_queues_pacing_delays() {
         let (mut worker, events, _inbox, _wa) = worker();
-        store_forwarded(&worker, "many", Some(127));
+        worker.privacy_ready = true;
+        store_forwarded(&worker, "source", Some(127));
+        let to_chats: Vec<ChatId> = (0..8)
+            .map(|index| format!("1555000{index:04}@s.whatsapp.net"))
+            .collect();
+
+        // While offline, Command::Forward reports Not connected (not a recipient limit error).
         worker
-            .handle_command(Command::ForwardLimit {
+            .handle_command(Command::Forward {
                 from_chat: PEER.into(),
-                messages: vec!["many".into()],
+                messages: vec!["source".into()],
+                to_chats: to_chats.clone(),
             })
             .await;
+        let errors: Vec<String> = events
+            .try_iter()
+            .filter_map(|event| match event {
+                Event::Error(error) => Some(error),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(errors, ["Not connected to WhatsApp"]);
+
+        // With a client handle, all 8 recipients (even for score=127) queue with pacing after #0.
+        let (client, _dir) = super::tests::offline_client().await;
+        worker.client = Some(client.clone());
+        store_forwarded(&worker, "second", None);
+        worker.enqueue_forward_chats(
+            client,
+            PEER.into(),
+            vec!["source".into(), "second".into()],
+            to_chats.clone(),
+        );
+        let queue = worker
+            .forward_queue
+            .as_ref()
+            .expect("8 recipients queued without limit refusal");
+        assert!(queue.current.is_some());
+        // 8 recipients * 2 messages = 16 jobs total; 1 running + 15 remaining.
+        assert_eq!(queue.remaining.len(), 15);
+        // Recipient 0's second message has zero delay; each recipient 1..8 has 1.2..=2.5s on
+        // its first message and zero on its second message.
+        assert_eq!(queue.remaining[0].1.chat, to_chats[0]);
+        assert_eq!(queue.remaining[0].1.delay, Duration::ZERO);
+        for (recipient_idx, chat) in to_chats.iter().enumerate().skip(1) {
+            let base = 1 + (recipient_idx - 1) * 2;
+            let first = &queue.remaining[base].1;
+            let second = &queue.remaining[base + 1].1;
+            assert_eq!(&first.chat, chat);
+            assert_eq!(&second.chat, chat);
+            assert!(
+                (Duration::from_millis(FORWARD_PACING_MIN_MS)
+                    ..=Duration::from_millis(FORWARD_PACING_MAX_MS))
+                    .contains(&first.delay),
+                "recipient {recipient_idx} first delay {:?}",
+                first.delay
+            );
+            assert_eq!(second.delay, Duration::ZERO);
+        }
+        worker.stop_bot().await;
+    }
+
+    #[tokio::test]
+    async fn stopping_the_bot_aborts_pending_paced_forward_and_marks_it_failed() {
+        let (mut worker, _events, _inbox, _wa) = worker();
+        let (client, _dir) = super::tests::offline_client().await;
+        worker.client = Some(client);
+        worker.privacy_ready = true;
+        let to_chat = PEER.to_owned();
+        let jid = Jid::pn(PEER);
+        let mut queue = ForwardQueue::new();
+        let first = queue
+            .push(vec![
+                (
+                    "a".to_owned(),
+                    ForwardJob {
+                        chat: to_chat.clone(),
+                        jid: jid.clone(),
+                        message: wa::Message::default(),
+                        expiration: None,
+                        delay: Duration::ZERO,
+                    },
+                ),
+                (
+                    "b".to_owned(),
+                    ForwardJob {
+                        chat: to_chat.clone(),
+                        jid: jid.clone(),
+                        message: wa::Message::default(),
+                        expiration: None,
+                        delay: Duration::from_secs(30),
+                    },
+                ),
+                (
+                    "c".to_owned(),
+                    ForwardJob {
+                        chat: to_chat.clone(),
+                        jid: jid.clone(),
+                        message: wa::Message::default(),
+                        expiration: None,
+                        delay: Duration::from_secs(30),
+                    },
+                ),
+            ])
+            .expect("first job");
+        assert_eq!(first.0, "a");
+        worker.forward_queue = Some(queue);
+        for id in ["a", "b", "c"] {
+            let pending = Message {
+                status: Delivery::Pending,
+                ..own_message(id, 1)
+            };
+            worker.store_message(pending, None, None);
+        }
+
+        // Advancing from "a" starts the pacing timer for "b" instead of sending immediately.
+        worker.advance_serial_forward("a");
+        assert!(worker.forward_timer.is_some());
+        assert_eq!(
+            worker
+                .pending_paced_forward
+                .as_ref()
+                .map(|(id, _)| id.as_str()),
+            Some("b")
+        );
+
+        worker.stop_bot().await;
+
+        assert!(worker.forward_timer.is_none());
+        assert!(worker.pending_paced_forward.is_none());
+        assert!(worker.forward_queue.is_none());
+        let status = |worker: &Worker, id| {
+            worker
+                .archive
+                .message(PEER, id)
+                .expect("read")
+                .expect("stored")
+                .status
+        };
+        assert_eq!(status(&worker, "b"), Delivery::Failed);
+        assert_eq!(status(&worker, "c"), Delivery::Failed);
+        assert_eq!(status(&worker, "a"), Delivery::Pending);
+
+        // Late ForwardPacedReady from a timer that fired right before abort is ignored.
+        worker
+            .handle_command(Command::ForwardPacedReady { id: "b".to_owned() })
+            .await;
+        assert!(worker.forward_queue.is_none());
+    }
+
+    #[tokio::test]
+    async fn paced_forward_ready_skips_unwritable_destination_and_ignores_stale_id() {
+        let (mut worker, events, _inbox, _wa) = worker();
+        let (client, _dir) = super::tests::offline_client().await;
+        worker.client = Some(client);
+        worker.privacy_ready = true;
+        let blocked = "blocked@s.whatsapp.net".to_owned();
+        worker
+            .archive
+            .upsert_chat(&Chat::new(blocked.clone(), "Blocked".to_owned()))
+            .unwrap();
+        let mut queue = ForwardQueue::new();
+        queue
+            .push(vec![
+                (
+                    "running".to_owned(),
+                    ForwardJob {
+                        chat: PEER.to_owned(),
+                        jid: Jid::pn(PEER),
+                        message: wa::Message::default(),
+                        expiration: None,
+                        delay: Duration::ZERO,
+                    },
+                ),
+                (
+                    "paced-blocked".to_owned(),
+                    ForwardJob {
+                        chat: blocked.clone(),
+                        jid: Jid::pn(&blocked),
+                        message: wa::Message::default(),
+                        expiration: None,
+                        delay: Duration::from_secs(30),
+                    },
+                ),
+                (
+                    "next".to_owned(),
+                    ForwardJob {
+                        chat: PEER.to_owned(),
+                        jid: Jid::pn(PEER),
+                        message: wa::Message::default(),
+                        expiration: None,
+                        delay: Duration::from_secs(30),
+                    },
+                ),
+            ])
+            .unwrap();
+        worker.forward_queue = Some(queue);
+        worker.store_message(
+            Message {
+                status: Delivery::Pending,
+                chat: blocked.clone(),
+                ..own_message("paced-blocked", 1)
+            },
+            None,
+            None,
+        );
+
+        worker.advance_serial_forward("running");
+        assert_eq!(
+            worker
+                .pending_paced_forward
+                .as_ref()
+                .map(|(id, _)| id.as_str()),
+            Some("paced-blocked")
+        );
+
+        // Destination becomes unwritable while sleeping; stale id does nothing.
+        worker.archive.set_left(&blocked, true).unwrap();
+        worker
+            .handle_command(Command::ForwardPacedReady {
+                id: "stale".to_owned(),
+            })
+            .await;
+        assert_eq!(
+            worker
+                .pending_paced_forward
+                .as_ref()
+                .map(|(id, _)| id.as_str()),
+            Some("paced-blocked")
+        );
+
+        worker
+            .handle_command(Command::ForwardPacedReady {
+                id: "paced-blocked".to_owned(),
+            })
+            .await;
+        assert_eq!(
+            worker
+                .archive
+                .message(&blocked, "paced-blocked")
+                .unwrap()
+                .unwrap()
+                .status,
+            Delivery::Failed
+        );
         assert!(events.try_iter().any(|event| matches!(
             event,
-            Event::ForwardLimit { from_chat, messages, limit: 1 }
-                if from_chat == PEER && messages == ["many"]
+            Event::Error(reason) if reason == "This conversation is read-only in Zeus"
         )));
+        assert_eq!(
+            worker
+                .pending_paced_forward
+                .as_ref()
+                .map(|(id, _)| id.as_str()),
+            Some("next")
+        );
+        worker.stop_bot().await;
     }
 
     /// A batch belongs to the session that was sending it. The proxy-change
@@ -21310,11 +21619,23 @@ mod receipt_tests {
             .push(vec![
                 (
                     "a".to_owned(),
-                    (to_chat.clone(), jid.clone(), wa::Message::default(), None),
+                    ForwardJob {
+                        chat: to_chat.clone(),
+                        jid: jid.clone(),
+                        message: wa::Message::default(),
+                        expiration: None,
+                        delay: Duration::ZERO,
+                    },
                 ),
                 (
                     "b".to_owned(),
-                    (to_chat.clone(), jid.clone(), wa::Message::default(), None),
+                    ForwardJob {
+                        chat: to_chat.clone(),
+                        jid: jid.clone(),
+                        message: wa::Message::default(),
+                        expiration: None,
+                        delay: Duration::ZERO,
+                    },
                 ),
             ])
             .expect("the first job of the batch");
@@ -21553,6 +21874,8 @@ mod receipt_tests {
             recovering_since: None,
             last_watch: None,
             forward_queue: None,
+            pending_paced_forward: None,
+            forward_timer: None,
         };
         worker.archive.set_meta("me_pn", ME).unwrap();
         (worker, events_rx, inbox, wa_events)

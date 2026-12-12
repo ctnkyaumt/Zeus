@@ -604,6 +604,11 @@ pub fn title_menu_id() -> egui::Id {
     egui::Id::new("chat-list-title-menu")
 }
 
+/// Stable id of the "Categories" submenu row inside the Chats title menu.
+pub fn categories_submenu_id() -> egui::Id {
+    egui::Id::new("chat-list-categories-submenu")
+}
+
 /// How far the title's text sits inside its menu button, whose hover plate
 /// reaches that much past it on each side.
 const TITLE_INSET: f32 = 8.0;
@@ -755,10 +760,52 @@ fn title_menu(app: &mut App, ui: &mut egui::Ui, buttons: f32, _macos: bool) {
         .map(|list| crate::i18n::gettext(app.locale, list_title(*list)))
         .collect();
     let names: Vec<&str> = labels.iter().map(|label| label.as_ref()).collect();
-    let menu_width = (widgets::menu_width(ui, &names, true) + TITLE_MENU_TRAIL).max(180.0);
+    let categories_title = crate::i18n::gettext(app.locale, "Categories");
+    let menu_width = (widgets::menu_width(ui, &names, true) + TITLE_MENU_TRAIL)
+        .max(widgets::menu_width(ui, &[categories_title.as_ref()], true) + TITLE_MENU_TRAIL)
+        .max(180.0);
+    const TOGGLEABLE_FILTERS: [ChatFilter; 5] = [
+        ChatFilter::Unread,
+        ChatFilter::Private,
+        ChatFilter::Favorites,
+        ChatFilter::Groups,
+        ChatFilter::Channels,
+    ];
+    let builtin_categories: Vec<(ChatFilter, String, bool)> = TOGGLEABLE_FILTERS
+        .iter()
+        .map(|filter| {
+            (
+                *filter,
+                filter.label(app.locale).into_owned(),
+                !app.is_filter_hidden(*filter),
+            )
+        })
+        .collect();
+    let custom_categories: Vec<(String, String, egui::Color32, bool)> = app
+        .labels
+        .iter()
+        .map(|label| {
+            (
+                label.id.clone(),
+                label.name.clone(),
+                labels::color_of(&palette, &label.color_hex),
+                !app.is_label_hidden(&label.id),
+            )
+        })
+        .collect();
+    let manage_categories = crate::i18n::gettext(app.locale, "Manage categories…");
+    let mut submenu_items: Vec<&str> = builtin_categories
+        .iter()
+        .map(|(_, label, _)| label.as_str())
+        .collect();
+    for (_, name, _, _) in &custom_categories {
+        submenu_items.push(name.as_str());
+    }
+    submenu_items.push(manage_categories.as_ref());
     let archived_unread = u32::try_from(app.archived_unread()).unwrap_or(u32::MAX);
     let mut picked = None;
     egui::Popup::menu(&response)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .width(menu_width)
         .show_tight(ui.ctx(), &palette, |ui| {
             for (list, name) in entries.iter().zip(&names) {
@@ -771,6 +818,56 @@ fn title_menu(app: &mut App, ui: &mut egui::Ui, buttons: f32, _macos: bool) {
                     picked = Some(*list);
                 }
             }
+            widgets::menu_separator(ui, &palette);
+            let submenu_trigger = ui.scope(|ui| {
+                widgets::submenu_trail(
+                    ui,
+                    &palette,
+                    Icon::Tag,
+                    categories_title.as_ref(),
+                    &submenu_items,
+                    widgets::MENU_TOGGLE_TRAIL,
+                    |ui| {
+                        for (filter, label, visible) in &builtin_categories {
+                            if widgets::menu_toggle_row(ui, &palette, None, label, *visible)
+                                && let Some(key) = filter.key()
+                            {
+                                app.actions
+                                    .push(Action::ToggleCategoryVisibility(key.to_owned()));
+                            }
+                        }
+                        if !custom_categories.is_empty() {
+                            widgets::menu_separator(ui, &palette);
+                            for (id, name, color, visible) in &custom_categories {
+                                if widgets::menu_toggle_row(
+                                    ui,
+                                    &palette,
+                                    Some(*color),
+                                    name,
+                                    *visible,
+                                ) && let Some(key) =
+                                    crate::model::ListFilter::key(ChatFilter::All, Some(id))
+                                {
+                                    app.actions.push(Action::ToggleCategoryVisibility(key));
+                                }
+                            }
+                        }
+                        widgets::menu_separator(ui, &palette);
+                        if widgets::menu_item(
+                            ui,
+                            &palette,
+                            Some(Icon::Pencil),
+                            manage_categories.as_ref(),
+                        ) {
+                            app.actions.push(Action::ShowDialog(Dialog::Labels));
+                            ui.close();
+                        }
+                    },
+                );
+            });
+            ui.ctx().data_mut(|data| {
+                data.insert_temp(categories_submenu_id(), submenu_trigger.response.rect);
+            });
         });
     if let Some(list) = picked {
         let actions = title_menu_actions(app, list);
@@ -1197,12 +1294,60 @@ pub fn filter_chip_id(filter: ChatFilter) -> egui::Id {
     egui::Id::new(("chat-filter", filter as u8))
 }
 
+/// Stable id of the inline `+` button at the end of the category chip strip.
+pub fn category_add_button_id() -> egui::Id {
+    egui::Id::new("category-add-button")
+}
+
 /// Width of the fade over the filter chips' right edge.
-pub(super) const CHIP_FADE: f32 = 32.0;
+const CHIP_FADE: f32 = 32.0;
+
+/// Compact `+` chip button at the end of the category chip strip.
+fn category_add_button(ui: &mut egui::Ui, palette: &Palette, tooltip: &str) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
+    theme::reveal_focus(&response);
+    theme::focus_outline(ui, response.id, rect, rect.height() / 2.0);
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), tooltip)
+    });
+    if ui.is_rect_visible(rect) {
+        let radius = rect.height() / 2.0;
+        let official = widgets::whatsapp_chip(palette, false);
+        let (color, hover, edge) = if let Some(look) = official {
+            (look.text, palette.surface, look.edge)
+        } else if palette.vibrant() {
+            (
+                palette.secondary,
+                palette.tint(theme::TINT_HOVER),
+                palette.tint(theme::TINT_SELECTED + theme::TINT_HOVER),
+            )
+        } else {
+            (palette.secondary, palette.surface, palette.surface_active)
+        };
+        if response.hovered() {
+            ui.painter().rect_filled(rect, radius, hover);
+        }
+        ui.painter().rect_stroke(
+            rect,
+            radius,
+            egui::Stroke::new(theme::OUTLINE_STROKE, edge),
+            egui::StrokeKind::Inside,
+        );
+        let tint = if response.hovered() {
+            palette.text
+        } else {
+            color
+        };
+        theme::paint_icon(ui, Icon::Plus, rect, 14.0, tint);
+    }
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip)
+}
 
 /// Filter chips under the search field. Search lists every match, so the
 /// chips hide there.
-fn filter_chips(app: &mut App, ui: &mut egui::Ui) {
+pub(super) fn filter_chips(app: &mut App, ui: &mut egui::Ui) {
     if app.show_starred {
         // The starred panel replaces the chat list, so its filters go with it.
         return;
@@ -1211,11 +1356,16 @@ fn filter_chips(app: &mut App, ui: &mut egui::Ui) {
         return;
     }
     let palette = app.palette;
+    let locale = app.locale;
     ui.add_space(crate::theme::SPACE_S);
     let output = widgets::chip_scroll_row(ui, "chat-filters", |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing = vec2(4.0, 6.0);
+            let hide_label = crate::i18n::gettext(locale, "Hide category");
             for filter in ChatFilter::EVERY {
+                if app.is_filter_hidden(filter) {
+                    continue;
+                }
                 let count = match filter {
                     ChatFilter::All => 0,
                     _ => app.unread_chats(filter),
@@ -1227,7 +1377,7 @@ fn filter_chips(app: &mut App, ui: &mut egui::Ui) {
                 let chip = widgets::filter_chip(
                     ui,
                     &palette,
-                    filter.label(app.locale).as_ref(),
+                    filter.label(locale).as_ref(),
                     count,
                     selected,
                 )
@@ -1242,33 +1392,68 @@ fn filter_chips(app: &mut App, ui: &mut egui::Ui) {
                 // Store the chip rect for interaction tests.
                 ui.ctx()
                     .data_mut(|data| data.insert_temp(filter_chip_id(filter), chip.rect));
-                let chip = if filter == ChatFilter::Channels {
-                    let now = crate::util::now();
-                    let all_muted = app
-                        .chats
-                        .iter()
-                        .filter(|chat| chat.is_channel())
-                        .all(|chat| chat.muted(now));
-                    chip.context_menu(|ui| {
-                        let (icon, label) = if all_muted {
-                            (Icon::Bell, "Unmute all channels")
-                        } else {
-                            (Icon::BellOff, "Mute all channels")
-                        };
-                        if widgets::menu_item(ui, &palette, Some(icon), label) {
-                            app.actions.push(Action::MuteAllChannels(!all_muted));
-                            ui.close();
-                        }
+                if filter != ChatFilter::All {
+                    let all_muted = (filter == ChatFilter::Channels).then(|| {
+                        let now = crate::util::now();
+                        app.chats
+                            .iter()
+                            .filter(|chat| chat.is_channel())
+                            .all(|chat| chat.muted(now))
                     });
-                    chip
-                } else {
-                    chip
-                };
+                    let mute_label = all_muted.map(|muted| {
+                        crate::i18n::gettext(
+                            locale,
+                            if muted {
+                                "Unmute all channels"
+                            } else {
+                                "Mute all channels"
+                            },
+                        )
+                    });
+                    let menu_items: Vec<&str> = mute_label
+                        .as_deref()
+                        .into_iter()
+                        .chain([hide_label.as_ref()])
+                        .collect();
+                    let menu_width = widgets::menu_width(ui, &menu_items, true);
+                    egui::Popup::context_menu(&chip)
+                        .width(menu_width)
+                        .show_tight(ui.ctx(), &palette, |ui| {
+                            if let (Some(muted), Some(label)) = (all_muted, mute_label.as_deref()) {
+                                let icon = if muted { Icon::Bell } else { Icon::BellOff };
+                                if widgets::menu_item(ui, &palette, Some(icon), label) {
+                                    app.actions.push(Action::MuteAllChannels(!muted));
+                                    ui.close();
+                                }
+                            }
+                            if widgets::menu_item(
+                                ui,
+                                &palette,
+                                Some(Icon::EyeOff),
+                                hide_label.as_ref(),
+                            ) {
+                                if let Some(key) = filter.key() {
+                                    app.actions
+                                        .push(Action::ToggleCategoryVisibility(key.to_owned()));
+                                }
+                                ui.close();
+                            }
+                        });
+                }
                 if chip.clicked() {
                     // A second click on the active chip returns to every chat.
                     let next = if selected { ChatFilter::All } else { filter };
                     app.actions.push(Action::SetChatFilter(next));
                 }
+            }
+            labels::inline_chips(app, ui, &palette);
+            let add_tooltip = crate::i18n::gettext(locale, "Add or manage categories");
+            let add = category_add_button(ui, &palette, add_tooltip.as_ref())
+                .tab_stop(Stop::ManageLabels);
+            ui.ctx()
+                .data_mut(|data| data.insert_temp(category_add_button_id(), add.rect));
+            if add.clicked() {
+                app.actions.push(Action::ShowDialog(Dialog::Labels));
             }
             ui.add_space(crate::theme::SPACE_XS);
         })
@@ -1283,7 +1468,6 @@ fn filter_chips(app: &mut App, ui: &mut egui::Ui) {
             widgets::fade_right(ui, widgets::chip_band(&output), CHIP_FADE, palette.column());
         }
     }
-    labels::chip_row(app, ui, &palette);
 }
 
 /// Stable id for a starred row, so its menu can be addressed by the demo,
@@ -3181,7 +3365,7 @@ fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
             &[
                 &crate::i18n::gettext(app.locale, "Mute"),
                 &crate::i18n::gettext(app.locale, "More"),
-                &crate::i18n::gettext(app.locale, "Labels"),
+                &crate::i18n::gettext(app.locale, "Categories"),
             ],
             true,
         ) + 24.0,
@@ -4578,8 +4762,9 @@ mod tests {
         );
     }
 
-    /// Both chip rows overflow in a narrow window (#444). They show no
-    /// scroll bar, at rest or hovered, and a plain vertical wheel scrolls them.
+    /// The unified chip row overflows in a narrow window (#444). It shows no
+    /// scroll bar, at rest or hovered, and a plain vertical wheel scrolls it
+    /// sideways without leaking to the list below even at the left edge.
     #[test]
     fn narrow_chip_rows_hide_their_scroll_bar_and_follow_the_wheel() {
         let directory = tempfile::tempdir().unwrap();
@@ -4595,7 +4780,8 @@ mod tests {
             .collect();
         let ctx = egui::Context::default();
         app.attach(&ctx);
-        // Narrow enough that both rows scroll.
+        let mut leftover = Vec2::ZERO;
+        // Narrow enough that the unified row scrolls.
         let mut frame = |events| {
             let mut output = ctx.run_ui(
                 egui::RawInput {
@@ -4603,7 +4789,10 @@ mod tests {
                     events,
                     ..Default::default()
                 },
-                |ui| filter_chips(&mut app, ui),
+                |ui| {
+                    filter_chips(&mut app, ui);
+                    leftover = ui.input(|input| input.smooth_scroll_delta);
+                },
             );
             output.textures_delta.clear();
             output.shapes
@@ -4616,6 +4805,12 @@ mod tests {
         let first_label = ctx
             .data(|data| data.get_temp::<Rect>(super::labels::chip_id("0")))
             .expect("the first label chip is drawn");
+        let add_button = ctx
+            .data(|data| data.get_temp::<Rect>(category_add_button_id()))
+            .expect("the + button is drawn");
+        assert!((first_label.top() - all(&ctx).top()).abs() < 0.5);
+        assert!((add_button.top() - all(&ctx).top()).abs() < 0.5);
+        assert!(first_label.left() < add_button.left());
 
         /// Collects every visible thin rectangle in `shape` into `bars`. A
         /// scroll bar is a thin rectangle; chips are taller.
@@ -4642,7 +4837,7 @@ mod tests {
             bars
         };
 
-        // At rest, away from the rows, neither shows a bar.
+        // At rest, away from the row, no scroll bar shows.
         let mut shapes = Vec::new();
         for _ in 0..5 {
             shapes = frame(vec![egui::Event::PointerMoved(egui::pos2(110.0, 380.0))]);
@@ -4650,19 +4845,29 @@ mod tests {
         let resting = bars(&shapes);
         assert!(
             resting.is_empty(),
-            "the chip rows show bars at rest: {resting:?}"
+            "the chip row shows bars at rest: {resting:?}"
         );
 
-        // Hovering a row shows no bar either: the fade at the cut edge says
+        // Hovering the row shows no bar either: the fade at the cut edge says
         // the row scrolls on.
-        for pointer in [all(&ctx).center(), first_label.center()] {
-            let mut shapes = Vec::new();
-            for _ in 0..5 {
-                shapes = frame(vec![egui::Event::PointerMoved(pointer)]);
-            }
-            let shown = bars(&shapes);
-            assert!(shown.is_empty(), "a hovered chip row shows bars: {shown:?}");
+        let pointer = egui::pos2(all(&ctx).center().x.min(180.0), all(&ctx).center().y);
+        for _ in 0..5 {
+            shapes = frame(vec![egui::Event::PointerMoved(pointer)]);
         }
+        let shown = bars(&shapes);
+        assert!(shown.is_empty(), "a hovered chip row shows bars: {shown:?}");
+
+        // Scrolling left while clamped at offset 0 still consumes delta.
+        frame(vec![
+            egui::Event::PointerMoved(pointer),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, 80.0),
+                modifiers: egui::Modifiers::NONE,
+                phase: egui::TouchPhase::Move,
+            },
+        ]);
+        assert_eq!(leftover, Vec2::ZERO);
 
         let before = all(&ctx).left();
         // The middle of the row.
@@ -4676,6 +4881,7 @@ mod tests {
                 phase: egui::TouchPhase::Move,
             },
         ]);
+        assert_eq!(leftover, Vec2::ZERO);
         frame(vec![egui::Event::PointerMoved(pointer)]);
         assert!(
             all(&ctx).left() < before - 1.0,
@@ -4921,5 +5127,286 @@ mod tests {
         assert!(width > 20.0, "a long count widens the badge");
         assert!(center.x + 10.0 <= rail.right(), "{width} too wide");
         assert!(center.y - 10.0 >= rail.top(), "the badge fits its cell");
+    }
+
+    fn collect_text_rects(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
+        match shape {
+            egui::Shape::Text(text) => out.push((
+                text.galley.text().to_owned(),
+                text.galley.rect.translate(text.pos.to_vec2()),
+            )),
+            egui::Shape::Vec(shapes) => {
+                for child in shapes {
+                    collect_text_rects(child, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn find_text_rect(shapes: &[egui::epaint::ClippedShape], label: &str) -> Option<Rect> {
+        let mut found = Vec::new();
+        for clipped in shapes {
+            collect_text_rects(&clipped.shape, &mut found);
+        }
+        found
+            .into_iter()
+            .find(|(text, _)| text == label)
+            .map(|(_, rect)| rect)
+    }
+
+    fn click_at(
+        pos: egui::Pos2,
+        button: egui::PointerButton,
+        run: &mut dyn FnMut(Vec<egui::Event>) -> Vec<egui::epaint::ClippedShape>,
+    ) {
+        run(vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        run(vec![egui::Event::PointerButton {
+            pos,
+            button,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+    }
+
+    #[test]
+    fn unified_chip_strip_shows_add_button_and_hides_toggled_categories() {
+        let (_directory, mut app, _ids, ctx) = rail_app(2);
+        app.labels = vec![crate::model::Label {
+            id: "work".into(),
+            name: "Work".into(),
+            color_hex: "#3b82f6".into(),
+            created_at: 1,
+        }];
+        let mut frame = |app: &mut App, events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 240.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| filter_chips(app, ui),
+            );
+            output.textures_delta.clear();
+            let actions = std::mem::take(&mut app.actions);
+            for action in actions {
+                app.apply(action, &ctx);
+            }
+            output.shapes
+        };
+        let chip_rect = |id| ctx.data(|data| data.get_temp::<Rect>(id));
+        frame(&mut app, Vec::new());
+        let all = chip_rect(filter_chip_id(ChatFilter::All)).unwrap();
+        let groups = chip_rect(filter_chip_id(ChatFilter::Groups)).unwrap();
+        let work = chip_rect(super::labels::chip_id("work")).unwrap();
+        let add = chip_rect(category_add_button_id()).unwrap();
+        assert!((add.height() - 28.0).abs() < 0.1);
+        assert!((groups.top() - all.top()).abs() < 0.5);
+        assert!((work.top() - all.top()).abs() < 0.5);
+        assert!((add.top() - all.top()).abs() < 0.5);
+        assert!(groups.right() < work.left() && work.right() < add.left());
+
+        // Clicking + pushes Action::ShowDialog(Dialog::Labels).
+        let pos = add.center();
+        frame(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert_eq!(app.dialog, Some(Dialog::Labels));
+        app.dialog = None;
+
+        // Hide Groups and Work: their chip rects are no longer drawn, while All & + stay.
+        ctx.data_mut(|data| {
+            data.remove::<Rect>(filter_chip_id(ChatFilter::Groups));
+            data.remove::<Rect>(super::labels::chip_id("work"));
+        });
+        app.apply(Action::ToggleCategoryVisibility("groups".into()), &ctx);
+        app.apply(Action::ToggleCategoryVisibility("label:work".into()), &ctx);
+        frame(&mut app, Vec::new());
+        assert!(chip_rect(filter_chip_id(ChatFilter::All)).is_some());
+        assert!(chip_rect(category_add_button_id()).is_some());
+        assert!(chip_rect(filter_chip_id(ChatFilter::Groups)).is_none());
+        assert!(chip_rect(super::labels::chip_id("work")).is_none());
+
+        // Unhiding restores them.
+        app.apply(Action::ToggleCategoryVisibility("groups".into()), &ctx);
+        app.apply(Action::ToggleCategoryVisibility("label:work".into()), &ctx);
+        frame(&mut app, Vec::new());
+        assert!(chip_rect(filter_chip_id(ChatFilter::Groups)).is_some());
+        assert!(chip_rect(super::labels::chip_id("work")).is_some());
+    }
+
+    #[test]
+    fn chip_context_menus_offer_hide_rename_and_delete() {
+        let (_directory, mut app, _ids, ctx) = rail_app(2);
+        app.labels = vec![crate::model::Label {
+            id: "work".into(),
+            name: "Work".into(),
+            color_hex: "#3b82f6".into(),
+            created_at: 1,
+        }];
+        let mut run = |app: &mut App, events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 300.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| filter_chips(app, ui),
+            );
+            output.textures_delta.clear();
+            output.shapes
+        };
+        let chip_rect = |id| ctx.data(|data| data.get_temp::<Rect>(id));
+        let left = egui::PointerButton::Primary;
+        let right = egui::PointerButton::Secondary;
+        run(&mut app, Vec::new());
+        let all = chip_rect(filter_chip_id(ChatFilter::All)).unwrap();
+        let channels = chip_rect(filter_chip_id(ChatFilter::Channels)).unwrap();
+        let work = chip_rect(super::labels::chip_id("work")).unwrap();
+
+        // All has no context menu.
+        click_at(all.center(), right, &mut |e| run(&mut app, e));
+        for _ in 0..3 {
+            run(&mut app, Vec::new());
+        }
+        assert!(!egui::Popup::is_any_open(&ctx));
+
+        // Channels keeps Mute all channels and adds Hide category.
+        click_at(channels.center(), right, &mut |e| run(&mut app, e));
+        let mut shapes = Vec::new();
+        for _ in 0..4 {
+            shapes = run(&mut app, Vec::new());
+        }
+        assert!(find_text_rect(&shapes, "Mute all channels").is_some());
+        let hide_rect = find_text_rect(&shapes, "Hide category").expect("Hide category shown");
+        app.actions.clear();
+        click_at(hide_rect.center(), left, &mut |e| run(&mut app, e));
+        assert!(
+            app.actions
+                .contains(&Action::ToggleCategoryVisibility("channels".into()))
+        );
+        for _ in 0..2 {
+            run(&mut app, Vec::new());
+        }
+
+        // Custom category context menu offers Hide category, Rename…, Delete category.
+        app.actions.clear();
+        click_at(work.center(), right, &mut |e| run(&mut app, e));
+        for _ in 0..4 {
+            shapes = run(&mut app, Vec::new());
+        }
+        assert!(find_text_rect(&shapes, "Hide category").is_some());
+        assert!(find_text_rect(&shapes, "Delete category").is_some());
+        let rename_rect = find_text_rect(&shapes, "Rename…").expect("Rename… shown");
+        click_at(rename_rect.center(), left, &mut |e| run(&mut app, e));
+        assert_eq!(app.label_editing, Some(("work".into(), "Work".into())));
+        assert!(app.actions.contains(&Action::ShowDialog(Dialog::Labels)));
+    }
+
+    #[test]
+    fn title_menu_categories_submenu_toggles_keep_open_and_manage_opens_dialog() {
+        let (_directory, mut app, _ids, ctx) = rail_app(2);
+        app.labels = vec![crate::model::Label {
+            id: "work".into(),
+            name: "Work".into(),
+            color_hex: "#3b82f6".into(),
+            created_at: 1,
+        }];
+        let mut run = |app: &mut App, events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| title_menu(app, ui, 0.0, false),
+            );
+            output.textures_delta.clear();
+            output.shapes
+        };
+        let left = egui::PointerButton::Primary;
+        run(&mut app, Vec::new());
+        let trigger = ctx.read_response(title_menu_id()).unwrap().rect;
+        click_at(trigger.center(), left, &mut |e| run(&mut app, e));
+        let mut shapes = Vec::new();
+        for _ in 0..4 {
+            shapes = run(&mut app, Vec::new());
+        }
+        assert!(find_text_rect(&shapes, "Categories").is_some());
+        let sub_rect = ctx
+            .data(|data| data.get_temp::<Rect>(categories_submenu_id()))
+            .expect("Categories submenu rect recorded");
+        for _ in 0..4 {
+            shapes = run(&mut app, vec![egui::Event::PointerMoved(sub_rect.center())]);
+        }
+        let unread_rect = find_text_rect(&shapes, "Unread").expect("Unread toggle shown");
+        let work_rect = find_text_rect(&shapes, "Work").expect("Work toggle shown");
+        let manage_rect =
+            find_text_rect(&shapes, "Manage categories…").expect("Manage categories… shown");
+
+        // Toggle Unread off; menu remains open.
+        app.actions.clear();
+        click_at(unread_rect.center(), left, &mut |e| run(&mut app, e));
+        assert!(
+            app.actions
+                .contains(&Action::ToggleCategoryVisibility("unread".into()))
+        );
+        for action in std::mem::take(&mut app.actions) {
+            app.apply(action, &ctx);
+        }
+        assert!(app.is_filter_hidden(ChatFilter::Unread));
+        assert!(
+            egui::Popup::is_any_open(&ctx),
+            "menu stays open after toggling Unread"
+        );
+
+        // Toggle Work off in the same menu visit; menu still stays open.
+        click_at(work_rect.center(), left, &mut |e| run(&mut app, e));
+        assert!(
+            app.actions
+                .contains(&Action::ToggleCategoryVisibility("label:work".into()))
+        );
+        for action in std::mem::take(&mut app.actions) {
+            app.apply(action, &ctx);
+        }
+        assert!(app.is_label_hidden("work"));
+        assert!(
+            egui::Popup::is_any_open(&ctx),
+            "menu stays open after toggling Work"
+        );
+
+        // Manage categories… opens the manager dialog and closes the menu.
+        click_at(manage_rect.center(), left, &mut |e| run(&mut app, e));
+        assert!(app.actions.contains(&Action::ShowDialog(Dialog::Labels)));
+        for _ in 0..2 {
+            run(&mut app, Vec::new());
+        }
+        assert!(
+            !egui::Popup::is_any_open(&ctx),
+            "Manage categories… closes the menu"
+        );
     }
 }

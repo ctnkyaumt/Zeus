@@ -3214,30 +3214,28 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                     chat,
                     messages: vec!["ada-format".to_owned()],
                 });
-                app.forward_limit = crate::model::FORWARD_LIMIT;
+                app.forward_tab = crate::model::ForwardTab::Chats;
                 match part {
                     "forward-selected" | "forward-review" => {
                         app.forward_recipients =
                             vec![SAMPLES[0].id.to_owned(), SAMPLES[1].id.to_owned()];
                         app.forward_reviewing = part == "forward-review";
                     }
-                    // As many recipients as WhatsApp allows, with the note
-                    // saying so.
+                    // Over the pacing threshold, showing the sequential pacing note.
                     "forward-full" => {
                         let writable: Vec<_> = app
                             .chats
                             .iter()
-                            .filter(|chat| chat.can_send())
+                            .filter(|chat| chat.can_send() && !chat.locked)
                             .map(|chat| chat.id.clone())
                             .collect();
                         app.forward_recipients = writable
                             .into_iter()
-                            .take(crate::model::FORWARD_LIMIT)
+                            .take(crate::model::FORWARD_PACING_THRESHOLD + 1)
                             .collect();
                     }
-                    // A message forwarded many times, which goes to one chat.
+                    // Single selected recipient.
                     "forward-once" => {
-                        app.forward_limit = 1;
                         app.forward_recipients = vec![SAMPLES[0].id.to_owned()];
                     }
                     _ => {}
@@ -7490,7 +7488,6 @@ mod tests {
                 app.locale = crate::i18n::Locale::PortugueseBrazil;
                 apply_flags(&mut app, Some(page));
                 let selected = app.forward_recipients.clone();
-                let limit = app.forward_limit;
                 for i in 0..12 {
                     app.chats.push(Chat::new(
                         format!("{}@s.whatsapp.net", 100 + i),
@@ -7529,7 +7526,6 @@ mod tests {
                     "recipient list collapsed: {page} {size:?}"
                 );
                 assert_eq!(app.forward_recipients, selected);
-                assert_eq!(app.forward_limit, limit);
                 assert!(
                     !app.backend
                         .take_demo_commands()

@@ -10,12 +10,12 @@ use egui::{Color32, CornerRadius, Rect, Sense, Stroke, pos2, vec2};
 
 use crate::app::App;
 use crate::i18n::{Locale, gettext, ngettext, pgettext};
-use crate::model::{Action, Chat, Dialog, Label};
+use crate::model::{Action, Chat, ChatFilter, Dialog, Label, ListFilter};
 use crate::theme::{self, Icon, Palette};
 
 use super::controls;
 use super::focus::{Stop, TabStop};
-use super::widgets;
+use super::widgets::{self, FrostedPopup};
 
 /// Colours offered when a label is made or edited.
 pub const PRESET_COLORS: [&str; 10] = [
@@ -28,11 +28,6 @@ const ROW_HEIGHT: f32 = 34.0;
 /// Stable label-chip id used by interaction tests.
 pub fn chip_id(label: &str) -> egui::Id {
     egui::Id::new(("label-chip", label))
-}
-
-/// Stable id for the label chip row, used by interaction tests.
-pub fn chip_row_id() -> egui::Id {
-    egui::Id::new("label-chip-row")
 }
 
 /// Stable id for the manager's name field.
@@ -89,42 +84,14 @@ fn active_label(app: &App) -> Option<String> {
     app.label_filter.clone()
 }
 
-/// A row of label chips under the built-in ones, once there is a label.
-///
-/// The row has no All chip of its own: a label is one more choice beside the
-/// built-in chips, so picking it lets go of them, picking one of them lets go
-/// of it, and All above shows every chat again.
-pub fn chip_row(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
-    // The row appears with the labels, not before them.
-    if app.labels.is_empty() {
-        return;
-    }
-    ui.add_space(4.0);
-    let row = widgets::chip_scroll_row(ui, "label-chips", |ui| {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing = vec2(4.0, 6.0);
-            label_chips(app, ui, palette);
-            ui.add_space(crate::theme::SPACE_XS);
-        });
-    });
-    let hidden = row.content_size.x - row.state.offset.x - row.inner_rect.width();
-    if hidden > 0.5 && !palette.vibrant() {
-        widgets::fade_right(
-            ui,
-            super::widgets::chip_band(&row),
-            super::chats::CHIP_FADE,
-            palette.sidebar(),
-        );
-    }
-    ui.ctx()
-        .data_mut(|data| data.insert_temp(chip_row_id(), row.inner_rect));
-}
-
-fn label_chips(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
+/// Visible custom category chips drawn inline in the chat list's filter row.
+pub(super) fn inline_chips(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
     let active = active_label(app);
+    let locale = app.locale;
     let rows: Vec<(String, String, usize, Color32)> = app
         .labels
         .iter()
+        .filter(|label| !app.is_label_hidden(&label.id))
         .map(|label| {
             (
                 label.id.clone(),
@@ -134,42 +101,63 @@ fn label_chips(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
             )
         })
         .collect();
+    let hide_label = gettext(locale, "Hide category");
+    let rename_label = gettext(locale, "Rename…");
+    let delete_label = gettext(locale, "Delete category");
+    let menu_items = [hide_label.as_ref(), rename_label.as_ref(), delete_label.as_ref()];
+    let menu_width = widgets::menu_width(ui, &menu_items, true);
     let mut pick: Option<Option<String>> = None;
+    let mut rename: Option<(String, String)> = None;
     for (index, (id, name, count, color)) in rows.into_iter().enumerate() {
         let selected = active.as_deref() == Some(id.as_str());
         let chip = widgets::dotted_chip(ui, palette, Some(color), &name, count, selected)
             .tab_stop(Stop::Label(u8::try_from(index).unwrap_or(u8::MAX)));
         ui.ctx()
             .data_mut(|data| data.insert_temp(chip_id(&id), chip.rect));
+        egui::Popup::context_menu(&chip)
+            .width(menu_width)
+            .show_tight(ui.ctx(), palette, |ui| {
+                if widgets::menu_item(ui, palette, Some(Icon::EyeOff), hide_label.as_ref()) {
+                    if let Some(key) = ListFilter::key(ChatFilter::All, Some(&id)) {
+                        app.actions.push(Action::ToggleCategoryVisibility(key));
+                    }
+                    ui.close();
+                }
+                if widgets::menu_item(ui, palette, Some(Icon::Pencil), rename_label.as_ref()) {
+                    rename = Some((id.clone(), name.clone()));
+                    app.actions.push(Action::ShowDialog(Dialog::Labels));
+                    ui.close();
+                }
+                widgets::menu_separator(ui, palette);
+                if widgets::menu_item_danger(
+                    ui,
+                    palette,
+                    Some(Icon::Trash),
+                    delete_label.as_ref(),
+                    true,
+                ) {
+                    app.actions.push(Action::DeleteLabel(id.clone()));
+                    ui.close();
+                }
+            });
         if chip.clicked() {
             // A second click on the active chip returns to every chat, the
             // way the other chips behave.
             pick = Some((!selected).then_some(id));
         }
     }
-    let locale = app.locale;
-    if theme::icon_button(
-        ui,
-        Icon::Plus,
-        15.0,
-        palette.secondary,
-        palette.text,
-        &gettext(locale, "Manage labels"),
-    )
-    .tab_stop(Stop::ManageLabels)
-    .clicked()
-    {
-        app.actions.push(Action::ShowDialog(Dialog::Labels));
+    if let Some(editing) = rename {
+        app.label_editing = Some(editing);
     }
     if let Some(label) = pick {
         app.actions.push(Action::SelectLabel(label));
     }
 }
 
-/// The labels a chat wears, as a submenu of the chat's context menu.
+/// The categories a chat wears, as a submenu of the chat's context menu.
 pub fn chat_menu(app: &mut App, ui: &mut egui::Ui, chat: &Chat, palette: &Palette) {
     let locale = app.locale;
-    let manage = gettext(locale, "Manage labels…");
+    let manage = gettext(locale, "Manage categories…");
     // Owned, since the rows below change `app`.
     let names: Vec<String> = app.labels.iter().map(|label| label.name.clone()).collect();
     let items: Vec<&str> = names
@@ -181,7 +169,7 @@ pub fn chat_menu(app: &mut App, ui: &mut egui::Ui, chat: &Chat, palette: &Palett
         ui,
         palette,
         Icon::Tag,
-        &gettext(locale, "Labels"),
+        &gettext(locale, "Categories"),
         &items,
         |ui| {
             let labels: Vec<(String, String, bool)> = app
@@ -226,7 +214,7 @@ pub fn manager(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
     ui.horizontal(|ui| {
         theme::text(
             ui,
-            gettext(locale, "Labels"),
+            gettext(locale, "Categories"),
             theme::bold(theme::TEXT_TITLE),
             palette.text,
         );
@@ -249,7 +237,7 @@ pub fn manager(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
         ui,
         gettext(
             locale,
-            "Labels stay on this computer. They do not reach your phone or anyone you chat with.",
+            "Categories stay on this computer. They do not reach your phone or anyone you chat with.",
         ),
         theme::regular(theme::TEXT_CAPTION),
         palette.dim,
@@ -260,14 +248,14 @@ pub fn manager(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
     if full {
         theme::paragraph(
             ui,
-            gettext(locale, "You have {limit} labels, the most Zeus keeps.")
+            gettext(locale, "You have {limit} categories, the most Zeus keeps.")
                 .replace("{limit}", &crate::archive::LABEL_LIMIT.to_string()),
             theme::regular(theme::TEXT_CAPTION),
             palette.warning,
         );
     } else {
         ui.horizontal(|ui| {
-            let hint = gettext(locale, "New label");
+            let hint = gettext(locale, "New category");
             let field = controls::Field::new(&mut app.label_name)
                 .id(name_field_id())
                 .hint(&hint)
@@ -313,7 +301,7 @@ pub fn manager(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
             ui,
             gettext(
                 locale,
-                "No labels yet. Create one above, then add chats to it from their right-click menu.",
+                "No categories yet. Create one above, then add chats to it from their right-click menu.",
             ),
             theme::regular(theme::TEXT_CONTROL),
             palette.dim,
@@ -454,7 +442,7 @@ pub fn manager(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
             egui::Id::new(("label-delete", &label.id)),
             Sense::click(),
         );
-        let remove = gettext(locale, "Delete this label. Its chats keep their messages.");
+        let remove = gettext(locale, "Delete this category. Its chats keep their messages.");
         trash.widget_info(|| {
             egui::WidgetInfo::labeled(egui::WidgetType::Button, true, remove.as_ref())
         });
@@ -567,16 +555,15 @@ mod tests {
         }
     }
 
-    /// Draws the label chips once, so their rects are recorded.
+    /// Draws the unified filter and category chip strip once, so rects are recorded.
     fn draw(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) {
         let input = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(420.0, 240.0))),
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(560.0, 240.0))),
             events,
             ..Default::default()
         };
-        let palette = app.palette;
         let mut output = ctx.run_ui(input, |ui| {
-            chip_row(app, ui, &palette);
+            super::chats::filter_chips(app, ui);
         });
         output.textures_delta.clear();
     }
@@ -629,25 +616,26 @@ mod tests {
     }
 
     #[test]
-    fn the_label_row_appears_with_the_first_label() {
+    fn custom_category_chips_join_the_unified_chip_row() {
         let directory = tempfile::tempdir().unwrap();
         let (mut app, _events) =
             App::headless(AppDirs::under(directory.path()), Settings::default());
         let ctx = egui::Context::default();
         app.attach(&ctx);
         draw(&mut app, &ctx, Vec::new());
-        let drawn = |ctx: &egui::Context, id| ctx.data(|data| data.get_temp::<Rect>(id)).is_some();
+        let drawn = |ctx: &egui::Context, id| ctx.data(|data| data.get_temp::<Rect>(id));
         assert!(
-            !drawn(&ctx, chip_row_id()),
-            "no label row before there is a label"
+            drawn(&ctx, super::chats::category_add_button_id()).is_some(),
+            "the + button is always drawn even before custom categories exist"
         );
         app.labels = vec![label("label-1", "Work")];
         draw(&mut app, &ctx, Vec::new());
-        assert!(drawn(&ctx, chip_row_id()), "the row appears with a label");
-        assert!(
-            drawn(&ctx, chip_id("label-1")),
-            "each label gets its own chip"
-        );
+        let all = drawn(&ctx, super::chats::filter_chip_id(ChatFilter::All)).unwrap();
+        let work = drawn(&ctx, chip_id("label-1")).expect("each category gets its own chip");
+        let add = drawn(&ctx, super::chats::category_add_button_id()).unwrap();
+        assert!((work.top() - all.top()).abs() < 0.5);
+        assert!((add.top() - all.top()).abs() < 0.5);
+        assert!(work.left() < add.left());
     }
 
     #[test]

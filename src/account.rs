@@ -187,7 +187,13 @@ impl Account {
             .as_deref()
             .and_then(crate::model::ListFilter::parse)
         {
-            Some(crate::model::ListFilter::Chip(chip)) => chip,
+            Some(crate::model::ListFilter::Chip(chip))
+                if chip.key().is_none_or(|key| {
+                    !settings.hidden_categories.iter().any(|entry| entry == key)
+                }) =>
+            {
+                chip
+            }
             _ => ChatFilter::All,
         };
         let call_filter = crate::model::CallFilter::parse(settings.call_filter.as_deref());
