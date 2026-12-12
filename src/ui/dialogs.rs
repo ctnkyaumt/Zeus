@@ -786,10 +786,8 @@ fn forward_tabs(app: &mut App, ui: &mut egui::Ui) {
     let seg_width = (max_label + 28.0)
         .max(92.0)
         .min(((ui.available_width() - pad * 2.0) / 2.0).max(40.0));
-    let (outer, _) = ui.allocate_exact_size(
-        vec2(seg_width * 2.0 + pad * 2.0, height),
-        Sense::hover(),
-    );
+    let (outer, _) =
+        ui.allocate_exact_size(vec2(seg_width * 2.0 + pad * 2.0, height), Sense::hover());
     ui.painter()
         .rect_filled(outer, outer.height() / 2.0, palette.surface);
     ui.painter().rect_stroke(
@@ -1194,10 +1192,8 @@ fn forward_categories(app: &mut App, ui: &mut egui::Ui, footer_rect: Rect, show_
                                 palette.accent
                             };
                             ui.painter().circle_filled(badge_center, side / 2.0, fill);
-                            let icon_rect = egui::Rect::from_center_size(
-                                badge_center,
-                                egui::Vec2::splat(18.0),
-                            );
+                            let icon_rect =
+                                egui::Rect::from_center_size(badge_center, egui::Vec2::splat(18.0));
                             icon.image(tint, 18.0).paint_at(ui, icon_rect);
                         }
                     }
@@ -3004,14 +3000,12 @@ mod tests {
                 .data(|data| data.get_temp::<egui::Rect>(egui::Id::new(("forward-recipient", &id))))
                 .expect("recipient row drawn");
             click_at(&mut app, &ctx, size, rect.center());
-            let actions = std::mem::take(&mut app.actions);
+            let expected = crate::model::Action::ToggleForwardRecipient(id);
             assert!(
-                actions.contains(&crate::model::Action::ToggleForwardRecipient(id.clone())),
+                app.actions.contains(&expected),
                 "row {index} must remain selectable above 5"
             );
-            for action in actions {
-                app.apply(action, &ctx);
-            }
+            app.apply_actions(&ctx);
             draw_forward(&mut app, &ctx, size, Vec::new());
         }
         assert_eq!(app.forward_recipients.len(), 6);
@@ -3069,11 +3063,12 @@ mod tests {
             for index in 0..7 {
                 let mut chat =
                     Chat::new(format!("c{index}@s.whatsapp.net"), format!("Chat {index}"));
+                let id = chat.id.clone();
                 chat.labels = vec!["vip".into()];
                 chat.favorite = true;
                 chat.last_activity = 100 - i64::from(index);
                 app.chats.push(chat);
-                app.forward_recipients.push(chat.id);
+                app.forward_recipients.push(id);
             }
             app.forward_tab = tab;
             app.dialog = Some(crate::model::Dialog::Forward {

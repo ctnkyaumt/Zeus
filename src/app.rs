@@ -3140,11 +3140,14 @@ impl App {
             self.label_editing = None;
         }
         let before = self.account().settings.hidden_categories.len();
-        self.account_mut().settings.hidden_categories.retain(|entry| {
-            entry
-                .strip_prefix("label:")
-                .is_none_or(|id| known.iter().any(|existing| existing == id))
-        });
+        self.account_mut()
+            .settings
+            .hidden_categories
+            .retain(|entry| {
+                entry
+                    .strip_prefix("label:")
+                    .is_none_or(|id| known.iter().any(|existing| existing == id))
+            });
         if self.account().settings.hidden_categories.len() != before {
             self.account_mut().mark_settings_dirty();
         }
@@ -8779,7 +8782,10 @@ impl App {
                 if members.is_empty() {
                     return;
                 }
-                if members.iter().all(|id| self.forward_recipients.contains(id)) {
+                if members
+                    .iter()
+                    .all(|id| self.forward_recipients.contains(id))
+                {
                     self.forward_recipients.retain(|id| !members.contains(id));
                 } else {
                     for id in members {
@@ -15038,15 +15044,24 @@ mod tests {
         ];
         app.apply(Action::ShowDialog(forward_dialog(&["m"])), &ctx);
 
-        app.apply(Action::ToggleForwardCategory(ForwardCategory::Favorites), &ctx);
+        app.apply(
+            Action::ToggleForwardCategory(ForwardCategory::Favorites),
+            &ctx,
+        );
         assert_eq!(app.forward_recipients, ["fav-a", "fav-b@g.us"]);
 
         // Adding Groups merges cleanly without duplicating fav-b@g.us.
         app.apply(Action::ToggleForwardCategory(ForwardCategory::Groups), &ctx);
-        assert_eq!(app.forward_recipients, ["fav-a", "fav-b@g.us", "grp-1@g.us"]);
+        assert_eq!(
+            app.forward_recipients,
+            ["fav-a", "fav-b@g.us", "grp-1@g.us"]
+        );
 
         // Deselecting Favorites removes both fav-a and fav-b@g.us, leaving grp-1@g.us.
-        app.apply(Action::ToggleForwardCategory(ForwardCategory::Favorites), &ctx);
+        app.apply(
+            Action::ToggleForwardCategory(ForwardCategory::Favorites),
+            &ctx,
+        );
         assert_eq!(app.forward_recipients, ["grp-1@g.us"]);
 
         // Deselecting Groups clears the rest.

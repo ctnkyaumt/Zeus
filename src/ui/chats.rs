@@ -4780,9 +4780,9 @@ mod tests {
             .collect();
         let ctx = egui::Context::default();
         app.attach(&ctx);
-        let mut leftover = Vec2::ZERO;
         // Narrow enough that the unified row scrolls.
         let mut frame = |events| {
+            let mut leftover = Vec2::ZERO;
             let mut output = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(220.0, 400.0))),
@@ -4795,7 +4795,7 @@ mod tests {
                 },
             );
             output.textures_delta.clear();
-            output.shapes
+            (output.shapes, leftover)
         };
         frame(vec![]);
         let all = |ctx: &egui::Context| {
@@ -4840,7 +4840,7 @@ mod tests {
         // At rest, away from the row, no scroll bar shows.
         let mut shapes = Vec::new();
         for _ in 0..5 {
-            shapes = frame(vec![egui::Event::PointerMoved(egui::pos2(110.0, 380.0))]);
+            (shapes, _) = frame(vec![egui::Event::PointerMoved(egui::pos2(110.0, 380.0))]);
         }
         let resting = bars(&shapes);
         assert!(
@@ -4852,13 +4852,13 @@ mod tests {
         // the row scrolls on.
         let pointer = egui::pos2(all(&ctx).center().x.min(180.0), all(&ctx).center().y);
         for _ in 0..5 {
-            shapes = frame(vec![egui::Event::PointerMoved(pointer)]);
+            (shapes, _) = frame(vec![egui::Event::PointerMoved(pointer)]);
         }
         let shown = bars(&shapes);
         assert!(shown.is_empty(), "a hovered chip row shows bars: {shown:?}");
 
         // Scrolling left while clamped at offset 0 still consumes delta.
-        frame(vec![
+        let (_, leftover) = frame(vec![
             egui::Event::PointerMoved(pointer),
             egui::Event::MouseWheel {
                 unit: egui::MouseWheelUnit::Point,
@@ -4872,7 +4872,7 @@ mod tests {
         let before = all(&ctx).left();
         // The middle of the row.
         let pointer = egui::pos2(110.0, all(&ctx).center().y);
-        frame(vec![
+        let (_, leftover) = frame(vec![
             egui::Event::PointerMoved(pointer),
             egui::Event::MouseWheel {
                 unit: egui::MouseWheelUnit::Point,
@@ -5186,7 +5186,7 @@ mod tests {
             color_hex: "#3b82f6".into(),
             created_at: 1,
         }];
-        let mut frame = |app: &mut App, events| {
+        let frame = |app: &mut App, events| {
             let mut output = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 240.0))),
@@ -5196,10 +5196,7 @@ mod tests {
                 |ui| filter_chips(app, ui),
             );
             output.textures_delta.clear();
-            let actions = std::mem::take(&mut app.actions);
-            for action in actions {
-                app.apply(action, &ctx);
-            }
+            app.apply_actions(&ctx);
             output.shapes
         };
         let chip_rect = |id| ctx.data(|data| data.get_temp::<Rect>(id));
@@ -5242,8 +5239,9 @@ mod tests {
             data.remove::<Rect>(filter_chip_id(ChatFilter::Groups));
             data.remove::<Rect>(super::labels::chip_id("work"));
         });
-        app.apply(Action::ToggleCategoryVisibility("groups".into()), &ctx);
-        app.apply(Action::ToggleCategoryVisibility("label:work".into()), &ctx);
+        app.actions.push(Action::ToggleCategoryVisibility("groups".into()));
+        app.actions.push(Action::ToggleCategoryVisibility("label:work".into()));
+        app.apply_actions(&ctx);
         frame(&mut app, Vec::new());
         assert!(chip_rect(filter_chip_id(ChatFilter::All)).is_some());
         assert!(chip_rect(category_add_button_id()).is_some());
@@ -5251,8 +5249,9 @@ mod tests {
         assert!(chip_rect(super::labels::chip_id("work")).is_none());
 
         // Unhiding restores them.
-        app.apply(Action::ToggleCategoryVisibility("groups".into()), &ctx);
-        app.apply(Action::ToggleCategoryVisibility("label:work".into()), &ctx);
+        app.actions.push(Action::ToggleCategoryVisibility("groups".into()));
+        app.actions.push(Action::ToggleCategoryVisibility("label:work".into()));
+        app.apply_actions(&ctx);
         frame(&mut app, Vec::new());
         assert!(chip_rect(filter_chip_id(ChatFilter::Groups)).is_some());
         assert!(chip_rect(super::labels::chip_id("work")).is_some());
@@ -5267,7 +5266,7 @@ mod tests {
             color_hex: "#3b82f6".into(),
             created_at: 1,
         }];
-        let mut run = |app: &mut App, events| {
+        let run = |app: &mut App, events| {
             let mut output = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 300.0))),
@@ -5335,7 +5334,7 @@ mod tests {
             color_hex: "#3b82f6".into(),
             created_at: 1,
         }];
-        let mut run = |app: &mut App, events| {
+        let run = |app: &mut App, events| {
             let mut output = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0))),
@@ -5374,9 +5373,7 @@ mod tests {
             app.actions
                 .contains(&Action::ToggleCategoryVisibility("unread".into()))
         );
-        for action in std::mem::take(&mut app.actions) {
-            app.apply(action, &ctx);
-        }
+        app.apply_actions(&ctx);
         assert!(app.is_filter_hidden(ChatFilter::Unread));
         assert!(
             egui::Popup::is_any_open(&ctx),
@@ -5389,9 +5386,7 @@ mod tests {
             app.actions
                 .contains(&Action::ToggleCategoryVisibility("label:work".into()))
         );
-        for action in std::mem::take(&mut app.actions) {
-            app.apply(action, &ctx);
-        }
+        app.apply_actions(&ctx);
         assert!(app.is_label_hidden("work"));
         assert!(
             egui::Popup::is_any_open(&ctx),

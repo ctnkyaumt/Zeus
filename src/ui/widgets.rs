@@ -4117,11 +4117,11 @@ mod tests {
         let ctx = egui::Context::default();
         theme::install(&ctx);
         let mut on = false;
-        let mut row_rect = Rect::NOTHING;
-        let mut popup_id = None;
         let mut open_cmd = Some(egui::SetOpenCommand::Bool(true));
-        let mut frame = |events| {
+        let mut frame = |on: &mut bool, events| {
             let mut clicked = false;
+            let mut row_rect = Rect::NOTHING;
+            let mut popup_id = None;
             let open_memory = open_cmd.take();
             let mut output = ctx.run_ui(
                 egui::RawInput {
@@ -4144,9 +4144,9 @@ mod tests {
                             &palette,
                             Some(Color32::from_rgb(59, 130, 246)),
                             "Work",
-                            on,
+                            *on,
                         ) {
-                            on = !on;
+                            *on = !*on;
                             clicked = true;
                         }
                         row_rect = Rect::from_min_size(before, vec2(ui.available_width(), 28.0));
@@ -4154,27 +4154,33 @@ mod tests {
                 },
             );
             output.textures_delta.clear();
-            clicked
+            (clicked, popup_id, row_rect)
         };
-        frame(Vec::new());
+        let (_, popup_id, row_rect) = frame(&mut on, Vec::new());
         assert_ne!(row_rect, Rect::NOTHING);
         assert!(egui::Popup::is_id_open(&ctx, popup_id.unwrap()));
         let pos = row_rect.center();
-        frame(vec![
-            egui::Event::PointerMoved(pos),
-            egui::Event::PointerButton {
+        frame(
+            &mut on,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let (clicked, popup_id, _) = frame(
+            &mut on,
+            vec![egui::Event::PointerButton {
                 pos,
                 button: egui::PointerButton::Primary,
-                pressed: true,
+                pressed: false,
                 modifiers: egui::Modifiers::NONE,
-            },
-        ]);
-        let clicked = frame(vec![egui::Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Primary,
-            pressed: false,
-            modifiers: egui::Modifiers::NONE,
-        }]);
+            }],
+        );
         assert!(clicked, "clicking the row reports true");
         assert!(on, "the toggle state flipped");
         assert!(
@@ -4207,9 +4213,9 @@ mod tests {
     #[test]
     fn wheel_sideways_handles_diagonal_deltas_and_consumes_at_edge() {
         let ctx = egui::Context::default();
-        let mut leftover = Vec2::ZERO;
-        let mut offset = 0.0_f32;
-        let mut frame = |events| {
+        let frame = |events| {
+            let mut leftover = Vec2::ZERO;
+            let mut offset = 0.0_f32;
             let mut output = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(120.0, 120.0))),
@@ -4227,13 +4233,14 @@ mod tests {
                 },
             );
             output.textures_delta.clear();
+            (offset, leftover)
         };
         let pointer = pos2(40.0, 14.0);
-        frame(vec![egui::Event::PointerMoved(pointer)]);
+        let (offset, _) = frame(vec![egui::Event::PointerMoved(pointer)]);
         assert_eq!(offset, 0.0);
 
         // At the left edge (offset == 0), scrolling further left still consumes delta.
-        frame(vec![
+        let (_, leftover) = frame(vec![
             egui::Event::PointerMoved(pointer),
             egui::Event::MouseWheel {
                 unit: egui::MouseWheelUnit::Point,
@@ -4254,8 +4261,11 @@ mod tests {
                 phase: egui::TouchPhase::Move,
             },
         ]);
-        frame(vec![egui::Event::PointerMoved(pointer)]);
-        assert!(offset > 1.0, "diagonal wheel scrolled right: offset={offset}");
+        let (offset, leftover) = frame(vec![egui::Event::PointerMoved(pointer)]);
+        assert!(
+            offset > 1.0,
+            "diagonal wheel scrolled right: offset={offset}"
+        );
         assert_eq!(leftover, Vec2::ZERO);
     }
 

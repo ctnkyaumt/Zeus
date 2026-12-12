@@ -15871,7 +15871,7 @@ mod tests {
     }
 
     /// A client that never dials out, and the folder its session lives in.
-    async fn offline_client() -> (Arc<Client>, tempfile::TempDir) {
+    pub(super) async fn offline_client() -> (Arc<Client>, tempfile::TempDir) {
         let directory = tempfile::tempdir().unwrap();
         let store = whatsapp_rust::store::SqliteStore::open(
             directory.path().join("session.db").to_str().unwrap(),

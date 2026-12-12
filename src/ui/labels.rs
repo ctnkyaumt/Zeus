@@ -104,7 +104,11 @@ pub(super) fn inline_chips(app: &mut App, ui: &mut egui::Ui, palette: &Palette) 
     let hide_label = gettext(locale, "Hide category");
     let rename_label = gettext(locale, "Rename…");
     let delete_label = gettext(locale, "Delete category");
-    let menu_items = [hide_label.as_ref(), rename_label.as_ref(), delete_label.as_ref()];
+    let menu_items = [
+        hide_label.as_ref(),
+        rename_label.as_ref(),
+        delete_label.as_ref(),
+    ];
     let menu_width = widgets::menu_width(ui, &menu_items, true);
     let mut pick: Option<Option<String>> = None;
     let mut rename: Option<(String, String)> = None;
@@ -442,7 +446,10 @@ pub fn manager(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
             egui::Id::new(("label-delete", &label.id)),
             Sense::click(),
         );
-        let remove = gettext(locale, "Delete this category. Its chats keep their messages.");
+        let remove = gettext(
+            locale,
+            "Delete this category. Its chats keep their messages.",
+        );
         trash.widget_info(|| {
             egui::WidgetInfo::labeled(egui::WidgetType::Button, true, remove.as_ref())
         });
@@ -545,6 +552,7 @@ mod tests {
     use crate::app::App;
     use crate::paths::AppDirs;
     use crate::settings::Settings;
+    use crate::ui::chats;
 
     fn label(id: &str, name: &str) -> Label {
         Label {
@@ -563,7 +571,7 @@ mod tests {
             ..Default::default()
         };
         let mut output = ctx.run_ui(input, |ui| {
-            super::chats::filter_chips(app, ui);
+            chats::filter_chips(app, ui);
         });
         output.textures_delta.clear();
     }
@@ -625,14 +633,14 @@ mod tests {
         draw(&mut app, &ctx, Vec::new());
         let drawn = |ctx: &egui::Context, id| ctx.data(|data| data.get_temp::<Rect>(id));
         assert!(
-            drawn(&ctx, super::chats::category_add_button_id()).is_some(),
+            drawn(&ctx, chats::category_add_button_id()).is_some(),
             "the + button is always drawn even before custom categories exist"
         );
         app.labels = vec![label("label-1", "Work")];
         draw(&mut app, &ctx, Vec::new());
-        let all = drawn(&ctx, super::chats::filter_chip_id(ChatFilter::All)).unwrap();
+        let all = drawn(&ctx, chats::filter_chip_id(ChatFilter::All)).unwrap();
         let work = drawn(&ctx, chip_id("label-1")).expect("each category gets its own chip");
-        let add = drawn(&ctx, super::chats::category_add_button_id()).unwrap();
+        let add = drawn(&ctx, chats::category_add_button_id()).unwrap();
         assert!((work.top() - all.top()).abs() < 0.5);
         assert!((add.top() - all.top()).abs() < 0.5);
         assert!(work.left() < add.left());
