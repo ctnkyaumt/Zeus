@@ -86,6 +86,10 @@ const RELINK_GRACE: Duration = Duration::from_millis(3_000);
 const UNPLAYED_RESTARTS_BEFORE_DEFAULT: usize = 3;
 /// How long a pump waits before reopening a device that would not open.
 const RETRY: Duration = Duration::from_millis(500);
+/// Maximum wait between retries when a device keeps failing to open.
+const MAX_RETRY: Duration = Duration::from_secs(5);
+/// Interval between silent frames while a microphone fails to open (60 ms at [`RATE`]).
+const FRAME_INTERVAL: Duration = Duration::from_millis(60);
 /// How long a reader waits for the microphone's next sample.
 const BACKOFF: Duration = Duration::from_millis(5);
 /// How long a microphone may deliver nothing before it is taken for gone and reopened.
@@ -419,8 +423,8 @@ impl Mic {
 
 fn open_microphone(device: Option<&str>) -> Result<Mic, String> {
     #[cfg(test)]
-    if let Some(microphone) = fake::open_microphone(device) {
-        return Ok(Mic::Fake(microphone));
+    if let Some(result) = fake::open_microphone(device) {
+        return result.map(Mic::Fake);
     }
     let target = match device {
         Some(id) => {
@@ -458,8 +462,8 @@ enum Sink {
 
 fn open_sink(device: Option<&str>, far_end: &FarEnd) -> Result<Sink, String> {
     #[cfg(test)]
-    if let Some(speaker) = fake::open_speaker(device) {
-        return Ok(Sink::Fake(speaker));
+    if let Some(result) = fake::open_speaker(device) {
+        return result.map(Sink::Fake);
     }
     let target = match device {
         Some(id) => {
@@ -657,29 +661,66 @@ async fn mic_pump(
     far_end: FarEnd,
 ) {
     let mut target = initial;
+    let mut last_error: Option<String> = None;
+    let mut retry = RETRY;
     loop {
         let reader = match MicReader::start(target.as_deref(), &far_end) {
             Ok(reader) => {
+                last_error = None;
+                retry = RETRY;
                 opens.fetch_add(1, Ordering::Relaxed);
                 reader
             }
             Err(error) => {
-                log::error!("[CALL] microphone stream failed: {error}");
+                if last_error.as_deref() != Some(error.as_str()) {
+                    log::error!("[CALL] microphone stream failed: {error}");
+                    last_error = Some(error);
+                }
                 if target.is_some() {
                     // A device that is gone will not come back by being asked again.
                     log::warn!(
                         "[CALL] microphone {target:?} could not be opened; using the default input"
                     );
                     target = None;
+                    retry = RETRY;
                     let _ = fell.try_send(());
                 }
-                // The engine dropped its port: the call is over, so stop retrying an open that no
-                // one is waiting for rather than spinning on a dead device for the rest of the
-                // process' life.
-                if out.is_closed() {
+                // The engine dropped its port or the call stopped the pump: stop retrying rather
+                // than spinning on a dead device for the rest of the process' life.
+                if out.is_closed() || swaps.is_closed() {
                     return;
                 }
-                tokio::time::sleep(RETRY).await;
+                let deadline = tokio::time::Instant::now() + retry;
+                let mut sleep = std::pin::pin!(tokio::time::sleep_until(deadline));
+                let mut tick = tokio::time::interval(FRAME_INTERVAL);
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        biased;
+                        requested = swaps.recv() => {
+                            match requested {
+                                Ok(next) => {
+                                    log::info!("[CALL] microphone device changed to {next:?}");
+                                    target = next;
+                                    last_error = None;
+                                    retry = RETRY;
+                                    break;
+                                }
+                                Err(_) => return,
+                            }
+                        }
+                        _ = &mut sleep => {
+                            retry = (retry * 2).min(MAX_RETRY);
+                            break;
+                        }
+                        _ = tick.tick() => {
+                            match out.try_send(vec![0_i16; FRAME_SAMPLES]) {
+                                Ok(()) | Err(async_channel::TrySendError::Full(_)) => {}
+                                Err(async_channel::TrySendError::Closed(_)) => return,
+                            }
+                        }
+                    }
+                }
                 continue;
             }
         };
@@ -1035,31 +1076,54 @@ async fn play_pump(
         relink,
     } = health;
     let mut target = initial;
+    let mut last_error: Option<String> = None;
+    let mut retry = RETRY;
     // Restarts in a row that never played a sample. Reset by any stream that plays one, so this
     // counts a device that is not there rather than a busy one.
     let mut unplayed = 0_usize;
     loop {
         let writer = match SpkWriter::start(target.as_deref(), Arc::clone(&relink), &far_end) {
             Ok(writer) => {
+                last_error = None;
+                retry = RETRY;
                 opens.fetch_add(1, Ordering::Relaxed);
                 writer
             }
             Err(error) => {
-                log::error!("[CALL] speaker stream failed: {error}");
+                if last_error.as_deref() != Some(error.as_str()) {
+                    log::error!("[CALL] speaker stream failed: {error}");
+                    last_error = Some(error);
+                }
                 if target.is_some() {
                     log::warn!(
                         "[CALL] speaker {target:?} could not be opened; using the default output"
                     );
                     target = None;
+                    retry = RETRY;
                     let _ = fell.try_send(());
                 }
-                // The engine dropped its port: the call is over, so stop retrying an open that no
-                // one is waiting for rather than spinning on a dead device for the rest of the
-                // process' life.
-                if rx.is_closed() {
+                // The engine dropped its port or the call stopped the pump: stop retrying rather
+                // than spinning on a dead device for the rest of the process' life.
+                if rx.is_closed() || swaps.is_closed() {
                     return;
                 }
-                tokio::time::sleep(RETRY).await;
+                tokio::select! {
+                    biased;
+                    requested = swaps.recv() => {
+                        match requested {
+                            Ok(next) => {
+                                log::info!("[CALL] speaker device changed to {next:?}");
+                                target = next;
+                                last_error = None;
+                                retry = RETRY;
+                            }
+                            Err(_) => return,
+                        }
+                    }
+                    _ = tokio::time::sleep(retry) => {
+                        retry = (retry * 2).min(MAX_RETRY);
+                    }
+                }
                 continue;
             }
         };
@@ -1383,6 +1447,7 @@ pub(crate) mod fake {
         channels: u16,
         rate: u32,
         gone: bool,
+        open_error: Option<String>,
     }
 
     /// The speaker a test supplies: what it was given, how far it played, and whether it drains.
@@ -1491,6 +1556,9 @@ pub(crate) mod fake {
     struct Installed {
         microphone: Option<Spec>,
         speaker: Option<Speaker>,
+        speaker_open_error: Option<String>,
+        mic_open_attempts: Arc<AtomicUsize>,
+        speaker_open_attempts: Arc<AtomicUsize>,
     }
 
     static INSTALLED: Mutex<Option<Installed>> = Mutex::new(None);
@@ -1501,6 +1569,36 @@ pub(crate) mod fake {
     /// A test's devices, installed for as long as this guard lives.
     pub(crate) struct Fixture {
         _alone: MutexGuard<'static, ()>,
+        mic_open_attempts: Arc<AtomicUsize>,
+        speaker_open_attempts: Arc<AtomicUsize>,
+    }
+
+    impl Fixture {
+        /// Makes every microphone open fail with `error` while set, or recover when `None`.
+        pub(crate) fn fail_microphone_open(&self, error: Option<&str>) {
+            let mut installed = INSTALLED.lock().unwrap_or_else(|error| error.into_inner());
+            if let Some(spec) = installed.as_mut().and_then(|item| item.microphone.as_mut()) {
+                spec.open_error = error.map(str::to_owned);
+            }
+        }
+
+        /// Makes every speaker open fail with `error` while set, or recover when `None`.
+        pub(crate) fn fail_speaker_open(&self, error: Option<&str>) {
+            let mut installed = INSTALLED.lock().unwrap_or_else(|error| error.into_inner());
+            if let Some(installed) = installed.as_mut() {
+                installed.speaker_open_error = error.map(str::to_owned);
+            }
+        }
+
+        /// How many times a test microphone open was attempted (including failures).
+        pub(crate) fn microphone_open_attempts(&self) -> usize {
+            self.mic_open_attempts.load(Ordering::Relaxed)
+        }
+
+        /// How many times a test speaker open was attempted (including failures).
+        pub(crate) fn speaker_open_attempts(&self) -> usize {
+            self.speaker_open_attempts.load(Ordering::Relaxed)
+        }
     }
 
     impl Drop for Fixture {
@@ -1532,40 +1630,64 @@ pub(crate) mod fake {
             open_pause: Arc::new(AtomicUsize::new(0)),
             failing: Arc::new(AtomicBool::new(false)),
         };
+        let mic_open_attempts = Arc::new(AtomicUsize::new(0));
+        let speaker_open_attempts = Arc::new(AtomicUsize::new(0));
         *INSTALLED.lock().unwrap_or_else(|error| error.into_inner()) = Some(Installed {
             microphone: Some(Spec {
                 samples,
                 channels,
                 rate,
                 gone: false,
+                open_error: None,
             }),
             speaker: Some(speaker.clone()),
+            speaker_open_error: None,
+            mic_open_attempts: Arc::clone(&mic_open_attempts),
+            speaker_open_attempts: Arc::clone(&speaker_open_attempts),
         });
-        (Fixture { _alone: alone }, speaker)
+        (
+            Fixture {
+                _alone: alone,
+                mic_open_attempts,
+                speaker_open_attempts,
+            },
+            speaker,
+        )
     }
 
     /// The microphone to hand a reader, if a test installed one.
-    pub(super) fn open_microphone(_device: Option<&str>) -> Option<Microphone> {
+    pub(super) fn open_microphone(_device: Option<&str>) -> Option<Result<Microphone, String>> {
         let installed = INSTALLED.lock().unwrap_or_else(|error| error.into_inner());
-        let spec = installed.as_ref()?.microphone.as_ref()?;
-        Some(Microphone {
+        let installed = installed.as_ref()?;
+        let spec = installed.microphone.as_ref()?;
+        installed.mic_open_attempts.fetch_add(1, Ordering::Relaxed);
+        if let Some(error) = &spec.open_error {
+            return Some(Err(error.clone()));
+        }
+        Some(Ok(Microphone {
             samples: spec.samples.clone(),
             channels: spec.channels,
             rate: spec.rate,
             at: 0,
             gone: spec.gone,
             opened: Instant::now(),
-        })
+        }))
     }
 
     /// The speaker to hand a writer, if a test installed one. Every open is recorded, which is how
     /// a rebind is told from a restart.
-    pub(super) fn open_speaker(device: Option<&str>) -> Option<Speaker> {
+    pub(super) fn open_speaker(device: Option<&str>) -> Option<Result<Speaker, String>> {
         // The install lock is not held across the pause, so a slow open cannot block another
         // thread that needs the fixture.
         let speaker = {
             let installed = INSTALLED.lock().unwrap_or_else(|error| error.into_inner());
-            installed.as_ref()?.speaker.clone()?
+            let installed = installed.as_ref()?;
+            let speaker = installed.speaker.as_ref()?.clone();
+            installed.speaker_open_attempts.fetch_add(1, Ordering::Relaxed);
+            if let Some(error) = &installed.speaker_open_error {
+                return Some(Err(error.clone()));
+            }
+            speaker
         };
         // The pause holds the pump inside this open, so a test that sets one can send selections
         // that the pump cannot yet read.
@@ -1579,7 +1701,7 @@ pub(crate) mod fake {
             .unwrap_or_else(|error| error.into_inner())
             .push(device.map(str::to_owned));
         speaker.failing.store(false, Ordering::Relaxed);
-        Some(speaker)
+        Some(Ok(speaker))
     }
 }
 
@@ -2251,6 +2373,151 @@ mod tests {
         }
         drop(output);
         assert!(speaker.played_count() > before, "the call kept playing");
+    }
+
+    async fn drain_closed(rx: &async_channel::Receiver<Vec<i16>>) -> bool {
+        let deadline = Duration::from_millis(500);
+        let started = Instant::now();
+        while let Some(left) = deadline.checked_sub(started.elapsed()) {
+            match tokio::time::timeout(left, rx.recv()).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(_)) => return true,
+                Err(_) => return false,
+            }
+        }
+        false
+    }
+
+    async fn wait_speaker_closed(tx: &async_channel::Sender<Vec<i16>>) -> bool {
+        let deadline = Duration::from_millis(500);
+        let started = Instant::now();
+        while !tx.is_closed() && started.elapsed() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tx.is_closed()
+    }
+
+    /// A microphone that refuses to open keeps feeding silent engine frames so the call does not
+    /// starve, and stops promptly once `stop` is called even while the engine still holds `rx`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failing_microphone_feeds_silence_and_stops_when_stopped() {
+        let (devices, _speaker) = fake::install(vec![0.1; 8], 1, RATE, (RATE, 1));
+        devices.fail_microphone_open(Some("Access is denied"));
+        let (mut input, rx) = AudioInput::spawn(None, &FarEnd::new());
+
+        for _ in 0..2 {
+            let frame = tokio::time::timeout(Duration::from_millis(500), rx.recv())
+                .await
+                .expect("a silent frame arrives before the retry window")
+                .expect("the microphone channel stays open");
+            assert_eq!(frame.len(), FRAME_SAMPLES);
+            assert!(frame.iter().all(|sample| *sample == 0), "fallback frame is silence");
+        }
+        assert_eq!(input.opens.load(Ordering::Relaxed), 0);
+        assert!(devices.microphone_open_attempts() >= 1);
+
+        input.stop();
+        assert!(drain_closed(&rx).await, "mic_pump exits once stop() is called");
+        assert!(rx.is_closed(), "the engine channel closed cleanly");
+    }
+
+    /// A speaker that refuses to open exits promptly when `stop` is called even while the engine
+    /// still holds `tx`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failing_speaker_stops_when_stopped() {
+        let (devices, _speaker) = fake::install(vec![0.0; 8], 1, RATE, (RATE, 1));
+        devices.fail_speaker_open(Some("Access is denied"));
+        let (mut output, tx) = AudioOutput::spawn(None, &FarEnd::new());
+
+        let deadline = Duration::from_secs(2);
+        let started = Instant::now();
+        while devices.speaker_open_attempts() < 1 && started.elapsed() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(devices.speaker_open_attempts() >= 1);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(output.opens.load(Ordering::Relaxed), 0);
+        assert!(!tx.is_closed());
+
+        output.stop();
+        assert!(wait_speaker_closed(&tx).await, "play_pump exits once stop() is called");
+        let send_result = tx.send(vec![0_i16; FRAME_SAMPLES]).await;
+        assert!(send_result.is_err(), "stopped output reports closed");
+    }
+
+    /// Switching devices wakes a failing microphone pump out of its retry wait and resumes audio.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failing_microphone_recovers_on_device_change() {
+        let (devices, _speaker) = fake::install(vec![0.25; 960], 1, RATE, (RATE, 1));
+        devices.fail_microphone_open(Some("Access is denied"));
+        let (mut input, rx) = AudioInput::spawn(None, &FarEnd::new());
+
+        let silent = tokio::time::timeout(Duration::from_millis(500), rx.recv())
+            .await
+            .expect("a silent frame arrives while failing")
+            .expect("channel stays open");
+        assert!(silent.iter().all(|sample| *sample == 0));
+
+        devices.fail_microphone_open(None);
+        input.bind(Some("Working microphone".to_owned()));
+
+        let mut heard = false;
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(2) {
+            match tokio::time::timeout(Duration::from_millis(250), rx.recv()).await {
+                Ok(Ok(frame)) if frame.iter().any(|sample| *sample != 0) => {
+                    heard = true;
+                    break;
+                }
+                Ok(Ok(_)) | Err(_) => {}
+                Ok(Err(_)) => break,
+            }
+        }
+        assert!(heard, "reconnecting a working device restores live audio");
+        assert!(input.opens.load(Ordering::Relaxed) >= 1);
+
+        input.stop();
+        assert!(drain_closed(&rx).await);
+    }
+
+    /// Switching devices wakes a failing speaker pump out of its retry wait and resumes playback.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failing_speaker_recovers_on_device_change() {
+        let (devices, speaker) = fake::install(vec![0.0; 8], 1, RATE, (RATE, 1));
+        devices.fail_speaker_open(Some("Access is denied"));
+        let (mut output, tx) = AudioOutput::spawn(None, &FarEnd::new());
+
+        let deadline = Duration::from_secs(2);
+        let started = Instant::now();
+        while devices.speaker_open_attempts() < 1 && started.elapsed() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(devices.speaker_open_attempts() >= 1);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        devices.fail_speaker_open(None);
+        let target = Some("Working speaker".to_owned());
+        output.bind(target.clone());
+
+        let started = Instant::now();
+        while !speaker.opened().contains(&target) && started.elapsed() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            speaker.opened().contains(&target),
+            "switching devices opens the selected speaker: {:?}",
+            speaker.opened()
+        );
+        let sent = tx.send(vec![100_i16; FRAME_SAMPLES]).await;
+        assert!(sent.is_ok(), "the channel stays open");
+        let started = Instant::now();
+        while speaker.written_count() < 1 && started.elapsed() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(speaker.written_count() >= 1);
+
+        output.stop();
+        assert!(wait_speaker_closed(&tx).await);
     }
 
     /// Opens the machine's own devices and reads real frames from the microphone.

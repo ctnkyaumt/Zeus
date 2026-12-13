@@ -21302,17 +21302,21 @@ mod receipt_tests {
         );
     }
 
-    /// Stores a text whose raw protobuf carries `score`, or none at all.
+    /// Stores a text whose raw protobuf carries `score`, or plain text when `None`.
     fn store_forwarded(worker: &Worker, id: &str, score: Option<u32>) {
-        let raw = score.map(|score| {
-            let mut context = wa::ContextInfo::default();
-            context.is_forwarded = Some(true);
-            context.forwarding_score = Some(score);
-            wa::Message::text_with_context("Forwarded fixture", context).encode_to_vec()
-        });
+        let message = match score {
+            Some(score) => {
+                let mut context = wa::ContextInfo::default();
+                context.is_forwarded = Some(true);
+                context.forwarding_score = Some(score);
+                wa::Message::text_with_context("Forwarded fixture", context)
+            }
+            None => wa::Message::text("Forwarded fixture"),
+        };
+        let raw = message.encode_to_vec();
         worker
             .archive
-            .insert_message(&own_message(id, 1), raw.as_deref())
+            .insert_message(&own_message(id, 1), Some(&raw))
             .unwrap();
     }
 

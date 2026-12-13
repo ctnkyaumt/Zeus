@@ -5239,8 +5239,10 @@ mod tests {
             data.remove::<Rect>(filter_chip_id(ChatFilter::Groups));
             data.remove::<Rect>(super::labels::chip_id("work"));
         });
-        app.actions.push(Action::ToggleCategoryVisibility("groups".into()));
-        app.actions.push(Action::ToggleCategoryVisibility("label:work".into()));
+        app.actions
+            .push(Action::ToggleCategoryVisibility("groups".into()));
+        app.actions
+            .push(Action::ToggleCategoryVisibility("label:work".into()));
         app.apply_actions(&ctx);
         frame(&mut app, Vec::new());
         assert!(chip_rect(filter_chip_id(ChatFilter::All)).is_some());
@@ -5249,8 +5251,10 @@ mod tests {
         assert!(chip_rect(super::labels::chip_id("work")).is_none());
 
         // Unhiding restores them.
-        app.actions.push(Action::ToggleCategoryVisibility("groups".into()));
-        app.actions.push(Action::ToggleCategoryVisibility("label:work".into()));
+        app.actions
+            .push(Action::ToggleCategoryVisibility("groups".into()));
+        app.actions
+            .push(Action::ToggleCategoryVisibility("label:work".into()));
         app.apply_actions(&ctx);
         frame(&mut app, Vec::new());
         assert!(chip_rect(filter_chip_id(ChatFilter::Groups)).is_some());
@@ -5260,6 +5264,8 @@ mod tests {
     #[test]
     fn chip_context_menus_offer_hide_rename_and_delete() {
         let (_directory, mut app, _ids, ctx) = rail_app(2);
+        let channel = Chat::new("120363000000000001@newsletter".into(), "News".into());
+        app.chats.push(channel);
         app.labels = vec![crate::model::Label {
             id: "work".into(),
             name: "Work".into(),

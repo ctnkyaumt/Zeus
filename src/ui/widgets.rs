@@ -2298,28 +2298,24 @@ pub fn chip_scroll_row<R>(
     id_salt: &str,
     add_contents: impl FnOnce(&mut Ui) -> R,
 ) -> egui::scroll_area::ScrollAreaOutput<R> {
-    let output = ui
-        .scope(|ui| {
-            ui.style_mut().always_scroll_the_only_direction = true;
-            egui::ScrollArea::horizontal()
-                .id_salt(id_salt)
-                .animated(false)
-                .auto_shrink([false, true])
-                // The fade at the cut edge says the row scrolls on; a bar is noise.
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                .show(ui, add_contents)
+    let output = egui::ScrollArea::horizontal()
+        .id_salt(id_salt)
+        .animated(false)
+        .auto_shrink([false, true])
+        // The fade at the cut edge says the row scrolls on; a bar is noise.
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+        // `wheel_sideways` handles mouse-wheel and touchpad scrolling across
+        // both frosted and non-frosted layers so diagonal deltas never cancel.
+        .scroll_source(egui::scroll_area::ScrollSource {
+            scroll_bar: false,
+            mouse_wheel: false,
+            ..Default::default()
         })
-        .inner;
+        .show(ui, add_contents);
     wheel_sideways(ui.ctx(), &output);
     output
 }
 
-/// Scrolls a chip row by the wheel or touchpad under the pointer, sideways
-/// or up and down, as egui would. egui gives a scroll area the wheel only
-/// when the pointer is over its layer as an `Area`, and the chat list's
-/// frosted header puts its chips on a layer of its own that is none: the
-/// wheel went to the list under it, and the chips never moved. Whatever
-/// egui already used is gone from the delta, so nothing scrolls twice.
 /// The band a chip row's chips take up. Its scroll area's inner rect can
 /// run on down the panel: a fade over all of it would darken the right edge
 /// of every chat row under the chips, and the wheel over any of them would
@@ -2329,6 +2325,12 @@ pub fn chip_band<R>(output: &egui::scroll_area::ScrollAreaOutput<R>) -> Rect {
     rect.with_max_y(rect.bottom().min(rect.top() + output.content_size.y))
 }
 
+/// Scrolls a chip row by the wheel or touchpad under the pointer, sideways
+/// or up and down. egui's built-in `ScrollArea` wheel handler ignores layers
+/// that are not an `Area` (such as the frosted chat-list header) and sums
+/// `x + y` when `always_scroll_the_only_direction` is set, cancelling equal
+/// opposite diagonal touchpad deltas; `chip_scroll_row` disables it so this
+/// function handles the wheel uniformly everywhere.
 fn wheel_sideways<R>(ctx: &egui::Context, output: &egui::scroll_area::ScrollAreaOutput<R>) {
     let Some(pointer) = ctx.pointer_hover_pos() else {
         return;
@@ -4117,12 +4119,11 @@ mod tests {
         let ctx = egui::Context::default();
         theme::install(&ctx);
         let mut on = false;
-        let mut open_cmd = Some(egui::SetOpenCommand::Bool(true));
         let mut frame = |on: &mut bool, events| {
             let mut clicked = false;
+            let mut button_rect = Rect::NOTHING;
             let mut row_rect = Rect::NOTHING;
             let mut popup_id = None;
-            let open_memory = open_cmd.take();
             let mut output = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 400.0))),
@@ -4131,13 +4132,14 @@ mod tests {
                 },
                 |ui| {
                     let button = ui.button("Open");
+                    button_rect = button.rect;
                     let popup = egui::Popup::menu(&button)
-                        .open_memory(open_memory)
-                        .at_position(pos2(20.0, 20.0))
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                         .width(200.0)
                         .frame(menu_frame(&palette));
                     popup_id = Some(popup.get_id());
                     popup.show(|ui| {
+                        let width = ui.available_width();
                         let before = ui.cursor().min;
                         if menu_toggle_row(
                             ui,
@@ -4149,16 +4151,43 @@ mod tests {
                             *on = !*on;
                             clicked = true;
                         }
-                        row_rect = Rect::from_min_size(before, vec2(ui.available_width(), 28.0));
+                        row_rect = Rect::from_min_size(before, vec2(width, 28.0));
                     });
                 },
             );
             output.textures_delta.clear();
-            (clicked, popup_id, row_rect)
+            (clicked, popup_id, button_rect, row_rect)
         };
-        let (_, popup_id, row_rect) = frame(&mut on, Vec::new());
+        let (_, popup_id, button_rect, _) = frame(&mut on, Vec::new());
+        let trigger = button_rect.center();
+        frame(
+            &mut on,
+            vec![
+                egui::Event::PointerMoved(trigger),
+                egui::Event::PointerButton {
+                    pos: trigger,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        frame(
+            &mut on,
+            vec![egui::Event::PointerButton {
+                pos: trigger,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let mut row_rect = Rect::NOTHING;
+        for _ in 0..4 {
+            (_, _, _, row_rect) = frame(&mut on, Vec::new());
+        }
         assert_ne!(row_rect, Rect::NOTHING);
         assert!(egui::Popup::is_id_open(&ctx, popup_id.unwrap()));
+
         let pos = row_rect.center();
         frame(
             &mut on,
@@ -4172,7 +4201,7 @@ mod tests {
                 },
             ],
         );
-        let (clicked, popup_id, _) = frame(
+        let (clicked, _, _, _) = frame(
             &mut on,
             vec![egui::Event::PointerButton {
                 pos,

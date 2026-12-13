@@ -15064,7 +15064,10 @@ mod tests {
         );
         assert_eq!(app.forward_recipients, ["grp-1@g.us"]);
 
-        // Deselecting Groups clears the rest.
+        // Toggling Groups adds the remaining member fav-b@g.us (partial -> full),
+        // and toggling Groups a second time clears all Groups members.
+        app.apply(Action::ToggleForwardCategory(ForwardCategory::Groups), &ctx);
+        assert_eq!(app.forward_recipients, ["grp-1@g.us", "fav-b@g.us"]);
         app.apply(Action::ToggleForwardCategory(ForwardCategory::Groups), &ctx);
         assert!(app.forward_recipients.is_empty());
     }
@@ -19573,13 +19576,35 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let (mut app, events) = App::headless(AppDirs::under(root.path()), Settings::default());
         let ctx = egui::Context::default();
-        app.labels = vec![label("label-1", "Work"), label("label-2", "Home")];
+        app.labels = vec![
+            label("label-1", "Work"),
+            label("label-2", "Home"),
+            label("label-3", "Travel"),
+        ];
         app.account_mut().settings.hidden_categories = vec![
             "unread".into(),
             "label:label-1".into(),
             "label:label-2".into(),
+            "label:label-3".into(),
         ];
         app.account_mut().settings_dirty = false;
+
+        // Pruning drops missing labels and marks account settings dirty.
+        app.apply_backend_event(
+            Event::Labels(vec![label("label-1", "Work"), label("label-2", "Home")]),
+            true,
+        );
+        assert_eq!(
+            app.account().settings.hidden_categories,
+            vec![
+                "unread".to_owned(),
+                "label:label-1".to_owned(),
+                "label:label-2".to_owned(),
+            ]
+        );
+        assert!(app.account().settings_dirty);
+
+        // Background frame processes queued events, prunes again, and flushes to disk.
         events
             .send(Event::Labels(vec![label("label-1", "Work")]))
             .unwrap();
@@ -19588,7 +19613,14 @@ mod tests {
             app.account().settings.hidden_categories,
             vec!["unread".to_owned(), "label:label-1".to_owned()]
         );
-        assert!(app.account().settings_dirty);
+        assert!(!app.account().settings_dirty);
+        assert!(app.files.flush(Duration::from_secs(10)));
+        let account_file = app.account().dirs.settings_file();
+        let reloaded = crate::settings::AccountSettings::load(&account_file);
+        assert_eq!(
+            reloaded.hidden_categories,
+            vec!["unread".to_owned(), "label:label-1".to_owned()]
+        );
     }
 
     #[test]
