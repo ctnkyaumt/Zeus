@@ -4119,7 +4119,7 @@ mod tests {
         let ctx = egui::Context::default();
         theme::install(&ctx);
         let mut on = false;
-        let mut frame = |on: &mut bool, events| {
+        let frame = |on: &mut bool, events| {
             let mut clicked = false;
             let mut button_rect = Rect::NOTHING;
             let mut row_rect = Rect::NOTHING;
