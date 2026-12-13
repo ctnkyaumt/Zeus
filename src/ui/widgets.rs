@@ -4241,8 +4241,7 @@ mod tests {
 
     #[test]
     fn wheel_sideways_handles_diagonal_deltas_and_consumes_at_edge() {
-        let ctx = egui::Context::default();
-        let frame = |events| {
+        let run_case = |ctx: &egui::Context, events| -> (f32, Vec2) {
             let mut leftover = Vec2::ZERO;
             let mut offset = 0.0_f32;
             let mut output = ctx.run_ui(
@@ -4265,32 +4264,43 @@ mod tests {
             (offset, leftover)
         };
         let pointer = pos2(40.0, 14.0);
-        let (offset, _) = frame(vec![egui::Event::PointerMoved(pointer)]);
-        assert_eq!(offset, 0.0);
+        let hover = || vec![egui::Event::PointerMoved(pointer)];
 
         // At the left edge (offset == 0), scrolling further left still consumes delta.
-        let (_, leftover) = frame(vec![
-            egui::Event::PointerMoved(pointer),
-            egui::Event::MouseWheel {
-                unit: egui::MouseWheelUnit::Point,
-                delta: vec2(0.0, 80.0),
-                modifiers: egui::Modifiers::NONE,
-                phase: egui::TouchPhase::Move,
-            },
-        ]);
+        let ctx_edge = egui::Context::default();
+        let (offset, _) = run_case(&ctx_edge, hover());
+        assert_eq!(offset, 0.0);
+        let (_, leftover) = run_case(
+            &ctx_edge,
+            vec![
+                egui::Event::PointerMoved(pointer),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0.0, 80.0),
+                    modifiers: egui::Modifiers::NONE,
+                    phase: egui::TouchPhase::Move,
+                },
+            ],
+        );
         assert_eq!(leftover, Vec2::ZERO);
 
         // Equal opposite diagonal components (x = -30, y = 30) must not cancel out.
-        frame(vec![
-            egui::Event::PointerMoved(pointer),
-            egui::Event::MouseWheel {
-                unit: egui::MouseWheelUnit::Point,
-                delta: vec2(-30.0, 30.0),
-                modifiers: egui::Modifiers::NONE,
-                phase: egui::TouchPhase::Move,
-            },
-        ]);
-        let (offset, leftover) = frame(vec![egui::Event::PointerMoved(pointer)]);
+        let ctx_diag = egui::Context::default();
+        let (offset, _) = run_case(&ctx_diag, hover());
+        assert_eq!(offset, 0.0);
+        run_case(
+            &ctx_diag,
+            vec![
+                egui::Event::PointerMoved(pointer),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(-30.0, 30.0),
+                    modifiers: egui::Modifiers::NONE,
+                    phase: egui::TouchPhase::Move,
+                },
+            ],
+        );
+        let (offset, leftover) = run_case(&ctx_diag, hover());
         assert!(
             offset > 1.0,
             "diagonal wheel scrolled right: offset={offset}"

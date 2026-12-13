@@ -1683,7 +1683,9 @@ pub(crate) mod fake {
             let installed = INSTALLED.lock().unwrap_or_else(|error| error.into_inner());
             let installed = installed.as_ref()?;
             let speaker = installed.speaker.as_ref()?.clone();
-            installed.speaker_open_attempts.fetch_add(1, Ordering::Relaxed);
+            installed
+                .speaker_open_attempts
+                .fetch_add(1, Ordering::Relaxed);
             if let Some(error) = &installed.speaker_open_error {
                 return Some(Err(error.clone()));
             }
@@ -2411,13 +2413,19 @@ mod tests {
                 .expect("a silent frame arrives before the retry window")
                 .expect("the microphone channel stays open");
             assert_eq!(frame.len(), FRAME_SAMPLES);
-            assert!(frame.iter().all(|sample| *sample == 0), "fallback frame is silence");
+            assert!(
+                frame.iter().all(|sample| *sample == 0),
+                "fallback frame is silence"
+            );
         }
         assert_eq!(input.opens.load(Ordering::Relaxed), 0);
         assert!(devices.microphone_open_attempts() >= 1);
 
         input.stop();
-        assert!(drain_closed(&rx).await, "mic_pump exits once stop() is called");
+        assert!(
+            drain_closed(&rx).await,
+            "mic_pump exits once stop() is called"
+        );
         assert!(rx.is_closed(), "the engine channel closed cleanly");
     }
 
@@ -2440,7 +2448,10 @@ mod tests {
         assert!(!tx.is_closed());
 
         output.stop();
-        assert!(wait_speaker_closed(&tx).await, "play_pump exits once stop() is called");
+        assert!(
+            wait_speaker_closed(&tx).await,
+            "play_pump exits once stop() is called"
+        );
         let send_result = tx.send(vec![0_i16; FRAME_SAMPLES]).await;
         assert!(send_result.is_err(), "stopped output reports closed");
     }
