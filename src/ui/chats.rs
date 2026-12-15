@@ -1022,6 +1022,7 @@ fn search_and_filters(app: &mut App, ui: &mut egui::Ui) {
         response.request_focus();
     }
     filter_chips(app, ui);
+    category_sort_banner(app, ui);
 }
 
 /// A button on the right of the chat list header's first row.
@@ -1297,6 +1298,227 @@ pub fn filter_chip_id(filter: ChatFilter) -> egui::Id {
 /// Stable id of the inline `+` button at the end of the category chip strip.
 pub fn category_add_button_id() -> egui::Id {
     egui::Id::new("category-add-button")
+}
+
+/// Seconds a primary pointer press must hold within `LONG_PRESS_SLOP` (6 pt)
+/// before entering category reordering mode.
+pub const LONG_PRESS_SECS: f64 = 0.45;
+const LONG_PRESS_SLOP: f32 = 6.0;
+const SORT_LEAD: f32 = 38.0;
+const SORT_BANNER_HEIGHT: f32 = 38.0;
+const SORT_CONFIRM_GREEN: egui::Color32 = egui::Color32::from_rgb(34, 197, 94);
+const SORT_CONFIRM_GREEN_HOVER: egui::Color32 = egui::Color32::from_rgb(22, 163, 74);
+
+/// Stable id of the Option B sorting banner's green Done button, for tests.
+pub fn category_sort_confirm_id() -> egui::Id {
+    egui::Id::new("category-sort-confirm")
+}
+
+/// Stable id of the Option B sorting banner's Reset button, for tests.
+pub fn category_sort_reset_id() -> egui::Id {
+    egui::Id::new("category-sort-reset")
+}
+
+#[derive(Clone, PartialEq)]
+struct LongPressState {
+    chat: String,
+    started_at: f64,
+    origin: egui::Pos2,
+    cancelled: bool,
+}
+
+fn long_press_id() -> egui::Id {
+    egui::Id::new("chat-list-long-press")
+}
+
+fn long_press_consumed_id() -> egui::Id {
+    egui::Id::new("chat-list-long-press-consumed")
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct SortDrag {
+    chat: String,
+    index: usize,
+    dir: i8,
+}
+
+fn sort_drag_id() -> egui::Id {
+    egui::Id::new("chat-list-sort-drag")
+}
+
+/// Option B inline banner drawn below the filter chips while reordering a category.
+fn category_sort_banner(app: &mut App, ui: &mut egui::Ui) {
+    if !app.is_sorting_category() {
+        return;
+    }
+    let Some(sort) = app.category_sort.as_ref() else {
+        return;
+    };
+    let label = sort.label.clone();
+    let palette = app.palette;
+    let locale = app.locale;
+    ui.add_space(crate::theme::SPACE_S);
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(vec2(width, SORT_BANNER_HEIGHT), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        ui.painter().rect(
+            rect,
+            egui::CornerRadius::same(theme::RADIUS - 4),
+            palette.surface,
+            egui::Stroke::new(1.0, palette.outline),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let inner = Rect::from_min_max(
+        pos2(rect.left() + 10.0, rect.top() + 6.0),
+        pos2((rect.right() - 6.0).max(rect.left() + 10.0), rect.bottom() - 6.0),
+    );
+    let done_text = crate::i18n::gettext(locale, "Done");
+    let done_galley = ui.painter().layout_no_wrap(
+        done_text.to_string(),
+        theme::semibold(theme::TEXT_CAPTION),
+        egui::Color32::WHITE,
+    );
+    let done_icon = 13.0;
+    let done_pad_x = 10.0;
+    let done_gap = 4.0;
+    let done_w =
+        (done_pad_x * 2.0 + done_icon + done_gap + done_galley.size().x).min(inner.width());
+    let done_rect = Rect::from_min_size(
+        pos2(inner.right() - done_w, rect.center().y - 13.0),
+        vec2(done_w, 26.0),
+    );
+    let reset_text = crate::i18n::gettext(locale, "Reset");
+    let reset_galley = ui.painter().layout_no_wrap(
+        reset_text.to_string(),
+        theme::medium(theme::TEXT_CAPTION),
+        palette.secondary,
+    );
+    let reset_pad_x = 8.0;
+    let reset_w = (reset_pad_x * 2.0 + reset_galley.size().x)
+        .min((done_rect.left() - 4.0 - inner.left()).max(0.0));
+    let reset_rect = Rect::from_min_size(
+        pos2(done_rect.left() - 4.0 - reset_w, rect.center().y - 13.0),
+        vec2(reset_w, 26.0),
+    );
+
+    let confirm = ui
+        .interact(done_rect, category_sort_confirm_id(), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    theme::reveal_focus(&confirm);
+    theme::focus_outline(ui, confirm.id, done_rect, done_rect.height() / 2.0);
+    confirm.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), done_text.as_ref())
+    });
+    ui.ctx()
+        .data_mut(|data| data.insert_temp(category_sort_confirm_id(), done_rect));
+    if ui.is_rect_visible(done_rect) {
+        let fill = if confirm.hovered() || confirm.has_focus() {
+            SORT_CONFIRM_GREEN_HOVER
+        } else {
+            SORT_CONFIRM_GREEN
+        };
+        let dark_ink = egui::Color32::from_rgb(8, 28, 16);
+        let ink = if theme::contrast(dark_ink, fill)
+            >= theme::contrast(egui::Color32::WHITE, fill)
+        {
+            dark_ink
+        } else {
+            egui::Color32::WHITE
+        };
+        ui.painter()
+            .rect_filled(done_rect, done_rect.height() / 2.0, fill);
+        let icon_rect = Rect::from_center_size(
+            pos2(
+                done_rect.left() + done_pad_x + done_icon * 0.5,
+                done_rect.center().y,
+            ),
+            Vec2::splat(done_icon),
+        );
+        Icon::Check.image(ink, done_icon).paint_at(ui, icon_rect);
+        let text_pos = pos2(
+            done_rect.left() + done_pad_x + done_icon + done_gap,
+            done_rect.center().y - done_galley.size().y * 0.5,
+        );
+        let done_painted = ui.painter().layout_no_wrap(
+            done_text.to_string(),
+            theme::semibold(theme::TEXT_CAPTION),
+            ink,
+        );
+        ui.painter().galley(text_pos, done_painted, ink);
+    }
+    if confirm.clicked() {
+        app.actions.push(Action::ConfirmCategorySort);
+    }
+
+    let reset = ui
+        .interact(reset_rect, category_sort_reset_id(), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    theme::reveal_focus(&reset);
+    theme::focus_outline(ui, reset.id, reset_rect, reset_rect.height() / 2.0);
+    reset.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            ui.is_enabled(),
+            reset_text.as_ref(),
+        )
+    });
+    ui.ctx()
+        .data_mut(|data| data.insert_temp(category_sort_reset_id(), reset_rect));
+    if ui.is_rect_visible(reset_rect) {
+        let hovered = reset.hovered() || reset.has_focus();
+        if hovered {
+            ui.painter().rect_filled(
+                reset_rect,
+                reset_rect.height() / 2.0,
+                palette.surface_hover,
+            );
+        }
+        let ink = if hovered {
+            palette.text
+        } else {
+            palette.secondary
+        };
+        let painted = ui.painter().layout_no_wrap(
+            reset_text.to_string(),
+            theme::medium(theme::TEXT_CAPTION),
+            ink,
+        );
+        let pos = reset_rect.center() - painted.size() * 0.5;
+        ui.painter().galley(pos, painted, ink);
+    }
+    if reset
+        .on_hover_text(crate::i18n::gettext(locale, "Reset to latest activity order").as_ref())
+        .clicked()
+    {
+        app.actions.push(Action::ResetCategorySort);
+    }
+
+    let left_max_x = (reset_rect.left() - 6.0).max(inner.left());
+    if ui.is_rect_visible(rect) && left_max_x > inner.left() + 12.0 {
+        let dot_center = pos2(inner.left() + 3.5, rect.center().y);
+        ui.painter()
+            .circle_filled(dot_center, 3.5, SORT_CONFIRM_GREEN);
+        let text_x = inner.left() + 7.0 + 6.0;
+        let text_w = (left_max_x - text_x).max(0.0);
+        if text_w > 0.0 {
+            let banner_text =
+                crate::i18n::gettext(locale, "Reordering {name}").replace("{name}", &label);
+            let line = widgets::line(
+                ui,
+                &banner_text,
+                theme::semibold(theme::TEXT_CAPTION),
+                palette.text,
+                text_w,
+                1,
+            );
+            line.paint(
+                ui,
+                pos2(text_x, rect.center().y - line.size().y * 0.5),
+                palette.text,
+            );
+        }
+    }
 }
 
 /// Width of the fade over the filter chips' right edge.
@@ -1735,6 +1957,11 @@ fn list(app: &mut App, ui: &mut egui::Ui) {
         let favorites_title;
         let (title, body) = if app.show_archived {
             ("Nothing archived", "Archived chats appear here.")
+        } else if app.label_filter.is_some() {
+            (
+                "No chats in this category",
+                "Choose All to see every chat.",
+            )
         } else if app.chat_filter != ChatFilter::All {
             let title = match app.chat_filter {
                 ChatFilter::Unread => "No unread chats",
@@ -1783,7 +2010,9 @@ fn chat_rows(app: &mut App, ui: &mut egui::Ui, chats: &[usize], to_top: bool, in
     let list_id = ui.make_persistent_id(egui::IdSalt::new("chat-list"));
     let view = list_view(app);
     let step = row_height + ui.spacing().item_spacing.y;
+    let sorting = app.is_sorting_category();
     if !copy
+        && !sorting
         && let Some(offset) = followed_offset(
             ui,
             list_id,
@@ -1793,7 +2022,7 @@ fn chat_rows(app: &mut App, ui: &mut egui::Ui, chats: &[usize], to_top: bool, in
     {
         scroll_area = scroll_area.vertical_scroll_offset(offset);
     }
-    if to_top && near_top(ui, "chat-list", row_height) {
+    if !sorting && to_top && near_top(ui, "chat-list", row_height) {
         scroll_area = scroll_area.vertical_scroll_offset(0.0);
     }
     let target_row = app.scroll_chat_into_view.as_ref().and_then(|target| {
@@ -1844,6 +2073,17 @@ fn chat_rows(app: &mut App, ui: &mut egui::Ui, chats: &[usize], to_top: bool, in
         overscroll.advance(ui.input(|input| input.time), wheel);
     }
     let stretch = overscroll.position();
+    let visible_top = (list_rect.top() + inset).min(list_rect.bottom());
+    let visible_bottom = (list_rect.bottom() - super::tabbar::RESERVE).max(visible_top);
+    let primary_down = ui.input(|input| input.pointer.primary_down());
+    if !copy && (!sorting || !primary_down) {
+        ui.ctx()
+            .data_mut(|data| data.remove::<SortDrag>(sort_drag_id()));
+    }
+    if !copy && (sorting || app.active_sortable_category().is_none() || !primary_down) {
+        ui.ctx()
+            .data_mut(|data| data.remove::<LongPressState>(long_press_id()));
+    }
     let output = show_rows_under(
         scroll_area,
         ui,
@@ -1871,6 +2111,36 @@ fn chat_rows(app: &mut App, ui: &mut egui::Ui, chats: &[usize], to_top: bool, in
             let motion = !copy && !crate::motion::reduced(ui.ctx());
             let now = ui.input(|input| input.time);
             let origin = ui.max_rect().top() - inset - range.start as f32 * step;
+            let mut active_drag = if !copy && sorting && primary_down {
+                ui.ctx()
+                    .data(|data| data.get_temp::<SortDrag>(sort_drag_id()))
+            } else {
+                None
+            };
+            if let Some(drag) = &mut active_drag
+                && let Some(pos) = chats
+                    .iter()
+                    .position(|&index| app.chats.get(index).is_some_and(|c| c.id == drag.chat))
+            {
+                drag.index = pos;
+            }
+            if !copy
+                && sorting
+                && active_drag.is_some()
+                && let Some(pointer) = ui.input(|input| input.pointer.latest_pos())
+            {
+                let delta = super::conversation::edge_scroll(
+                    pointer.y,
+                    visible_top,
+                    visible_bottom,
+                );
+                if delta != 0.0 {
+                    ui.scroll_with_delta_animation(
+                        vec2(0.0, -delta),
+                        egui::style::ScrollAnimation::none(),
+                    );
+                }
+            }
             let before = if motion {
                 ui.ctx()
                     .data(|data| data.get_temp::<RowFlips>(list_id.with("flips")))
@@ -1900,8 +2170,24 @@ fn chat_rows(app: &mut App, ui: &mut egui::Ui, chats: &[usize], to_top: bool, in
                 let mark = super::swipe::mark(ui);
                 // Key by chat so an open menu survives list reordering.
                 let response = ui
-                    .push_id(("chat", &chat.id), |ui| row(app, ui, &chat))
+                    .push_id(("chat", &chat.id), |ui| {
+                        chat_row(app, ui, &chat, sorting.then_some(index), total)
+                    })
                     .inner;
+                if sorting
+                    && !copy
+                    && active_drag.is_none()
+                    && let Some(drag) = ui
+                        .ctx()
+                        .data(|data| data.get_temp::<SortDrag>(sort_drag_id()))
+                    && drag.chat == chat.id
+                {
+                    active_drag = Some(drag);
+                }
+                let is_dragged_row = sorting
+                    && active_drag
+                        .as_ref()
+                        .is_some_and(|drag| drag.chat == chat.id);
                 if motion {
                     let mut flip = match previous {
                         Some(flip) => *flip,
@@ -1922,13 +2208,20 @@ fn chat_rows(app: &mut App, ui: &mut egui::Ui, chats: &[usize], to_top: bool, in
                     };
                     // Where the row was last drawn, in this frame's scroll.
                     let drawn = flip.top + (origin - flip.origin) + flip.shift;
-                    if previous.is_some() && (drawn - flip.shift - natural).abs() > 0.5 {
+                    if is_dragged_row {
+                        flip.from = 0.0;
+                        flip.start = f64::NEG_INFINITY;
+                    } else if previous.is_some() && (drawn - flip.shift - natural).abs() > 0.5 {
                         flip.from = drawn - natural;
                         flip.start = now;
                     }
                     flip.top = natural;
                     flip.origin = origin;
-                    flip.shift = row_flip_shift(flip.from, (now - flip.start) as f32);
+                    flip.shift = if is_dragged_row {
+                        0.0
+                    } else {
+                        row_flip_shift(flip.from, (now - flip.start) as f32)
+                    };
                     let age = (now - flip.born) as f32;
                     let appear = row_appear(age);
                     if flip.shift != 0.0 || appear.is_some() {
@@ -1945,9 +2238,66 @@ fn chat_rows(app: &mut App, ui: &mut egui::Ui, chats: &[usize], to_top: bool, in
                 ui.ctx().data_mut(|data| {
                     data.insert_temp(chat_row_id(&chat.id).with("widget"), response.id);
                 });
-                if response.clicked() && !app.show_archived {
+                let long_press_consumed = ui
+                    .ctx()
+                    .data(|data| data.get_temp::<bool>(long_press_consumed_id()))
+                    .unwrap_or(false);
+                if !sorting
+                    && !long_press_consumed
+                    && response.clicked()
+                    && !app.show_archived
+                {
                     app.actions.push(Action::KeepUnread(chat.id.clone()));
                 }
+            }
+            if !copy
+                && sorting
+                && primary_down
+                && total > 0
+                && let Some(mut drag) = active_drag
+            {
+                if let Some(pos) = chats
+                    .iter()
+                    .position(|&index| app.chats.get(index).is_some_and(|c| c.id == drag.chat))
+                {
+                    drag.index = pos;
+                }
+                if let Some(pointer) = ui.input(|input| input.pointer.latest_pos()) {
+                    let list_top = origin + inset;
+                    let target = ((pointer.y - list_top) / step)
+                        .floor()
+                        .clamp(0.0, (total - 1) as f32) as usize;
+                    if target != drag.index {
+                        drag.dir = if target > drag.index { 1 } else { -1 };
+                        app.actions.push(Action::MoveCategorySortChat {
+                            from: drag.index,
+                            to: target,
+                        });
+                        drag.index = target;
+                    }
+                    let boundary = if drag.dir > 0
+                        || (drag.dir == 0 && pointer.y >= list_top + (target as f32 + 0.5) * step)
+                    {
+                        target + 1
+                    } else {
+                        target
+                    };
+                    let bar_y = list_top + boundary as f32 * step;
+                    let bar_left = ui.max_rect().left() + widgets::ROW_CARD_X;
+                    let bar_right = (ui.max_rect().right() - widgets::ROW_CARD_X).max(bar_left);
+                    ui.painter().line_segment(
+                        [pos2(bar_left, bar_y), pos2(bar_right, bar_y)],
+                        egui::Stroke::new(2.0, SORT_CONFIRM_GREEN),
+                    );
+                    ui.painter()
+                        .circle_filled(pos2(bar_left, bar_y), 3.0, SORT_CONFIRM_GREEN);
+                    ui.painter()
+                        .circle_filled(pos2(bar_right, bar_y), 3.0, SORT_CONFIRM_GREEN);
+                }
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                ui.ctx()
+                    .data_mut(|data| data.insert_temp(sort_drag_id(), drag));
+                ui.ctx().request_repaint();
             }
             if motion {
                 ui.ctx()
@@ -1958,6 +2308,10 @@ fn chat_rows(app: &mut App, ui: &mut egui::Ui, chats: &[usize], to_top: bool, in
             }
         },
     );
+    if !copy && !primary_down {
+        ui.ctx()
+            .data_mut(|data| data.remove::<bool>(long_press_consumed_id()));
+    }
     if !copy {
         ui.ctx()
             .data_mut(|data| data.insert_temp(shared_offset_id(), output.state.offset.y));
@@ -2433,7 +2787,7 @@ fn result_key(app: &App) -> u64 {
     for chat in &app.chats {
         (
             chat.last_activity,
-            chat.pinned,
+            app.is_chat_pinned(chat),
             chat.archived,
             chat.locked,
             chat.name.len(),
@@ -2928,8 +3282,19 @@ fn row_caret_progress(ctx: &egui::Context, id: egui::Id, on: bool) -> f32 {
 }
 
 fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
+    chat_row(app, ui, chat, None, 0)
+}
+
+fn chat_row(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    chat: &Chat,
+    sort_index: Option<usize>,
+    total_rows: usize,
+) -> egui::Response {
     let palette = app.palette;
     let title = app.chat_title(chat);
+    let sorting = sort_index.is_some();
     // While searching, the result reached with the arrows is the selection;
     // before any arrow press it stays the open chat, as a click leaves it.
     let selected = app
@@ -2943,7 +3308,7 @@ fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
     let shapes = super::swipe::mark(ui);
     let (rect, response) = ui.allocate_exact_size(
         vec2(ui.available_width(), theme::ROW_HEIGHT),
-        Sense::click(),
+        if sorting { Sense::drag() } else { Sense::click() },
     );
     theme::reveal_focus(&response);
     // The preview area and the whole last message, when the row cuts it short.
@@ -2953,28 +3318,49 @@ fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
     let mut caret_at: Option<egui::Pos2> = None;
     let mut drew_caret = false;
     response.widget_info(|| {
+        let label = if let Some(index) = sort_index {
+            format!("{title}, position {} of {total_rows}", index + 1)
+        } else {
+            unread_announcement(&title, chat)
+        };
         egui::WidgetInfo::selected(
             egui::WidgetType::SelectableLabel,
             ui.is_enabled(),
-            selected,
-            unread_announcement(&title, chat),
+            selected && !sorting,
+            label,
         )
     });
     // The caret sits on the row, so the pointer over it still counts as the
     // row: otherwise the highlight would drop while the button is under it.
-    let over_caret = ui
-        .data(|data| data.get_temp::<Rect>(response.id.with("row-caret-rect")))
-        .is_some_and(|caret| ui.rect_contains_pointer(caret));
+    let over_caret = !sorting
+        && ui
+            .data(|data| data.get_temp::<Rect>(response.id.with("row-caret-rect")))
+            .is_some_and(|caret| ui.rect_contains_pointer(caret));
     // While this row's menu is open, from the caret or a right-click, the
     // row keeps its highlight, so the menu's target stays plain to see.
-    let menu_open = egui::Popup::is_id_open(ui.ctx(), response.id.with("popup"));
+    let menu_open = !sorting && egui::Popup::is_id_open(ui.ctx(), response.id.with("popup"));
+    let is_dragged = sorting
+        && ui
+            .ctx()
+            .data(|data| data.get_temp::<SortDrag>(sort_drag_id()))
+            .is_some_and(|drag| drag.chat == chat.id);
+    let show_selected = selected && !sorting;
     let hover = row_hover_amount(
         ui,
         response.id,
-        !selected && (response.hovered() || over_caret || menu_open),
+        !show_selected && !is_dragged && (response.hovered() || over_caret || menu_open),
     );
     if ui.is_rect_visible(rect) {
-        if selected {
+        if is_dragged {
+            let card = rect.shrink2(vec2(widgets::ROW_CARD_X, 2.0));
+            widgets::row_highlight(ui, &palette, rect, palette.surface_active);
+            ui.painter().rect_stroke(
+                card,
+                egui::CornerRadius::same(theme::RADIUS - 4),
+                egui::Stroke::new(1.5, SORT_CONFIRM_GREEN),
+                egui::StrokeKind::Inside,
+            );
+        } else if show_selected {
             widgets::row_highlight(ui, &palette, rect, palette.surface_active);
         } else if hover > 0.0 {
             ui.scope(|ui| {
@@ -2982,8 +3368,40 @@ fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
                 widgets::row_highlight(ui, &palette, rect, palette.surface_hover);
             });
         }
+        if let Some(index) = sort_index {
+            let grip_color = if is_dragged || response.hovered() {
+                palette.text
+            } else {
+                palette.secondary
+            };
+            let grip_cx = rect.left() + ROW_LEAD + 8.0;
+            let cy = rect.center().y;
+            for col in [-2.25_f32, 2.25_f32] {
+                for row_dy in [-4.5_f32, 0.0, 4.5_f32] {
+                    ui.painter()
+                        .circle_filled(pos2(grip_cx + col, cy + row_dy), 1.3, grip_color);
+                }
+            }
+            let rank_color = if is_dragged {
+                if palette.dark {
+                    SORT_CONFIRM_GREEN
+                } else {
+                    SORT_CONFIRM_GREEN_HOVER
+                }
+            } else {
+                palette.dim
+            };
+            ui.painter().text(
+                pos2(rect.left() + ROW_LEAD + 26.0, cy),
+                egui::Align2::CENTER_CENTER,
+                format!("{}", index + 1),
+                theme::tabular(fastframe_fonts::Weight::Medium, theme::TEXT_CAPTION),
+                rank_color,
+            );
+        }
+        let lead_shift = if sorting { SORT_LEAD } else { 0.0 };
         let avatar_rect = Rect::from_center_size(
-            pos2(rect.left() + ROW_LEAD + 24.0, rect.center().y),
+            pos2(rect.left() + ROW_LEAD + lead_shift + 24.0, rect.center().y),
             Vec2::splat(48.0),
         );
         let picture = app.avatar(&chat.id);
@@ -2999,9 +3417,13 @@ fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
             widgets::paint_disappearing_badge(ui, &palette, avatar_rect);
         }
 
-        let left = rect.left() + ROW_LEAD + 62.0;
+        let left = rect.left() + ROW_LEAD + lead_shift + 62.0;
         let right = rect.right() - widgets::ROW_SIDE;
-        let divider = if selected { 0.0 } else { 1.0 - hover };
+        let divider = if show_selected || is_dragged {
+            0.0
+        } else {
+            1.0 - hover
+        };
         widgets::row_divider(ui, &palette, rect, left, divider);
         let stamp = if chat.last_activity > 0 {
             crate::util::chat_stamp(app.locale, chat.last_activity)
@@ -3018,8 +3440,12 @@ fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
             ui.painter()
                 .layout_no_wrap(stamp, theme::regular(theme::TEXT_CAPTION), stamp_color);
         let name_top = rect.top() + 14.0;
-        let caret_on = ui.rect_contains_pointer(rect) || menu_open;
-        let caret_t = row_caret_progress(ui.ctx(), response.id.with("row-caret"), caret_on);
+        let caret_on = !sorting && (ui.rect_contains_pointer(rect) || menu_open);
+        let caret_t = if sorting {
+            0.0
+        } else {
+            row_caret_progress(ui.ctx(), response.id.with("row-caret"), caret_on)
+        };
         let time_shift = row_caret_time_shift(caret_t);
         ui.painter().galley(
             pos2(right - stamp_galley.size().x - time_shift, name_top + 1.0),
@@ -3139,7 +3565,7 @@ fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
                 .paint_at(ui, icon_rect);
             badge_right -= 20.0;
         }
-        if chat.pinned {
+        if app.is_chat_pinned(chat) {
             let icon_rect =
                 Rect::from_center_size(pos2(badge_right - 8.0, line_y + 8.0), Vec2::splat(14.0));
             Icon::Pin.image(palette.dim, 14.0).paint_at(ui, icon_rect);
@@ -3302,7 +3728,7 @@ fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
     if !drew_caret {
         ui.data_mut(|data| data.remove::<Rect>(response.id.with("row-caret-rect")));
     }
-    if super::carry::carrying(ui.ctx()) {
+    if !sorting && super::carry::carrying(ui.ctx()) {
         super::carry::target(
             ui,
             rect,
@@ -3311,14 +3737,119 @@ fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
             pos2(rect.left() + ROW_LEAD + 24.0, rect.center().y),
         );
     }
-    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if ui.input(|input| input.pointer.primary_pressed()) {
+        ui.ctx()
+            .data_mut(|data| data.remove::<bool>(long_press_consumed_id()));
+    }
+    if !sorting
+        && app.active_sortable_category().is_some()
+        && !caret_held
+        && !menu_open
+        && !egui::Popup::is_any_open(ui.ctx())
+        && !super::carry::carrying(ui.ctx())
+        && response.is_pointer_button_down_on()
+        && ui.input(|input| input.pointer.primary_down())
+    {
+        let (now, pointer_pos, press_origin, pressed) = ui.input(|input| {
+            (
+                input.time,
+                input.pointer.latest_pos(),
+                input.pointer.press_origin(),
+                input.pointer.primary_pressed(),
+            )
+        });
+        let origin = press_origin.or(pointer_pos).unwrap_or(rect.center());
+        let existing = ui
+            .ctx()
+            .data(|data| data.get_temp::<LongPressState>(long_press_id()));
+        let state = match existing {
+            Some(state) if state.chat == chat.id && !pressed => state,
+            _ => LongPressState {
+                chat: chat.id.clone(),
+                started_at: now,
+                origin,
+                cancelled: false,
+            },
+        };
+        let moved_past_slop =
+            pointer_pos.is_some_and(|pos| pos.distance(state.origin) > LONG_PRESS_SLOP);
+        if state.cancelled {
+            ui.ctx()
+                .data_mut(|data| data.insert_temp(long_press_id(), state));
+        } else if moved_past_slop {
+            ui.ctx().data_mut(|data| {
+                data.insert_temp(
+                    long_press_id(),
+                    LongPressState {
+                        cancelled: true,
+                        ..state
+                    },
+                )
+            });
+        } else if now - state.started_at >= LONG_PRESS_SECS {
+            app.actions.push(Action::StartCategorySort);
+            ui.ctx().data_mut(|data| {
+                data.insert_temp(long_press_consumed_id(), true);
+                data.remove::<LongPressState>(long_press_id());
+            });
+        } else {
+            ui.ctx()
+                .data_mut(|data| data.insert_temp(long_press_id(), state));
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(50));
+        }
+    } else if !sorting {
+        let matches_this = ui
+            .ctx()
+            .data(|data| data.get_temp::<LongPressState>(long_press_id()))
+            .is_some_and(|state| state.chat == chat.id);
+        if matches_this {
+            ui.ctx()
+                .data_mut(|data| data.remove::<LongPressState>(long_press_id()));
+        }
+    }
+    let response = if sorting {
+        response.on_hover_cursor(if is_dragged || response.dragged() {
+            egui::CursorIcon::Grabbing
+        } else {
+            egui::CursorIcon::Grab
+        })
+    } else {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    };
+    if let Some(index) = sort_index {
+        if response.drag_started()
+            || (response.dragged()
+                && ui
+                    .ctx()
+                    .data(|data| data.get_temp::<SortDrag>(sort_drag_id()))
+                    .is_none())
+        {
+            ui.ctx().data_mut(|data| {
+                data.insert_temp(
+                    sort_drag_id(),
+                    SortDrag {
+                        chat: chat.id.clone(),
+                        index,
+                        dir: 0,
+                    },
+                );
+            });
+        }
+        return response;
+    }
     if let Some((area, prefix, full)) = full_preview {
         full_preview_tooltip(app, ui, &chat.id, area, &prefix, &full);
     }
-    if response.clicked() && !caret_clicked {
+    let long_press_consumed = ui
+        .ctx()
+        .data(|data| data.get_temp::<bool>(long_press_consumed_id()))
+        .unwrap_or(false);
+    if response.clicked() && !caret_clicked && !long_press_consumed {
         app.actions.push(Action::OpenChat(chat.id.clone()));
     } else if response.is_pointer_button_down_on()
         && !caret_held
+        && !long_press_consumed
         && app
             .conversations
             .get(&chat.id)
@@ -3443,7 +3974,8 @@ fn swipe(app: &mut App, ui: &egui::Ui, chat: &Chat, rect: Rect, shapes: egui::la
     }
     let icon = |right| {
         let action = super::swipe::action(app, false, right);
-        super::swipe::available(app, action, chat, false).then(|| super::swipe::icon(action, chat))
+        super::swipe::available(app, action, chat, false)
+            .then(|| super::swipe::icon(app, action, chat))
     };
     let id = egui::Id::new(("swipe-chat", &chat.id));
     super::swipe::slide_row(ui, id, shapes, rect, pull, icon, &app.palette);
@@ -3841,7 +4373,8 @@ fn context_menu(app: &mut App, ui: &mut egui::Ui, chat: &Chat, palette: &Palette
     {
         app.actions.push(Action::MarkUnread(chat.id.clone()));
     }
-    let pin_label = if chat.pinned {
+    let pinned = app.is_chat_pinned(chat);
+    let pin_label = if pinned {
         crate::i18n::gettext(locale, "Unpin")
     } else {
         crate::i18n::gettext(locale, "Pin to top")
@@ -3849,11 +4382,10 @@ fn context_menu(app: &mut App, ui: &mut egui::Ui, chat: &Chat, palette: &Palette
     if widgets::menu_item(
         ui,
         palette,
-        Some(if chat.pinned { Icon::PinOff } else { Icon::Pin }),
+        Some(if pinned { Icon::PinOff } else { Icon::Pin }),
         pin_label.as_ref(),
     ) {
-        app.actions
-            .push(Action::SetPinned(chat.id.clone(), !chat.pinned));
+        app.actions.push(Action::SetPinned(chat.id.clone(), !pinned));
     }
     let now = crate::util::now();
     if chat.muted(now) {
@@ -5409,5 +5941,194 @@ mod tests {
             !egui::Popup::is_any_open(&ctx),
             "Manage categories… closes the menu"
         );
+    }
+
+    #[test]
+    fn long_press_enters_sorting_mode_shows_option_b_banner_and_green_confirm_saves() {
+        let (_directory, mut app, ids, ctx) = rail_app(3);
+        app.labels = vec![crate::model::Label {
+            id: "work".into(),
+            name: "Work".into(),
+            color_hex: "#3b82f6".into(),
+            created_at: 1,
+        }];
+        for chat in &mut app.chats {
+            chat.labels = vec!["work".into()];
+        }
+        app.apply(Action::SelectLabel(Some("work".into())), &ctx);
+
+        let run = |app: &mut App, time: f64, events: Vec<egui::Event>| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(320.0, 520.0))),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| column(app, ui),
+            );
+            output.textures_delta.clear();
+            output.shapes
+        };
+
+        // Initial render; verify first row rect.
+        let shapes = run(&mut app, 0.0, Vec::new());
+        assert!(find_text_rect(&shapes, "Reordering Work").is_none());
+        let row0 = ctx
+            .data(|data| data.get_temp::<Rect>(chat_row_id(&ids[0])))
+            .expect("row 0 laid out");
+        let pos = row0.center();
+
+        // Moving past LONG_PRESS_SLOP cancels long press and does not restart while held.
+        run(
+            &mut app,
+            0.2,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let moved = pos + vec2(LONG_PRESS_SLOP + 4.0, 0.0);
+        run(&mut app, 0.3, vec![egui::Event::PointerMoved(moved)]);
+        run(&mut app, 0.3 + LONG_PRESS_SECS + 0.2, Vec::new());
+        assert!(
+            !app.actions.iter().any(|a| matches!(a, Action::StartCategorySort)),
+            "moving past slop cancels long press: {:?}",
+            app.actions
+        );
+        run(
+            &mut app,
+            0.96,
+            vec![egui::Event::PointerButton {
+                pos: moved,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        app.actions.clear();
+
+        // Press and hold within slop past LONG_PRESS_SECS.
+        run(
+            &mut app,
+            1.0,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(
+            !app.actions.iter().any(|a| matches!(a, Action::StartCategorySort)),
+            "should not enter sorting immediately on press"
+        );
+        run(&mut app, 1.0 + LONG_PRESS_SECS + 0.05, Vec::new());
+        assert!(
+            app.actions.contains(&Action::StartCategorySort),
+            "long press fires StartCategorySort: {:?}",
+            app.actions
+        );
+        assert!(
+            !app.actions.iter().any(|a| matches!(a, Action::OpenChat(_))),
+            "long press must not open chat before release: {:?}",
+            app.actions
+        );
+        app.apply_actions(&ctx);
+        assert!(app.is_sorting_category());
+
+        // Release pointer after long press: neither OpenChat nor KeepUnread fires.
+        app.actions.clear();
+        let shapes = run(
+            &mut app,
+            1.6,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(
+            !app.actions
+                .iter()
+                .any(|a| matches!(a, Action::OpenChat(_) | Action::KeepUnread(_))),
+            "release after long press must not open or keep-unread: {:?}",
+            app.actions
+        );
+
+        // Option B banner, Reset, Done, and rank numbers 1, 2, 3 render cleanly.
+        assert!(find_text_rect(&shapes, "Reordering Work").is_some());
+        assert!(find_text_rect(&shapes, "Reset").is_some());
+        assert!(find_text_rect(&shapes, "Done").is_some());
+        for rank in ["1", "2", "3"] {
+            assert!(
+                find_text_rect(&shapes, rank).is_some(),
+                "rank number {rank} missing in sorting mode"
+            );
+        }
+        let confirm_rect = ctx
+            .data(|data| data.get_temp::<Rect>(category_sort_confirm_id()))
+            .expect("confirm button rect stored");
+        let reset_rect = ctx
+            .data(|data| data.get_temp::<Rect>(category_sort_reset_id()))
+            .expect("reset button rect stored");
+        assert!(reset_rect.right() < confirm_rect.left());
+
+        // Reorder rows using MoveCategorySortChat and click green Done button.
+        app.apply(Action::MoveCategorySortChat { from: 0, to: 2 }, &ctx);
+        assert_eq!(
+            app.visible_chats()
+                .into_iter()
+                .map(|c| c.id.clone())
+                .collect::<Vec<_>>(),
+            vec![ids[1].clone(), ids[2].clone(), ids[0].clone()]
+        );
+
+        let done_pos = confirm_rect.center();
+        run(
+            &mut app,
+            1.7,
+            vec![
+                egui::Event::PointerMoved(done_pos),
+                egui::Event::PointerButton {
+                    pos: done_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        run(
+            &mut app,
+            1.75,
+            vec![egui::Event::PointerButton {
+                pos: done_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(
+            app.actions.contains(&Action::ConfirmCategorySort),
+            "clicking Done fires ConfirmCategorySort: {:?}",
+            app.actions
+        );
+        app.apply_actions(&ctx);
+        assert!(!app.is_sorting_category());
+        assert_eq!(
+            app.account().settings.category_orders.get("label:work"),
+            Some(&vec![ids[1].clone(), ids[2].clone(), ids[0].clone()])
+        );
+        let after_shapes = run(&mut app, 1.8, Vec::new());
+        assert!(find_text_rect(&after_shapes, "Reordering Work").is_none());
     }
 }

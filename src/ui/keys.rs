@@ -32,6 +32,9 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
         capture_push_to_talk_key(app, ctx);
         return;
     }
+    if ctx.input_mut(take_quit) {
+        app.actions.push(Action::Quit);
+    }
     push_to_talk(app, ctx);
     if app.picture_edit.is_some() {
         editor_keys(app, ctx);
@@ -68,9 +71,6 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
         .then(|| app.other_recent_chat())
         .flatten();
     ctx.input_mut(|input| {
-        if take_quit(input) {
-            actions.push(Action::Quit);
-        }
         let mut key = |modifiers: Modifiers, key: Key, action: Action| {
             if input.consume_key(modifiers, key) {
                 actions.push(action);
@@ -247,6 +247,8 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
             // The same move the surface's own button makes: the call keeps running, and the bar at
             // the bottom of the chat offers the way back.
             actions.push(Action::LeaveCallSurface);
+        } else if app.page == Page::Chats && app.is_sorting_category() {
+            actions.push(Action::CancelCategorySort);
         } else if app.info_visible() && app.group_description_edit.is_some() {
             actions.push(Action::CloseGroupDescription);
         } else if app.info_visible() && app.group_name_edit.is_some() {
@@ -302,6 +304,20 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
         && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter))
     {
         actions.push(Action::SendRecording);
+    }
+    if app.page == Page::Chats
+        && app.is_sorting_category()
+        && !editing_text
+        && app.dialog.is_none()
+        && !app.show_update
+        && app.picker.is_none()
+        && app.reaction_target.is_none()
+        && app.recording.is_none()
+        && !menu_open
+        && !ctx.memory(|memory| memory.has_focus(super::chats::category_sort_reset_id()))
+        && ctx.input_mut(|input| take_plain(input, Key::Enter))
+    {
+        actions.push(Action::ConfirmCategorySort);
     }
     // Alt+Up/Down switches chats without leaving the composer, and so do
     // Ctrl+Shift+[ and Ctrl+Shift+], WhatsApp's own keys. With Shift held,
@@ -1410,6 +1426,33 @@ mod tests {
         }
     }
 
+    /// egui's own quit binding is off, so the quit shortcut must also reach
+    /// past the screens that take every other key, such as the media viewer.
+    #[test]
+    fn the_quit_shortcut_quits_over_the_media_viewer() {
+        let (_root, mut app, _) = app_with_chats(1);
+        let ctx = egui::Context::default();
+        app.image_preview = Some(crate::image_preview::PreviewState::new(
+            None,
+            "1@s.whatsapp.net".into(),
+            "m1".into(),
+        ));
+        assert!(!press(&mut app, &ctx, Key::Q, Modifiers::COMMAND));
+        assert!(
+            app.actions
+                .iter()
+                .any(|action| matches!(action, Action::Quit))
+        );
+        app.actions.clear();
+        // The viewer swallows typing itself, so only the quit is checked.
+        press(&mut app, &ctx, Key::Q, Modifiers::COMMAND | Modifiers::ALT);
+        assert!(
+            !app.actions
+                .iter()
+                .any(|action| matches!(action, Action::Quit))
+        );
+    }
+
     /// Q without the command key, with or without Shift or Alt (Option+Q on
     /// macOS), is typing and neither quits nor is taken.
     #[test]
@@ -1882,5 +1925,34 @@ mod tests {
             assert!(press(&mut app, &ctx, key, Modifiers::NONE));
             assert!(app.actions.is_empty());
         }
+    }
+
+    #[test]
+    fn category_sort_escape_cancels_before_closing_chat_and_enter_confirms() {
+        let (_root, mut app, ids) = app_with_chats(2);
+        let ctx = egui::Context::default();
+        app.open_chat = Some(ids[0].clone());
+        app.apply(Action::SetChatFilter(crate::model::ChatFilter::Private), &ctx);
+        app.apply(Action::StartCategorySort, &ctx);
+        assert!(app.is_sorting_category());
+
+        app.actions.clear();
+        let survived = press(&mut app, &ctx, Key::Escape, Modifiers::NONE);
+        assert!(!survived, "Escape consumed while sorting");
+        assert_eq!(app.actions, [Action::CancelCategorySort]);
+        app.apply_actions(&ctx);
+        assert!(!app.is_sorting_category());
+        assert_eq!(app.open_chat.as_deref(), Some(ids[0].as_str()));
+
+        // Enter confirms when no text field is focused.
+        app.apply(Action::StartCategorySort, &ctx);
+        assert!(app.is_sorting_category());
+        app.actions.clear();
+        let survived = press(&mut app, &ctx, Key::Enter, Modifiers::NONE);
+        assert!(!survived, "Enter consumed while sorting");
+        assert_eq!(app.actions, [Action::ConfirmCategorySort]);
+        app.apply_actions(&ctx);
+        assert!(!app.is_sorting_category());
+        assert!(app.category_has_custom_order("private"));
     }
 }

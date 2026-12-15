@@ -643,8 +643,6 @@ pub enum Command {
     SetCallSpeaker(Option<String>),
     /// Switches the current call's camera node.
     SetCallCameraDevice(Option<String>),
-    /// Lists the microphones, speakers and cameras the call screen offers.
-    RefreshCallDevices,
     /// The microphone Settings picked for calls (`None` is the system
     /// default), the camera for video calls (`None` is the first one), and
     /// whether push to talk keeps the microphone silent between presses.

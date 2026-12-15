@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use crate::account::Account;
+use crate::account::{Account, CategorySortState};
 use crate::audio::{Player, Recorder};
 use crate::backend::{Backend, Command, Event, LinkStatus, Refusal, Unsent, Waker};
 use crate::i18n::Locale;
@@ -20,9 +20,11 @@ use crate::model::{
 };
 use crate::nav::{History, Location};
 use crate::paths::AppDirs;
-use crate::settings::{AccountRoster, NotificationSound, Settings};
+use crate::settings::{AccountRoster, LocalPin, NotificationSound, Settings};
 use crate::single_instance::{ControlCommand, Guard};
 use crate::theme::{self, Palette};
+
+pub use crate::settings::LOCAL_PINNED_CHATS;
 
 /// The notice a failed attachment download shows, in the chat bubble and in
 /// the viewer alike: an expired file has a name of its own.
@@ -282,6 +284,11 @@ pub struct Conversation {
     /// transcript can keep it where the reader was looking when the page
     /// lands rather than jumping up to the new rows above it.
     pub(crate) keep_place: Option<String>,
+    /// Whether the reader moved the transcript themselves (wheel, trackpad,
+    /// scroll bar, keys, a drag at its edge) since it last stuck to the end.
+    /// Only then is reaching its top their ask for older messages: the unread
+    /// divider also leaves the view near the top of a short chat (#1375).
+    pub(crate) reader_moved: bool,
     /// Messages just deleted from this chat while it was open, drawn
     /// leaving for a moment where they were.
     pub(crate) leaving: Vec<crate::ui::leaving::Leaving>,
@@ -797,6 +804,9 @@ pub struct App {
     media_hold: Option<crate::media_pause::Hold>,
     /// Only the real app pauses other apps' media, never tests or demos.
     pauses_media: bool,
+    /// Only the real app updates desktop shortcuts, never tests or demos.
+    #[cfg(windows)]
+    syncs_shortcuts: bool,
     /// Image currently shown in the native preview.
     pub image_preview: Option<PreviewState>,
     /// A PDF from a chat, read in the app's own viewer.
@@ -1497,6 +1507,13 @@ impl App {
         let mut app = Self::with_accounts(dirs, settings, roster, accounts, active, waker.clone());
         app.proxy_keyring = proxy_keyring;
         app.pauses_media = true;
+        #[cfg(windows)]
+        {
+            app.syncs_shortcuts = true;
+            if app.settings.app_icon != crate::app_icons::AppIcon::Default {
+                app.sync_windows_shortcuts();
+            }
+        }
         app.call_tones = crate::call_tones::Tones::new(true);
         app.badge = Some(crate::notify::Badge::new(fastframe_desktop::desktop_entry(
             crate::brand::ID,
@@ -1756,6 +1773,8 @@ impl App {
             recording: None,
             media_hold: None,
             pauses_media: false,
+            #[cfg(windows)]
+            syncs_shortcuts: false,
             image_preview: None,
             pdf_viewer: None,
             pdf_retired: None,
@@ -2043,6 +2062,7 @@ impl App {
         self.park_composer();
         self.clear_account_ui();
         self.active = index;
+        self.category_sort = None;
         self.adding_account = false;
         if let Some(abandoned) = abandoned {
             self.remove_account(abandoned);
@@ -2066,6 +2086,7 @@ impl App {
 
     /// Drops App-owned pointers into the previous account's chats and media.
     fn clear_account_ui(&mut self) {
+        self.category_sort = None;
         self.recent_chats.clear();
         self.invalidate_composer_undo();
         // The pop-out and the bubbles show the previous account's chats.
@@ -2798,7 +2819,11 @@ impl App {
         crate::theme::install(ctx);
         // Zoom stays in the settings, so egui must not change it behind the
         // app's back: the shortcuts below go through `Action::ZoomBy`.
-        ctx.options_mut(|options| options.zoom_with_keyboard = false);
+        ctx.options_mut(|options| {
+            options.zoom_with_keyboard = false;
+            // Only our quit handler distinguishes Ctrl+Q from Ctrl+Alt+Q.
+            options.quit_shortcuts.clear();
+        });
         // A keystroke that wraps the draft is applied in one pass, and the
         // bottom panel holding the composer only takes the new height in
         // the next: three passes keep it from showing a frame out of place.
@@ -2903,12 +2928,31 @@ impl App {
         if self.scroll_chat_into_view.as_deref() == Some(id) {
             self.scroll_chat_into_view = None;
         }
-        if self.settings.last_chat.as_deref() == Some(id) {
-            self.settings.last_chat = None;
-        }
         if self.account().settings.last_chat.as_deref() == Some(id) {
             self.account_mut().settings.last_chat = None;
             self.account_mut().mark_settings_dirty();
+        }
+        self.remove_local_pin(id);
+        let mut orders_changed = false;
+        self.account_mut()
+            .settings
+            .category_orders
+            .retain(|_, order| {
+                let before = order.len();
+                order.retain(|chat| chat != id);
+                if order.len() != before {
+                    orders_changed = true;
+                }
+                !order.is_empty()
+            });
+        if orders_changed {
+            self.account_mut().mark_settings_dirty();
+        }
+        if let Some(sort) = &mut self.category_sort {
+            sort.order.retain(|chat| chat != id);
+            if sort.order.is_empty() {
+                self.category_sort = None;
+            }
         }
     }
 
@@ -3109,11 +3153,53 @@ impl App {
             self.chat_filter.key() == Some(key.as_str())
         };
         if now_hidden && active_matches {
+            self.category_sort = None;
             self.chat_filter = ChatFilter::All;
             self.label_filter = None;
             self.unread_kept.clear();
             self.remember_list_filter();
         }
+    }
+
+    /// Key and display label of the active chat category when it supports
+    /// custom chat ordering (`None` in All, Archived, Starred, Locked, or search).
+    pub fn active_sortable_category(&self) -> Option<(String, String)> {
+        if self.show_archived
+            || self.show_starred
+            || self.locked_folder_open()
+            || !self.search.trim().is_empty()
+        {
+            return None;
+        }
+        if let Some(id) = self.label_filter.as_deref() {
+            let name = self.label(id)?.name.clone();
+            return crate::model::ListFilter::key(ChatFilter::All, Some(id))
+                .map(|key| (key, name));
+        }
+        if self.chat_filter != ChatFilter::All {
+            return self
+                .chat_filter
+                .key()
+                .map(|key| (key.to_owned(), self.chat_filter.label(self.locale).into_owned()));
+        }
+        None
+    }
+
+    /// Whether `key` has a saved custom chat order on the active account.
+    pub fn category_has_custom_order(&self, key: &str) -> bool {
+        self.account()
+            .settings
+            .category_orders
+            .get(key)
+            .is_some_and(|order| !order.is_empty())
+    }
+
+    /// Whether the active category is currently in long-press reordering mode.
+    pub fn is_sorting_category(&self) -> bool {
+        matches!(
+            (self.category_sort.as_ref(), self.active_sortable_category()),
+            (Some(sort), Some((key, _))) if sort.key == key
+        )
     }
 
     /// Drops filters, edits and chat labels that point at labels which are
@@ -3151,6 +3237,25 @@ impl App {
         if self.account().settings.hidden_categories.len() != before {
             self.account_mut().mark_settings_dirty();
         }
+        let before_orders = self.account().settings.category_orders.len();
+        self.account_mut()
+            .settings
+            .category_orders
+            .retain(|key, _| {
+                key.strip_prefix("label:")
+                    .is_none_or(|id| known.iter().any(|existing| existing == id))
+            });
+        if self.account().settings.category_orders.len() != before_orders {
+            self.account_mut().mark_settings_dirty();
+        }
+        if self
+            .category_sort
+            .as_ref()
+            .and_then(|sort| sort.key.strip_prefix("label:"))
+            .is_some_and(|id| !known.iter().any(|existing| existing == id))
+        {
+            self.category_sort = None;
+        }
     }
 
     /// Picks the label the chat list shows. A label is one more chip in the
@@ -3162,6 +3267,7 @@ impl App {
             self.search.clear();
             self.search_hits.clear();
         }
+        self.category_sort = None;
         self.label_filter = label;
         self.chat_filter = ChatFilter::All;
         self.show_archived = false;
@@ -3586,7 +3692,7 @@ impl App {
     fn unlisted_stranger(&self, chat: &Chat) -> bool {
         chat.kind == crate::model::ChatKind::Direct
             && chat.never_messaged()
-            && !chat.pinned
+            && !self.is_chat_pinned(chat)
             && !chat.favorite
             && !chat.looks_unread()
             && chat.labels.is_empty()
@@ -3650,25 +3756,62 @@ impl App {
             })
             .map(|(index, _)| index)
             .collect();
-        // The Favorites chip keeps the phone's order below the pinned chats.
-        let favorites_order = self.favorites_order();
-        indices.sort_by(|&a, &b| {
-            let (a, b) = (&self.chats[a], &self.chats[b]);
-            b.pinned.cmp(&a.pinned).then_with(|| {
-                if a.pinned && b.pinned {
-                    b.pinned_at.cmp(&a.pinned_at).then(a.id.cmp(&b.id))
-                } else if favorites_order {
-                    a.favorite_position
-                        .cmp(&b.favorite_position)
-                        .then(a.id.cmp(&b.id))
-                } else {
-                    self.draft_priority(&b.id)
-                        .cmp(&self.draft_priority(&a.id))
-                        .then_with(|| self.sort_activity(b).cmp(&self.sort_activity(a)))
-                        .then(a.id.cmp(&b.id))
-                }
-            })
+        let custom_order = self.active_sortable_category().and_then(|(key, _)| {
+            if let Some(sort) = self.category_sort.as_ref().filter(|sort| sort.key == key) {
+                Some(sort.order.as_slice())
+            } else {
+                self.account()
+                    .settings
+                    .category_orders
+                    .get(&key)
+                    .filter(|order| !order.is_empty())
+                    .map(Vec::as_slice)
+            }
         });
+        if let Some(order) = custom_order {
+            let mut positions = std::collections::HashMap::with_capacity(order.len());
+            for (index, id) in order.iter().enumerate() {
+                positions.entry(id.as_str()).or_insert(index);
+            }
+            indices.sort_by(|&a, &b| {
+                let (a, b) = (&self.chats[a], &self.chats[b]);
+                let pos_a = positions.get(a.id.as_str()).copied();
+                let pos_b = positions.get(b.id.as_str()).copied();
+                match (pos_a, pos_b) {
+                    (Some(pa), Some(pb)) => pa.cmp(&pb).then_with(|| a.id.cmp(&b.id)),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => self
+                        .sort_activity(b)
+                        .cmp(&self.sort_activity(a))
+                        .then(a.id.cmp(&b.id)),
+                }
+            });
+        } else {
+            // The Favorites chip keeps the phone's order below the pinned chats.
+            let favorites_order = self.favorites_order();
+            indices.sort_by(|&a, &b| {
+                let (a, b) = (&self.chats[a], &self.chats[b]);
+                let a_pinned = self.is_chat_pinned(a);
+                let b_pinned = self.is_chat_pinned(b);
+                b_pinned.cmp(&a_pinned).then_with(|| {
+                    if a_pinned && b_pinned {
+                        self.chat_pinned_at(b)
+                            .cmp(&self.chat_pinned_at(a))
+                            .then(a.id.cmp(&b.id))
+                    } else if favorites_order {
+                        a.favorite_position
+                            .cmp(&b.favorite_position)
+                            .then(a.id.cmp(&b.id))
+                    } else {
+                        self.draft_priority(&b.id)
+                            .cmp(&self.draft_priority(&a.id))
+                            .then_with(|| self.sort_activity(b).cmp(&self.sort_activity(a)))
+                            .then(a.id.cmp(&b.id))
+                    }
+                })
+            });
+        }
         indices
     }
 
@@ -4239,6 +4382,9 @@ impl App {
                 for chat in &chats {
                     if chat.unread == 0 {
                         self.clear_chat_notifications(&chat.id);
+                    }
+                    if chat.pinned {
+                        self.remove_local_pin(&chat.id);
                     }
                 }
                 self.chats = chats;
@@ -5485,6 +5631,9 @@ impl App {
                 self.open_chat = None;
             }
         }
+        if chat.pinned {
+            self.remove_local_pin(&chat.id);
+        }
         let newly_locked = chat.locked && self.chat(&chat.id).is_none_or(|known| !known.locked);
         let locked_id = chat.id.clone();
         match self.chats.iter_mut().find(|known| known.id == chat.id) {
@@ -5554,6 +5703,7 @@ impl App {
     }
 
     fn enter_locked_folder(&mut self) {
+        self.category_sort = None;
         self.chat_lock_session = self.settings.chat_lock_code_hash.clone();
         self.locked_folder = true;
         self.search.clear();
@@ -6616,10 +6766,6 @@ impl App {
         {
             self.mark_read(&id);
         }
-        if self.settings.last_chat.as_deref() != Some(id.as_str()) {
-            self.settings.last_chat = Some(id.clone());
-            self.mark_settings_dirty();
-        }
         if self.account().settings.last_chat.as_deref() != Some(id.as_str()) {
             self.account_mut().settings.last_chat = Some(id);
             self.account_mut().mark_settings_dirty();
@@ -7564,9 +7710,10 @@ impl App {
     }
 
     /// Dresses every icon surface in the chosen icon: the Dock tile on macOS,
-    /// the window's icon elsewhere, and the tray item. The Windows taskbar
+    /// the window's icon elsewhere, the tray item, and (on Windows) Desktop
+    /// and Start Menu shortcuts pointing to `zeus.exe`. The Windows taskbar
     /// button (`TaskbarBadge` in `main`) redraws on the next frame, since it
-    /// remembers the icon it drew. The bundle's own icon is left alone.
+    /// remembers the icon it drew. The executable itself is left alone.
     pub fn apply_app_icon(&mut self, ctx: &egui::Context) {
         let icon = self.settings.app_icon;
         crate::app_icons::set_current(icon);
@@ -7579,10 +7726,23 @@ impl App {
         ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(std::sync::Arc::new(
             crate::app_icons::window_icon(icon),
         ))));
+        #[cfg(windows)]
+        self.sync_windows_shortcuts();
         let count = self.icon_badge_count();
         if let Some(tray) = &mut self.tray {
             let (icon, template) = crate::util::tray_icons(count);
             tray.set_icon(icon, Some(template));
+        }
+    }
+
+    #[cfg(windows)]
+    fn sync_windows_shortcuts(&self) {
+        if !cfg!(test) && self.syncs_shortcuts {
+            let state_dir = self.dirs.state.clone();
+            let icon = self.settings.app_icon;
+            let _ = std::thread::Builder::new()
+                .name("zeus-shortcut-icon".into())
+                .spawn(move || crate::app_icons::sync_windows_shortcuts(&state_dir, icon));
         }
     }
 
@@ -7974,6 +8134,9 @@ impl App {
                 if matches!(self.dialog, Some(Dialog::NewContact)) {
                     self.cancel_contact_dialog_request();
                 }
+                if !opens_chats {
+                    self.category_sort = None;
+                }
                 self.page = page;
                 self.dialog = None;
                 self.emoji_start = None;
@@ -8304,7 +8467,6 @@ impl App {
             Action::MarkRead(chat) => self.mark_read(&chat),
             Action::MarkUnread(chat) => self.mark_unread(&chat),
             Action::LoadOlder { chat, explicit } => self.load_older(&chat, explicit),
-            Action::FetchOlder(chat) => self.fetch_older(&chat, true),
             Action::ReloadHistory { chat, message } => {
                 if !self.is_connected() {
                     return;
@@ -8406,11 +8568,6 @@ impl App {
                     );
                 } else {
                     self.actions.push(Action::OpenFile(path));
-                }
-            }
-            Action::ZoomImageBy(factor) => {
-                if let Some(preview) = &mut self.image_preview {
-                    preview.zoom_by(factor);
                 }
             }
             Action::ZoomImageIn => {
@@ -8604,7 +8761,6 @@ impl App {
                     });
                 }
             }
-            Action::CancelChatExport => self.backend.send(Command::CancelChatExport),
             Action::SaveAttachmentAs { path, name } => {
                 self.backend
                     .send(Command::SaveAttachmentAs { source: path, name });
@@ -9127,12 +9283,6 @@ impl App {
                     self.picker = None;
                     self.reaction_target = None;
                     self.reaction_anchor = None;
-                }
-            }
-            Action::SendFiles(paths) => {
-                self.stage_files(paths);
-                if !self.pending.is_empty() {
-                    ctx.memory_mut(|memory| memory.request_focus(egui::Id::new("composer-text")));
                 }
             }
             Action::SendPending {
@@ -9710,19 +9860,40 @@ impl App {
             // `Event::ChatCleared`; the chat stays either way.
             Action::ClearChat(chat) => self.backend.send(Command::ClearChat(chat)),
             Action::SetPinned(chat, pinned) => {
-                if pinned && self.pinned_count() >= self.pin_limit {
-                    self.toast(format!("You can only pin {} chats", self.pin_limit));
-                    return;
-                }
-                if let Some(known) = self.chat_mut(&chat) {
-                    known.pinned = pinned;
-                    known.pinned_at = if pinned {
-                        jiff::Timestamp::now().as_millisecond()
+                if pinned {
+                    if self.chat(&chat).is_some_and(|known| known.pinned)
+                        || self.local_pinned_at(&chat).is_some()
+                    {
+                        return;
+                    }
+                    let limit = self.effective_pin_limit();
+                    if self.pinned_count() >= limit {
+                        self.toast(format!("You can only pin {limit} chats"));
+                        return;
+                    }
+                    let now = jiff::Timestamp::now().as_millisecond();
+                    if self.synced_pinned_count() < self.pin_limit {
+                        self.remove_local_pin(&chat);
+                        if let Some(known) = self.chat_mut(&chat) {
+                            known.pinned = true;
+                            known.pinned_at = now;
+                        }
+                        self.backend.send(Command::SetPinned(chat, true));
                     } else {
-                        0
-                    };
+                        self.set_local_pin(chat, now);
+                    }
+                } else {
+                    self.remove_local_pin(&chat);
+                    let was_synced = self.chat_mut(&chat).is_some_and(|known| {
+                        let was = known.pinned;
+                        known.pinned = false;
+                        known.pinned_at = 0;
+                        was
+                    });
+                    if was_synced {
+                        self.backend.send(Command::SetPinned(chat, false));
+                    }
                 }
-                self.backend.send(Command::SetPinned(chat, pinned));
             }
             Action::SetMessagePinned {
                 chat,
@@ -9809,7 +9980,6 @@ impl App {
                 self.contact_edit = None;
                 self.group_name_edit = None;
                 self.group_description_edit = None;
-                self.group_description_edit = None;
                 self.dialog = Some(dialog);
             }
             Action::CloseDialog => {
@@ -9828,7 +9998,6 @@ impl App {
                 self.forward_tab = ForwardTab::Chats;
                 self.contact_edit = None;
                 self.group_name_edit = None;
-                self.group_description_edit = None;
                 self.group_description_edit = None;
                 // A group on its way still opens once WhatsApp makes it.
                 self.new_group = None;
@@ -9897,6 +10066,7 @@ impl App {
                     self.search.clear();
                     self.search_hits.clear();
                 }
+                self.category_sort = None;
                 self.chat_filter = filter;
                 self.label_filter = None;
                 self.show_archived = false;
@@ -9948,12 +10118,14 @@ impl App {
                     self.search.clear();
                     self.search_hits.clear();
                 }
+                self.category_sort = None;
                 self.show_archived = show;
                 self.unread_kept.clear();
             }
             Action::ToggleStarred => {
                 // The rail, the list header's Back and Escape all land here. The
                 // sidebar has to be open for the list to be visible.
+                self.category_sort = None;
                 self.sidebar_visible = true;
                 self.show_starred = !self.show_starred;
                 if self.show_starred {
@@ -10019,6 +10191,53 @@ impl App {
                 self.label_editing = None;
             }
             Action::ToggleCategoryVisibility(key) => self.toggle_category_visibility(key),
+            Action::StartCategorySort => {
+                if let Some((key, label)) = self.active_sortable_category() {
+                    let order: Vec<ChatId> = self
+                        .visible_chat_indices()
+                        .into_iter()
+                        .map(|index| self.chats[index].id.clone())
+                        .collect();
+                    if !order.is_empty() {
+                        self.category_sort = Some(CategorySortState { key, label, order });
+                    }
+                }
+            }
+            Action::MoveCategorySortChat { from, to } => {
+                if let Some(sort) = &mut self.category_sort
+                    && from < sort.order.len()
+                    && to < sort.order.len()
+                    && from != to
+                {
+                    let id = sort.order.remove(from);
+                    sort.order.insert(to, id);
+                }
+            }
+            Action::ConfirmCategorySort => {
+                if let Some(sort) = self.category_sort.take()
+                    && !sort.order.is_empty()
+                {
+                    let account = self.account_mut();
+                    account.settings.category_orders.insert(sort.key, sort.order);
+                    account.mark_settings_dirty();
+                }
+            }
+            Action::CancelCategorySort => {
+                self.category_sort = None;
+            }
+            Action::ResetCategorySort => {
+                let key = self
+                    .category_sort
+                    .take()
+                    .map(|sort| sort.key)
+                    .or_else(|| self.active_sortable_category().map(|(key, _)| key));
+                if let Some(key) = key {
+                    let account = self.account_mut();
+                    if account.settings.category_orders.remove(&key).is_some() {
+                        account.mark_settings_dirty();
+                    }
+                }
+            }
             // Reading a chat must not pull its row out from under the pointer.
             // Only the filtered list sends this: search results and
             // notifications open chats without keeping them.
@@ -10093,6 +10312,9 @@ impl App {
             Action::Search(text) => {
                 self.search = text;
                 self.search_selected = None;
+                if !self.search.trim().is_empty() {
+                    self.category_sort = None;
+                }
                 let query = self.search.trim().to_owned();
                 // Editing the search away from the secret code hides the
                 // locked folder again, like leaving the phone's home screen.
@@ -10341,14 +10563,6 @@ impl App {
                 self.backend.send(Command::RemoveChatWallpaper(chat));
             }
             Action::ReloadThemes => self.load_custom_themes(),
-            Action::OpenThemesFolder => {
-                let directory = self.dirs.config.join("themes");
-                std::thread::spawn(move || {
-                    if std::fs::create_dir_all(&directory).is_ok() {
-                        let _ = open::that(directory);
-                    }
-                });
-            }
             Action::SetShortcutHints(show) => {
                 self.settings.show_shortcut_hints = show;
                 self.mark_settings_dirty();
@@ -10442,7 +10656,6 @@ impl App {
             }
             Action::SetGroupName { chat, name } => {
                 self.group_name_edit = None;
-                self.group_description_edit = None;
                 self.group_description_edit = None;
                 self.backend.send(Command::SetGroupName { chat, name });
             }
@@ -11170,11 +11383,66 @@ impl App {
         self.reload_lists();
     }
 
-    /// Chats pinned to the top, counted the way WhatsApp limits them.
-    fn pinned_count(&self) -> usize {
+    /// Maximum chats this account may keep pinned (at least
+    /// [`LOCAL_PINNED_CHATS`] via local overflow, or higher on WhatsApp Plus).
+    pub fn effective_pin_limit(&self) -> usize {
+        self.pin_limit.max(LOCAL_PINNED_CHATS)
+    }
+
+    /// Whether `chat` is pinned either on WhatsApp or locally in Zeus.
+    pub fn is_chat_pinned(&self, chat: &Chat) -> bool {
+        chat.pinned || self.local_pinned_at(&chat.id).is_some()
+    }
+
+    /// Timestamp when `chat` was pinned (synced or local), or `0` if unpinned.
+    pub fn chat_pinned_at(&self, chat: &Chat) -> i64 {
+        if chat.pinned {
+            chat.pinned_at
+        } else {
+            self.local_pinned_at(&chat.id).unwrap_or(0)
+        }
+    }
+
+    fn local_pinned_at(&self, id: &str) -> Option<i64> {
+        for pin in &self.account().settings.local_pinned_chats {
+            if pin.id == id {
+                return Some(pin.pinned_at);
+            }
+        }
+        None
+    }
+
+    fn set_local_pin(&mut self, id: String, pinned_at: i64) {
+        let account = self.account_mut();
+        account.settings.local_pinned_chats.retain(|pin| pin.id != id);
+        account.settings.local_pinned_chats.push(LocalPin { id, pinned_at });
+        account.mark_settings_dirty();
+    }
+
+    fn remove_local_pin(&mut self, id: &str) -> bool {
+        let account = self.account_mut();
+        let before = account.settings.local_pinned_chats.len();
+        account.settings.local_pinned_chats.retain(|pin| pin.id != id);
+        let removed = account.settings.local_pinned_chats.len() != before;
+        if removed {
+            account.mark_settings_dirty();
+        }
+        removed
+    }
+
+    /// Unarchived chats synced as pinned with WhatsApp.
+    fn synced_pinned_count(&self) -> usize {
         self.chats
             .iter()
             .filter(|chat| chat.pinned && !chat.archived)
+            .count()
+    }
+
+    /// Chats pinned to the top, including Zeus-only local pins.
+    fn pinned_count(&self) -> usize {
+        self.chats
+            .iter()
+            .filter(|chat| self.is_chat_pinned(chat) && !chat.archived)
             .count()
     }
 
@@ -14377,6 +14645,43 @@ mod tests {
             "a narrow window opens the tab on its history, not the last picked chat"
         );
         assert_eq!(app.page, Page::Calls);
+    }
+
+    #[test]
+    fn alt_q_does_not_close_the_window_at_the_end_of_the_frame() {
+        let ctx = egui::Context::default();
+        let mut app = app();
+        app.attach(&ctx);
+        let command = if cfg!(target_os = "macos") {
+            egui::Modifiers::MAC_CMD | egui::Modifiers::COMMAND
+        } else {
+            egui::Modifiers::CTRL | egui::Modifiers::COMMAND
+        };
+        for (modifiers, should_quit) in [(command | egui::Modifiers::ALT, false), (command, true)] {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events: vec![
+                        egui::Event::ModifiersChanged(modifiers),
+                        egui::Event::Key {
+                            key: egui::Key::Q,
+                            physical_key: Some(egui::Key::Q),
+                            pressed: true,
+                            repeat: false,
+                            modifiers,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| app.frame_ui(ui),
+            );
+            let closed = output.viewport_output[&egui::ViewportId::ROOT]
+                .commands
+                .iter()
+                .any(|command| matches!(command, egui::ViewportCommand::Close));
+            output.textures_delta.clear();
+            assert_eq!(closed, should_quit);
+            assert_eq!(app.quit_requested, should_quit);
+        }
     }
 
     #[test]
@@ -19624,6 +19929,277 @@ mod tests {
     }
 
     #[test]
+    fn category_sort_persists_order_and_ignores_new_messages_and_pins() {
+        let ctx = egui::Context::default();
+        let restart = |settings: crate::settings::AccountSettings, chats: Vec<Chat>| {
+            let root = tempfile::tempdir().unwrap();
+            let dirs = AppDirs::under(root.path());
+            let (mut account, _events) =
+                Account::detached(&dirs, AccountId::first(), settings).unwrap();
+            account.chats = chats;
+            account.labels = vec![label("work", "Work")];
+            let roster = AccountRoster {
+                active: account.id.0.clone(),
+                ..AccountRoster::default()
+            };
+            let app = App::with_accounts(
+                dirs,
+                Settings::default(),
+                roster,
+                vec![account],
+                0,
+                Waker::default(),
+            );
+            (app, root)
+        };
+        let mut app = app();
+        app.labels = vec![label("work", "Work")];
+        let mut c1 = labeled("1@g.us", 0, &["work"]);
+        c1.last_activity = 300;
+        let mut c2 = labeled("2@g.us", 0, &["work"]);
+        c2.last_activity = 200;
+        let mut c3 = labeled("3@g.us", 0, &["work"]);
+        c3.last_activity = 100;
+        c3.pinned = true;
+        c3.pinned_at = 500;
+        app.chats = vec![c1, c2, c3];
+
+        // In All, pinned chat comes first.
+        let ids = |app: &App| -> Vec<String> {
+            app.visible_chats()
+                .into_iter()
+                .map(|c| c.id.clone())
+                .collect()
+        };
+        assert_eq!(ids(&app), ["3@g.us", "1@g.us", "2@g.us"]);
+
+        // Switch to Work custom category, enter sorting mode, and reorder [3, 1, 2] -> [2, 1, 3].
+        app.apply(Action::SelectLabel(Some("work".into())), &ctx);
+        app.apply(Action::StartCategorySort, &ctx);
+        assert!(app.is_sorting_category());
+        app.apply(Action::MoveCategorySortChat { from: 2, to: 0 }, &ctx);
+        app.apply(Action::MoveCategorySortChat { from: 2, to: 1 }, &ctx);
+        assert_eq!(ids(&app), ["2@g.us", "1@g.us", "3@g.us"]);
+        app.apply(Action::ConfirmCategorySort, &ctx);
+        assert!(!app.is_sorting_category());
+        assert!(app.category_has_custom_order("label:work"));
+        assert!(app.account().settings_dirty);
+
+        // New message activity, drafts, and pinning do NOT reorder the custom-ordered category.
+        app.chats[2].last_activity = 9_999; // 3@g.us gets new activity
+        app.chats[0].pinned = true; // 1@g.us gets pinned
+        app.chats[0].pinned_at = 9_999;
+        app.drafts.insert("3@g.us".into(), "Draft".into());
+        app.draft_times.insert("3@g.us".into(), 10_000);
+        assert_eq!(ids(&app), ["2@g.us", "1@g.us", "3@g.us"]);
+
+        // Newly added chat in the category sits after custom-ordered chats by activity.
+        let mut c4 = labeled("4@g.us", 0, &["work"]);
+        c4.last_activity = 50_000;
+        app.chats.push(c4);
+        assert_eq!(ids(&app), ["2@g.us", "1@g.us", "3@g.us", "4@g.us"]);
+
+        // Switching back to All keeps normal pin + activity sort.
+        app.apply(Action::SetChatFilter(ChatFilter::All), &ctx);
+        assert_eq!(ids(&app), ["1@g.us", "3@g.us", "4@g.us", "2@g.us"]);
+
+        // Restart preserves the custom order for Work.
+        let (restarted, _root) = restart(app.account().settings.clone(), app.chats.clone());
+        assert_eq!(restarted.label_filter.as_deref(), None);
+        let mut restarted = restarted;
+        restarted.apply(Action::SelectLabel(Some("work".into())), &ctx);
+        assert_eq!(ids(&restarted), ["2@g.us", "1@g.us", "3@g.us", "4@g.us"]);
+    }
+
+    #[test]
+    fn category_sort_only_available_in_non_all_categories() {
+        let ctx = egui::Context::default();
+        let root = tempfile::tempdir().unwrap();
+        let dirs = AppDirs::under(root.path());
+        let (mut a1, _) =
+            Account::detached(&dirs, AccountId::first(), Default::default()).unwrap();
+        let (a2, _) =
+            Account::detached(&dirs, AccountId::parse("2").unwrap(), Default::default()).unwrap();
+        a1.labels = vec![label("work", "Work")];
+        let mut group = Chat::new("1@g.us".into(), "Dev".into());
+        group.kind = crate::model::ChatKind::Group;
+        group.unread = 2;
+        group.favorite = true;
+        group.labels = vec!["work".into()];
+        let mut direct = Chat::new("2@s.whatsapp.net".into(), "Bob".into());
+        direct.unread = 1;
+        let mut channel = Chat::new("3@newsletter".into(), "News".into());
+        channel.kind = crate::model::ChatKind::Broadcast;
+        a1.chats = vec![group, direct, channel];
+        let roster = AccountRoster {
+            order: vec!["1".into(), "2".into()],
+            active: "1".into(),
+            next_id: 3,
+        };
+        let mut app = App::with_accounts(
+            dirs,
+            Settings::default(),
+            roster,
+            vec![a1, a2],
+            0,
+            Waker::default(),
+        );
+
+        // All is never sortable.
+        assert_eq!(app.active_sortable_category(), None);
+        app.apply(Action::StartCategorySort, &ctx);
+        assert!(!app.is_sorting_category());
+
+        // Built-in non-All categories are sortable.
+        for (filter, expected_key) in [
+            (ChatFilter::Unread, "unread"),
+            (ChatFilter::Private, "private"),
+            (ChatFilter::Favorites, "favorites"),
+            (ChatFilter::Groups, "groups"),
+            (ChatFilter::Channels, "channels"),
+        ] {
+            app.apply(Action::SetChatFilter(filter), &ctx);
+            assert!(!app.is_sorting_category(), "switching clears sorting");
+            assert_eq!(
+                app.active_sortable_category().as_ref().map(|(k, _)| k.as_str()),
+                Some(expected_key)
+            );
+            app.apply(Action::StartCategorySort, &ctx);
+            assert!(app.is_sorting_category());
+        }
+
+        // Empty category cannot enter sorting mode.
+        app.chats.retain(|c| !c.is_channel());
+        app.apply(Action::SetChatFilter(ChatFilter::Channels), &ctx);
+        app.apply(Action::StartCategorySort, &ctx);
+        assert!(!app.is_sorting_category());
+
+        // Custom label is sortable; Archived/Starred/Locked/Search/SwitchAccount clear it.
+        app.apply(Action::SelectLabel(Some("work".into())), &ctx);
+        assert_eq!(
+            app.active_sortable_category(),
+            Some(("label:work".into(), "Work".into()))
+        );
+        app.apply(Action::StartCategorySort, &ctx);
+        assert!(app.is_sorting_category());
+
+        app.apply(Action::ShowArchived(true), &ctx);
+        assert_eq!(app.active_sortable_category(), None);
+        assert!(!app.is_sorting_category());
+        app.apply(Action::ShowArchived(false), &ctx);
+
+        app.apply(Action::StartCategorySort, &ctx);
+        app.apply(Action::ToggleStarred, &ctx);
+        assert_eq!(app.active_sortable_category(), None);
+        assert!(!app.is_sorting_category());
+        app.apply(Action::ToggleStarred, &ctx);
+
+        app.apply(Action::StartCategorySort, &ctx);
+        app.apply(Action::Search("Dev".into()), &ctx);
+        assert_eq!(app.active_sortable_category(), None);
+        assert!(!app.is_sorting_category());
+        app.apply(Action::Search(String::new()), &ctx);
+
+        app.apply(Action::StartCategorySort, &ctx);
+        app.settings.set_chat_lock_code(Some("1234"));
+        app.apply(Action::UnlockLockedFolder("1234".into()), &ctx);
+        assert_eq!(app.active_sortable_category(), None);
+        assert!(!app.is_sorting_category());
+        app.apply(Action::CloseLockedFolder, &ctx);
+
+        app.apply(Action::SelectLabel(Some("work".into())), &ctx);
+        app.apply(Action::StartCategorySort, &ctx);
+        assert!(app.is_sorting_category());
+        app.apply(Action::SwitchAccount(AccountId::parse("2").unwrap()), &ctx);
+        assert!(!app.is_sorting_category());
+    }
+
+    #[test]
+    fn category_sort_cancel_reset_and_prune_on_label_or_chat_delete() {
+        let ctx = egui::Context::default();
+        let mut app = app();
+        app.labels = vec![label("work", "Work"), label("temp", "Temp")];
+        let mut c1 = labeled("1@s.whatsapp.net", 0, &["work", "temp"]);
+        c1.last_activity = 200;
+        let mut c2 = labeled("2@s.whatsapp.net", 0, &["work"]);
+        c2.last_activity = 100;
+        app.chats = vec![c1, c2];
+        let ids = |app: &App| -> Vec<String> {
+            app.visible_chats()
+                .into_iter()
+                .map(|c| c.id.clone())
+                .collect()
+        };
+
+        // Cancel discards unsaved edits.
+        app.apply(Action::SelectLabel(Some("work".into())), &ctx);
+        assert_eq!(ids(&app), ["1@s.whatsapp.net", "2@s.whatsapp.net"]);
+        app.apply(Action::StartCategorySort, &ctx);
+        app.apply(Action::MoveCategorySortChat { from: 1, to: 0 }, &ctx);
+        assert_eq!(ids(&app), ["2@s.whatsapp.net", "1@s.whatsapp.net"]);
+        app.apply(Action::CancelCategorySort, &ctx);
+        assert!(!app.is_sorting_category());
+        assert!(!app.category_has_custom_order("label:work"));
+        assert_eq!(ids(&app), ["1@s.whatsapp.net", "2@s.whatsapp.net"]);
+
+        // Confirm then Reset restores automatic activity order and marks settings dirty.
+        app.apply(Action::StartCategorySort, &ctx);
+        app.apply(Action::MoveCategorySortChat { from: 1, to: 0 }, &ctx);
+        app.apply(Action::ConfirmCategorySort, &ctx);
+        assert_eq!(ids(&app), ["2@s.whatsapp.net", "1@s.whatsapp.net"]);
+        app.account_mut().settings_dirty = false;
+        app.apply(Action::StartCategorySort, &ctx);
+        app.apply(Action::ResetCategorySort, &ctx);
+        assert!(!app.is_sorting_category());
+        assert!(!app.category_has_custom_order("label:work"));
+        assert!(app.account().settings_dirty);
+        assert_eq!(ids(&app), ["1@s.whatsapp.net", "2@s.whatsapp.net"]);
+
+        // Deleting a label prunes its saved order and cancels sorting if active on it.
+        app.apply(Action::SelectLabel(Some("temp".into())), &ctx);
+        app.apply(Action::StartCategorySort, &ctx);
+        app.apply(Action::ConfirmCategorySort, &ctx);
+        assert!(app.category_has_custom_order("label:temp"));
+        app.apply(Action::StartCategorySort, &ctx);
+        app.account_mut().settings_dirty = false;
+        app.apply_backend_event(Event::Labels(vec![label("work", "Work")]), true);
+        assert!(!app.category_has_custom_order("label:temp"));
+        assert!(app.account().settings_dirty);
+        assert!(app.category_sort.is_none());
+
+        // Deleting a chat removes it from saved orders, drops empty ones, updates active sort.
+        app.apply(Action::SelectLabel(Some("work".into())), &ctx);
+        app.apply(Action::StartCategorySort, &ctx);
+        app.apply(Action::ConfirmCategorySort, &ctx);
+        app.apply(Action::StartCategorySort, &ctx);
+        app.account_mut().settings_dirty = false;
+        app.apply_backend_event(
+            Event::ChatRemoved {
+                chat: "1@s.whatsapp.net".into(),
+            },
+            true,
+        );
+        assert_eq!(
+            app.account().settings.category_orders.get("label:work"),
+            Some(&vec!["2@s.whatsapp.net".to_owned()])
+        );
+        assert_eq!(
+            app.category_sort.as_ref().map(|s| s.order.clone()),
+            Some(vec!["2@s.whatsapp.net".to_owned()])
+        );
+        assert!(app.account().settings_dirty);
+
+        app.apply_backend_event(
+            Event::ChatRemoved {
+                chat: "2@s.whatsapp.net".into(),
+            },
+            true,
+        );
+        assert!(!app.category_has_custom_order("label:work"));
+        assert!(app.category_sort.is_none());
+    }
+
+    #[test]
     fn follow_system_retains_the_os_theme_between_platform_events() {
         let mut app = app();
         app.settings.set_theme(ThemeChoice::System);
@@ -20725,31 +21301,195 @@ mod tests {
     }
 
     #[test]
-    fn a_fourth_pin_is_refused_like_on_the_phone() {
+    fn pins_up_to_six_chats_with_local_overflow_and_refuses_seventh() {
         let mut app = app();
+        let ctx = egui::Context::default();
         let (backend, mut commands) = Backend::recording();
+        app.backend = backend;
+        assert_eq!(app.effective_pin_limit(), LOCAL_PINNED_CHATS);
+        for index in 0..8_i64 {
+            let mut chat = Chat::new(format!("{index}@s.whatsapp.net"), format!("Chat {index}"));
+            chat.last_activity = if index == 6 { 1000 } else { 10 + index };
+            chat.archived = index == 7;
+            app.chats.push(chat);
+        }
+        // First 3 pins sync with WhatsApp; pins 4..=6 stay local without sending commands.
+        for index in 0..3 {
+            let id = format!("{index}@s.whatsapp.net");
+            app.apply(Action::SetPinned(id.clone(), true), &ctx);
+            let chat = app.chat(&id).unwrap();
+            assert!(chat.pinned);
+            assert!(app.is_chat_pinned(chat));
+            let cmd = commands.try_recv();
+            assert!(matches!(cmd, Ok(Command::SetPinned(sent, true)) if sent == id));
+        }
+        assert!(app.account().settings.local_pinned_chats.is_empty());
+
+        app.account_mut().settings_dirty = false;
+        for index in 3..6 {
+            let id = format!("{index}@s.whatsapp.net");
+            app.apply(Action::SetPinned(id.clone(), true), &ctx);
+            let chat = app.chat(&id).unwrap();
+            assert!(!chat.pinned);
+            assert!(app.is_chat_pinned(chat));
+            assert!(commands.try_recv().is_err());
+        }
+        assert!(app.account().settings_dirty);
+        assert_eq!(app.account().settings.local_pinned_chats.len(), 3);
+
+        // Pinning an already locally-pinned chat is a no-op.
+        app.apply(Action::SetPinned("3@s.whatsapp.net".into(), true), &ctx);
+        assert_eq!(app.account().settings.local_pinned_chats.len(), 3);
+        assert!(commands.try_recv().is_err());
+
+        // A 7th pin is refused with the effective limit toast.
+        app.apply(Action::SetPinned("6@s.whatsapp.net".into(), true), &ctx);
+        assert!(!app.is_chat_pinned(app.chat("6@s.whatsapp.net").unwrap()));
+        assert!(commands.try_recv().is_err());
+        let toast = app.toasts.last().unwrap();
+        assert_eq!(toast.message, "You can only pin 6 chats");
+
+        // All 6 pinned chats sort ahead of unpinned chats, ordered by pinned_at desc.
+        app.chats[0].pinned_at = 200;
+        app.chats[1].pinned_at = 600;
+        app.chats[2].pinned_at = 400;
+        app.account_mut().settings.local_pinned_chats = vec![
+            LocalPin {
+                id: "3@s.whatsapp.net".into(),
+                pinned_at: 300,
+            },
+            LocalPin {
+                id: "4@s.whatsapp.net".into(),
+                pinned_at: 500,
+            },
+            LocalPin {
+                id: "5@s.whatsapp.net".into(),
+                pinned_at: 100,
+            },
+        ];
+        let visible_ids: Vec<String> = app
+            .visible_chats()
+            .into_iter()
+            .map(|chat| chat.id.clone())
+            .collect();
+        assert_eq!(
+            visible_ids,
+            [
+                "1@s.whatsapp.net",
+                "4@s.whatsapp.net",
+                "2@s.whatsapp.net",
+                "3@s.whatsapp.net",
+                "0@s.whatsapp.net",
+                "5@s.whatsapp.net",
+                "6@s.whatsapp.net",
+            ]
+        );
+    }
+
+    #[test]
+    fn unpinning_local_pin_stays_local_while_synced_pin_syncs_and_frees_slot() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        let (backend, mut commands) = Backend::recording();
+        app.backend = backend;
+        for index in 0..7_i64 {
+            let mut chat = Chat::new(format!("{index}@s.whatsapp.net"), format!("Chat {index}"));
+            chat.pinned = index < 3;
+            chat.pinned_at = if index < 3 { 100 + index } else { 0 };
+            app.chats.push(chat);
+        }
+        for index in 3..6 {
+            let id = format!("{index}@s.whatsapp.net");
+            app.apply(Action::SetPinned(id, true), &ctx);
+        }
+        assert!(commands.try_recv().is_err());
+
+        // Swipe UI treats a local-only pin as pinned too.
+        let local_chat = app.chat("3@s.whatsapp.net").unwrap().clone();
+        assert_eq!(
+            crate::ui::swipe::icon(&app, crate::settings::SwipeAction::TogglePin, &local_chat),
+            crate::theme::Icon::PinOff
+        );
+        let swipe = crate::ui::swipe::actions(
+            &mut app,
+            crate::settings::SwipeAction::TogglePin,
+            &local_chat,
+            None,
+        );
+        let expected = Action::SetPinned("3@s.whatsapp.net".into(), false);
+        assert_eq!(swipe.first(), Some(&expected));
+
+        // Unpinning a local-only pin removes it locally without contacting WhatsApp.
+        app.account_mut().settings_dirty = false;
+        app.apply(Action::SetPinned("3@s.whatsapp.net".into(), false), &ctx);
+        assert!(!app.is_chat_pinned(app.chat("3@s.whatsapp.net").unwrap()));
+        assert!(app.account().settings_dirty);
+        assert!(commands.try_recv().is_err());
+
+        // While 3 server pins remain active, pinning chat 6 uses a local pin.
+        app.apply(Action::SetPinned("6@s.whatsapp.net".into(), true), &ctx);
+        assert!(!app.chat("6@s.whatsapp.net").unwrap().pinned);
+        assert!(app.is_chat_pinned(app.chat("6@s.whatsapp.net").unwrap()));
+        assert!(commands.try_recv().is_err());
+
+        // Unpinning a synced pin sends Command::SetPinned(..., false) and frees a server slot.
+        app.apply(Action::SetPinned("0@s.whatsapp.net".into(), false), &ctx);
+        assert!(!app.is_chat_pinned(app.chat("0@s.whatsapp.net").unwrap()));
+        let cmd = commands.try_recv();
+        assert!(matches!(cmd, Ok(Command::SetPinned(id, false)) if id == "0@s.whatsapp.net"));
+
+        app.apply(Action::SetPinned("3@s.whatsapp.net".into(), true), &ctx);
+        assert!(app.chat("3@s.whatsapp.net").unwrap().pinned);
+        let cmd = commands.try_recv();
+        assert!(matches!(cmd, Ok(Command::SetPinned(id, true)) if id == "3@s.whatsapp.net"));
+    }
+
+    #[test]
+    fn incoming_phone_updates_preserve_local_pins_and_clean_synced_or_removed_ones() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        let (backend, _commands) = Backend::recording();
         app.backend = backend;
         for index in 0..5 {
             let mut chat = Chat::new(format!("{index}@s.whatsapp.net"), format!("Chat {index}"));
             chat.pinned = index < 3;
-            chat.archived = index == 4;
             app.chats.push(chat);
         }
-        app.apply(
-            Action::SetPinned("3@s.whatsapp.net".into(), true),
-            &egui::Context::default(),
+        app.apply(Action::SetPinned("3@s.whatsapp.net".into(), true), &ctx);
+        app.apply(Action::SetPinned("4@s.whatsapp.net".into(), true), &ctx);
+        assert_eq!(app.account().settings.local_pinned_chats.len(), 2);
+
+        // Phone updates with `pinned: false` keep the local pin intact.
+        app.account_mut().settings_dirty = false;
+        let mut updated = app.chat("3@s.whatsapp.net").unwrap().clone();
+        updated.last_activity = 5000;
+        updated.pinned = false;
+        app.apply_backend_event(Event::ChatUpdated(Box::new(updated)), true);
+        assert!(app.is_chat_pinned(app.chat("3@s.whatsapp.net").unwrap()));
+        assert_eq!(app.account().settings.local_pinned_chats.len(), 2);
+        assert!(!app.account().settings_dirty);
+
+        app.apply_backend_event(Event::Chats(app.chats.clone()), true);
+        assert!(app.is_chat_pinned(app.chat("3@s.whatsapp.net").unwrap()));
+        assert_eq!(app.account().settings.local_pinned_chats.len(), 2);
+
+        // If WhatsApp later reports the chat as synced-pinned, clean the redundant local pin.
+        let mut synced = app.chat("3@s.whatsapp.net").unwrap().clone();
+        synced.pinned = true;
+        synced.pinned_at = 6000;
+        app.apply_backend_event(Event::ChatUpdated(Box::new(synced)), true);
+        assert!(app.is_chat_pinned(app.chat("3@s.whatsapp.net").unwrap()));
+        assert_eq!(app.account().settings.local_pinned_chats.len(), 1);
+        assert!(app.account().settings_dirty);
+
+        // Deleting a locally pinned chat removes its local pin entry too.
+        app.apply_backend_event(
+            Event::ChatRemoved {
+                chat: "4@s.whatsapp.net".into(),
+            },
+            true,
         );
-        assert!(!app.chat("3@s.whatsapp.net").unwrap().pinned);
-        assert!(commands.try_recv().is_err());
-        app.apply(
-            Action::SetPinned("0@s.whatsapp.net".into(), false),
-            &egui::Context::default(),
-        );
-        app.apply(
-            Action::SetPinned("3@s.whatsapp.net".into(), true),
-            &egui::Context::default(),
-        );
-        assert!(app.chat("3@s.whatsapp.net").unwrap().pinned);
+        assert!(app.account().settings.local_pinned_chats.is_empty());
     }
 
     #[test]
@@ -20999,7 +21739,7 @@ mod tests {
     #[test]
     fn whatsapp_plus_raises_the_pin_limit() {
         let mut app = app();
-        let (backend, _commands) = Backend::recording();
+        let (backend, mut commands) = Backend::recording();
         app.backend = backend;
         for index in 0..4 {
             let mut chat = Chat::new(format!("{index}@s.whatsapp.net"), format!("Chat {index}"));
@@ -21007,11 +21747,15 @@ mod tests {
             app.chats.push(chat);
         }
         app.pin_limit = crate::backend::PLUS_PINNED_CHATS;
+        assert_eq!(app.effective_pin_limit(), crate::backend::PLUS_PINNED_CHATS);
         app.apply(
             Action::SetPinned("3@s.whatsapp.net".into(), true),
             &egui::Context::default(),
         );
         assert!(app.chat("3@s.whatsapp.net").unwrap().pinned);
+        assert!(app.account().settings.local_pinned_chats.is_empty());
+        let cmd = commands.try_recv();
+        assert!(matches!(cmd, Ok(Command::SetPinned(id, true)) if id == "3@s.whatsapp.net"));
     }
 
     #[test]
@@ -21077,7 +21821,7 @@ mod tests {
             .merge(vec![message(chat, "m1", 100)], false);
         app.drafts.insert(chat.into(), "half-written".into());
         app.open_chat = Some(chat.into());
-        app.settings.last_chat = Some(chat.into());
+        app.account_mut().settings.last_chat = Some(chat.into());
         app.unread_kept.insert(chat.into());
         app.scroll_chat_into_view = Some(chat.into());
         app.search_hits.push(message(chat, "m1", 100));
@@ -21113,7 +21857,7 @@ mod tests {
         assert!(!app.drafts.contains_key(chat));
         assert_eq!(app.open_chat, None);
         // A restart must not try to reopen a chat that is gone.
-        assert_eq!(app.settings.last_chat, None);
+        assert_eq!(app.account().settings.last_chat, None);
         // Nothing may keep pointing at a chat that is gone.
         assert!(!app.unread_kept.contains(chat));
         assert_eq!(app.scroll_chat_into_view, None);
@@ -26513,7 +27257,7 @@ mod tests {
         assert_eq!(app.composer, "");
         app.open_chat("1@s.whatsapp.net".into());
         assert_eq!(app.composer, "hello ada");
-        assert_eq!(app.settings.last_chat.as_deref(), Some("1@s.whatsapp.net"));
+        assert_eq!(app.account().settings.last_chat.as_deref(), Some("1@s.whatsapp.net"));
     }
 
     #[test]

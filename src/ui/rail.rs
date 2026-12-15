@@ -38,6 +38,8 @@ const AVATAR: f32 = 36.0;
 /// Space above the first destination, as the list header's own margin, and
 /// between the bottom group's plates, the avatar and the window's edge.
 const GAP: f32 = 8.0;
+/// The least room between a destination's count and the rail's right edge.
+const BADGE_MARGIN: f32 = 2.0;
 /// The least height the chats' avatars take. If the rail cannot fit this
 /// and both groups, the whole rail scrolls below the window buttons.
 const MIN_AVATARS: f32 = 64.0;
@@ -63,6 +65,11 @@ pub fn destination_id(destination: Destination) -> egui::Id {
 /// Stable id of the update ellipse, for tests.
 pub fn update_id() -> egui::Id {
     egui::Id::new("nav-rail-update")
+}
+
+/// Where a destination's count was drawn, for layout tests.
+pub(crate) fn badge_rect_id(destination: Destination) -> egui::Id {
+    egui::Id::new(("nav-rail-badge", destination as u8))
 }
 
 /// How far the macOS traffic lights reach past the rail: what a header
@@ -349,7 +356,7 @@ fn update_button(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
 /// destinations are.
 fn show_list_button(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
     let label = super::keys::label("Show the chat list (Ctrl+B)");
-    let (response, _) = plate_button(ui, palette, show_list_id(), Icon::PanelLeft, false, CELL);
+    let (response, _, _) = plate_button(ui, palette, show_list_id(), Icon::PanelLeft, false, CELL);
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), &label)
     });
@@ -425,8 +432,9 @@ fn destination_button(
             }),
         ),
     };
-    let (response, plate) =
+    let (response, plate, cell) =
         plate_button(ui, palette, destination_id(destination), icon, lit, height);
+    let hovered = response.hovered() || response.has_focus();
     let spoken = if badge > 0 {
         format!("{label}, {badge}")
     } else {
@@ -441,14 +449,29 @@ fn destination_button(
         )
     });
     if badge > 0 && ui.is_rect_visible(plate) {
-        widgets::unread_indicator(
+        // Ringed in what lies behind it, mostly the plate when it is
+        // lit. A vibrant window's tint, or a translucent rail, would
+        // paint that colour a second time, so the badge has no ring there.
+        let behind = if lit {
+            palette.surface_active
+        } else if hovered {
+            palette.surface_hover
+        } else {
+            palette.rail()
+        };
+        let ring =
+            (behind.is_opaque() && !(palette.vibrant() && (lit || hovered))).then_some(behind);
+        // Inside the rail however wide the count.
+        let drawn = widgets::icon_badge(
             ui,
             palette,
-            plate.right_top() + vec2(-3.0, 5.0),
+            Rect::from_center_size(plate.center(), Vec2::splat(ICON)),
             badge,
-            false,
-            false,
+            ring,
+            cell.right() - BADGE_MARGIN,
         );
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(badge_rect_id(destination), drawn));
     }
     let response = response.on_hover_text(label).tab_stop(stop);
     if response.clicked() {
@@ -460,7 +483,7 @@ fn destination_button(
 /// An icon on a rounded plate in a cell `height` points tall across the
 /// rail, taking clicks on `HIT_AREA` around its centre: lit with the accent
 /// while `lit`, else a plate easing in under the pointer or the keyboard's
-/// focus. Returns the response and where the plate is.
+/// focus. Returns the response, the plate rect, and the full cell rect.
 fn plate_button(
     ui: &mut egui::Ui,
     palette: &Palette,
@@ -468,7 +491,7 @@ fn plate_button(
     icon: Icon,
     lit: bool,
     height: f32,
-) -> (egui::Response, Rect) {
+) -> (egui::Response, Rect, Rect) {
     let (cell, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
     let plate = Rect::from_center_size(cell.center(), Vec2::splat(PLATE));
     let hit_area = Rect::from_center_size(cell.center(), Vec2::splat(HIT_AREA));
@@ -514,7 +537,7 @@ fn plate_button(
         let scale = 1.0 - 0.08 * press;
         theme::paint_icon(ui, icon, plate, ICON * scale, tint);
     }
-    (response, plate)
+    (response, plate, cell)
 }
 
 #[cfg(test)]
@@ -649,5 +672,66 @@ mod tests {
             "the avatars' room between the groups: {show_list:?} {starred:?}"
         );
         assert!(starred.bottom() <= settings.top() && settings.bottom() <= rail.bottom());
+    }
+
+    /// A rail count stays inside the rail, on its icon's top-right corner,
+    /// for one, two and three characters ("99+" included).
+    #[test]
+    fn the_rails_count_badge_stays_inside_the_rail() {
+        use super::super::widgets::{ICON_BADGE_HEIGHT, ICON_BADGE_RING};
+        let mut widths = Vec::new();
+        for count in [7, 42, 120] {
+            let (_root, mut app) = app();
+            for index in 1..=count {
+                let mut chat = crate::model::Chat::new(
+                    format!("archived-{index}@g.us"),
+                    format!("Archived {index}"),
+                );
+                chat.archived = true;
+                chat.unread = 1;
+                chat.last_activity = 1;
+                app.chats.push(chat);
+            }
+            let ctx = egui::Context::default();
+            app.attach(&ctx);
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 700.0))),
+                    ..Default::default()
+                },
+                |ui| show(&mut app, ui, true),
+            );
+            output.textures_delta.clear();
+            let rail = ctx
+                .data(|data| data.get_temp::<Rect>(rect_id()))
+                .expect("the rail is drawn");
+            let plate = ctx
+                .read_response(destination_id(Destination::Archived))
+                .expect("the Archived button is drawn")
+                .rect;
+            let badge = ctx
+                .data(|data| data.get_temp::<Rect>(badge_rect_id(Destination::Archived)))
+                .expect("the Archived count is drawn");
+            let at = format!("{count}: {badge:?}");
+            assert!(
+                badge.left() >= rail.left() && badge.right() <= rail.right(),
+                "{at} inside {rail:?}"
+            );
+            assert!(
+                badge.height() <= ICON_BADGE_HEIGHT + 2.0 * ICON_BADGE_RING + 0.5,
+                "{at} in proportion to the icon"
+            );
+            assert!(
+                badge.center().x > plate.center().x
+                    && badge.center().y < plate.center().y
+                    && badge.bottom() <= plate.center().y,
+                "{at} on the icon's corner: {plate:?}"
+            );
+            widths.push(badge.width());
+        }
+        assert!(
+            widths[0] < widths[1] && widths[1] < widths[2],
+            "as wide as its count: {widths:?}"
+        );
     }
 }

@@ -732,6 +732,11 @@ impl Worker {
                     handle.request_peer_keyframe(KeyframeUrgency::Coalesced);
                 }
             }
+            VideoTick::Frozen => {
+                if let Some(handle) = self.call.as_ref().and_then(|runtime| runtime.call.handle()) {
+                    handle.request_peer_keyframe(KeyframeUrgency::Immediate);
+                }
+            }
             VideoTick::Local(image) => {
                 if self.call_frames.push_local(image) {
                     self.waker.wake();

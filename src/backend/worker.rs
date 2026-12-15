@@ -7769,9 +7769,6 @@ impl Worker {
             Command::SetCallMicrophone(device) => self.set_call_microphone(device),
             Command::SetCallSpeaker(device) => self.set_call_speaker(device),
             Command::SetCallCameraDevice(device) => self.set_call_camera_device(device).await,
-            Command::RefreshCallDevices => {
-                self.emit_call_devices().await;
-            }
             Command::SetCallInput {
                 microphone,
                 camera,

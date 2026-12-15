@@ -3172,8 +3172,6 @@ pub enum Action {
         chat: ChatId,
         explicit: bool,
     },
-    /// Requests messages older than the local archive, for the reader.
-    FetchOlder(ChatId),
     ReloadHistory {
         chat: ChatId,
         message: String,
@@ -3262,8 +3260,6 @@ pub enum Action {
         card: Option<usize>,
     },
     ZoomImageIn,
-    /// Scales the previewed image by a factor, as the wheel or a pinch asks.
-    ZoomImageBy(f32),
     /// Shows the previewed image at its original size.
     ImageActualSize,
     ZoomImageOut,
@@ -3301,7 +3297,6 @@ pub enum Action {
         chat: ChatId,
         include_media: bool,
     },
-    CancelChatExport,
     /// Saves a copy of a downloaded attachment where the person chooses.
     SaveAttachmentAs {
         path: PathBuf,
@@ -3467,7 +3462,6 @@ pub enum Action {
     },
     /// Opens or closes the composer tools menu.
     SetComposerTools(bool),
-    SendFiles(Vec<PathBuf>),
     /// Clipboard image as straight-alpha RGBA.
     PasteImage {
         width: usize,
@@ -3637,6 +3631,16 @@ pub enum Action {
     DeleteLabel(String),
     /// Hides or unhides a built-in filter or custom category in the active account.
     ToggleCategoryVisibility(String),
+    /// Enters long-press chat reordering mode for the active category.
+    StartCategorySort,
+    /// Moves a chat from `from` to `to` while reordering a category.
+    MoveCategorySortChat { from: usize, to: usize },
+    /// Saves the active category order and exits sorting mode.
+    ConfirmCategorySort,
+    /// Discards unsaved changes and exits category sorting mode.
+    CancelCategorySort,
+    /// Clears the category's custom order and exits sorting mode.
+    ResetCategorySort,
     /// Shows or leaves the archived chats.
     ShowArchived(bool),
     /// Shows or hides the starred messages in the left panel.
@@ -3761,7 +3765,6 @@ pub enum Action {
     /// Goes back to the account's wallpaper in this chat.
     RemoveChatWallpaper(String),
     ReloadThemes,
-    OpenThemesFolder,
     SettingsChanged,
     /// Writes one WhatsApp account privacy category on the phone.
     SetAccountPrivacy {

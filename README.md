@@ -4,10 +4,11 @@
 
 <h1 align="center">Zeus</h1>
 
-<p align="center"><strong>WhatsApp, native and fast.</strong><br>A lightweight desktop WhatsApp client for Windows, macOS, and Linux.</p>
+<p align="center"><strong>WhatsApp, native and fast — tuned for Windows x86_64.</strong><br>A privacy-first, native desktop WhatsApp client built with Rust and egui.</p>
 
 <p align="center">
-  <a href="https://github.com/ItIsNotKeshav/zapfast/releases/latest"><strong>Download</strong></a> ·
+  <a href="https://github.com/ctnkyaumt/Zeus/releases/latest"><strong>Download</strong></a> ·
+  <a href="#whats-different-in-this-fork">What's different</a> ·
   <a href="#install">Install</a> ·
   <a href="#link-your-phone">Link your phone</a> ·
   <a href="#credits">Credits</a>
@@ -15,22 +16,47 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Built_with-Rust-24292f" alt="Built with Rust">
-  <img src="https://img.shields.io/badge/Windows_%C2%B7_macOS_%C2%B7_Linux-24292f" alt="Windows, macOS, and Linux">
+  <img src="https://img.shields.io/badge/Windows-x86__64-24292f" alt="Windows x86_64">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-24292f" alt="MIT license"></a>
-  <a href="https://github.com/ItIsNotKeshav/Zeus/releases"><img src="https://img.shields.io/github/downloads/ItIsNotKeshav/Zeus/total?label=Downloads&color=24292f" alt="Total downloads"></a>
+  <a href="https://github.com/ctnkyaumt/Zeus/releases"><img src="https://img.shields.io/github/downloads/ctnkyaumt/Zeus/total?label=Downloads&color=24292f" alt="Total downloads"></a>
 </p>
 
-Zeus is a fork of [ZapFast](https://github.com/crmne/zapfast) by
+This repository (`ctnkyaumt/Zeus`) is a Windows x86_64–focused fork of
+[Zeus](https://github.com/ItIsNotKeshav/Zeus) by
+[Keshav](https://github.com/ItIsNotKeshav), originally forked from
+[ZapFast](https://github.com/crmne/zapfast) by
 [Carmine Paolino](https://github.com/crmne). It is a native WhatsApp app
 written in Rust with [egui](https://www.egui.rs), with no browser engine
 inside. It links to your phone as a companion device, the way WhatsApp Web
-does, and keeps your chats in an encrypted archive on your own computer.
+does, and keeps your chats in a SQLCipher-encrypted archive on your own
+computer.
 
 <p align="center">
-  <img src="docs/readme/chat-dark.png" alt="Zeus in its Dark theme on a MacBook, showing a conversation with a photo, a file, voice messages, a quoted reply, and a link preview">
+  <img src="docs/readme/chat-dark.png" alt="Zeus in its Dark theme, showing a conversation with a photo, a file, voice messages, a quoted reply, and a link preview">
 </p>
 
 <p align="center"><em>The screenshots use made-up demo chats, never real conversations.</em></p>
+
+## What's different in this fork
+
+Built on top of upstream Zeus and ZapFast, this fork focuses on Windows
+reliability, privacy-first defaults, and power-user chat organization:
+
+- **Windows x86_64 focus**
+  - Dedicated Windows CI and release builds (`x86_64-pc-windows-msvc`), shipping both an Inno Setup installer and a portable `.zip`.
+  - Direct Windows Media Foundation camera backend (replacing `nokhwa` on Windows) alongside video-call crash, thread-stack, and stutter hardening.
+  - Windows default browser profile launching via `AssocQueryStringW`, preserving `--user-data-dir` and quoted command-line arguments so links open in your chosen browser profile.
+  - Windows Desktop and Start Menu shortcut icon syncing whenever you switch the App Icon in Settings.
+- **Privacy-first defaults**
+  - Per-kind media auto-download toggles (**Photos**, **Videos and GIFs**, **Audio and voice messages**, **Documents**, **Stickers**) — **all OFF by default** until you opt in.
+  - **Opt-in link previews** (**Settings > Account > Privacy > Fetch link previews**, OFF by default).
+  - **Automatic background update checks and downloads disabled** (no silent GitHub polling or background downloads; update manually from [Releases](https://github.com/ctnkyaumt/Zeus/releases)).
+  - **Daily append-only privacy-safe logs** written to `logs/zeus-YYYY-MM-DD.txt` with URLs, JIDs, tokens, and phone numbers scrubbed.
+- **Power-user chat organization**
+  - Custom categories strip in the chat list with **Settings > Chats > Categories** visibility toggles.
+  - Long-press drag-to-order chats inside custom categories (order stays fixed even when new messages arrive).
+  - Up to **6 pinned chats** (pins 4–6 stay local so WhatsApp's 3-pin phone limit is never overwritten).
+  - Category forwarding and paced forwarding beyond 5 recipients.
 
 ## Your look
 
@@ -63,7 +89,7 @@ from the message, and a message menu with Reply, Edit, Forward, Pin and more.
 
 PDFs open in Zeus's own reader, a card that flies out of the message and
 keeps your place. Searching a chat opens in a frosted card beside it, and
-YouTube and Instagram links show their picture.
+opt-in link previews show rich details when enabled.
 
 <p align="center">
   <img src="docs/readme/pdf.png" alt="A PDF open in Zeus's built-in reader, in the Catppuccin theme" width="49%">
@@ -74,8 +100,8 @@ YouTube and Instagram links show their picture.
 
 Your account up front, then Appearance, Chats, Notifications, Calls and
 voice, Storage and General, each group of options on its own card. Pick your
-microphone and camera (with a live preview), turn on push to talk, and choose
-the app icon.
+microphone and camera (with a live preview), turn on push to talk, configure
+per-kind auto-downloads, and choose the app icon.
 
 <p align="center">
   <img src="docs/readme/settings-appearance.png" alt="Zeus Settings, Appearance: a theme previewed on a chat, theme tiles, accents, mode and Glass" width="49%">
@@ -89,37 +115,17 @@ the app icon.
   <img src="docs/readme/settings-app-icon.png" alt="Zeus Settings: the app icon picker with fourteen bolt-Z icons, in the Light theme" width="49%">
 </p>
 
-## What Zeus is
-
-Zeus is ZapFast, tuned for everyday use. It already ships ZapFast's new voice
-and video calls, and adds its own touches on top:
-
-- **Better calls.** Pick your microphone once in Settings, and hold a key to
-  talk when the room is noisy.
-- **Your colours.** Nine themes, each in light and dark, with your own accent
-  on top. Frosted bars, with blur you can switch off.
-- **Clearer chats.** Photos and files show a preview and progress while they
-  send, times can stay on every message, and sent messages fly in from the
-  composer.
-- **Beside ZapFast, not over it.** Its own Windows installer, folders,
-  settings and linked devices, so both can run.
-
-Everything else comes from ZapFast: formatting, replies, edits, reactions,
-media, stickers, GIFs, polls, voice messages, several numbers in one window,
-locked chats, an app lock, and tray notifications, in ten languages.
-
 ## Install
 
-| Platform | How |
-|---|---|
-| **Windows** | Download `zeus-v<version>-x86_64-pc-windows-msvc-setup.exe` from [Releases](https://github.com/ItIsNotKeshav/zapfast/releases/latest). It installs for your user without administrator rights and updates itself from then on. It is not code-signed, so Windows SmartScreen warns once: choose **More info**, then **Run anyway**. |
-| **macOS** | Download `zeus-v<version>-macos-universal.dmg` (Apple Silicon and Intel), open it and drag Zeus to Applications. The app is not signed by Apple, so the first time, right-click Zeus in Applications and choose **Open**. |
-| **Linux** | Download the `.deb`, `.rpm`, AppImage or `.tar.gz` for x86_64 or aarch64. The AppImage and `.tar.gz` update themselves; `.deb` and `.rpm` update through a new download. |
-| **From source** | Install Rust, then run `cargo build --release --locked`. Linux needs ALSA, PipeWire, and clang headers, and every platform needs cmake. |
+This fork's CI builds **Windows x86_64** binaries only. Prebuilt macOS and
+Linux binaries are not shipped here (see upstream [Zeus](https://github.com/ItIsNotKeshav/Zeus)
+or [ZapFast](https://github.com/crmne/zapfast), or build from source).
 
-Only the Windows build is tested by the maintainer. The macOS and Linux builds
-are produced by GitHub Actions and are not yet tried on real machines, so
-please report what you find.
+| Target | How |
+|---|---|
+| **Windows x86_64 (Installer)** | Download `zeus-v<version>-x86_64-pc-windows-msvc-setup.exe` from [Releases](https://github.com/ctnkyaumt/Zeus/releases/latest). It installs for your user without administrator rights. Automatic updates are disabled, so update manually from Releases. It is not code-signed, so Windows SmartScreen warns once: choose **More info**, then **Run anyway**. |
+| **Windows x86_64 (Portable)** | Download `zeus-v<version>-x86_64-pc-windows-msvc.zip` from [Releases](https://github.com/ctnkyaumt/Zeus/releases/latest), extract it, and run `zeus.exe`. Verify checksums against `SHA256SUMS.txt`. |
+| **From source** | Install Rust (`1.98` or newer) and `cmake`, then run `cargo build --release --locked`. On Linux, ALSA, PipeWire, and `clang` headers are also required. |
 
 ## Link your phone
 
@@ -136,18 +142,18 @@ of ours.
 New to Zeus? The [user guide](USER-GUIDE.md) covers installing, linking your
 phone and everyday use.
 
-Zeus shares ZapFast's behaviour, so the
-[ZapFast guides](https://zapfast.rocks/) apply: how linking works, settings
-and stored files, shortcuts, and making your own theme. Their screenshots show
-ZapFast's name and colours.
+Zeus shares ZapFast's core behaviour, so the
+[ZapFast guides](https://zapfast.rocks/) also apply: how linking works,
+settings and stored files, shortcuts, and making your own theme. Their
+screenshots show ZapFast's name and colours.
 
 ## Credits
 
-Zeus exists because of [ZapFast](https://github.com/crmne/zapfast), created
-and maintained by **Carmine Paolino** ([@crmne](https://github.com/crmne)) and
-its [contributors](https://github.com/crmne/zapfast/graphs/contributors).
-The app, its design, and almost all of its code are their work. Please
-[star and support the original project](https://github.com/crmne/zapfast).
+This project stands on the work of two upstream projects:
+
+- **[ZapFast](https://github.com/crmne/zapfast)**, created and maintained by **Carmine Paolino** ([@crmne](https://github.com/crmne), [paolino.me](https://paolino.me)) and its [contributors](https://github.com/crmne/zapfast/graphs/contributors). The app, its design, and the vast majority of its code are their work — please [star and support ZapFast](https://github.com/crmne/zapfast).
+- **[Zeus](https://github.com/ItIsNotKeshav/Zeus)**, created and maintained by **Keshav** ([@ItIsNotKeshav](https://github.com/ItIsNotKeshav)).
+- **[This fork](https://github.com/ctnkyaumt/Zeus)**, maintained by **ctnkyaumt** ([@ctnkyaumt](https://github.com/ctnkyaumt)).
 
 Zeus also builds on:
 
@@ -163,5 +169,4 @@ accounts that use unofficial clients.
 
 ## License
 
-MIT. Copyright (c) 2026 Carmine Paolino, and Keshav for the changes in this
-fork. See [LICENSE](LICENSE).
+MIT. Copyright (c) 2026 Carmine Paolino, Keshav, and ctnkyaumt. See [LICENSE](LICENSE).

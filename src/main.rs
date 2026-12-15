@@ -11,6 +11,10 @@ use zeus::{app, backend, paths, settings, single_instance};
 
 use clap::Parser;
 
+// Its Windows-only part needs Win32; the event rewrite is tested everywhere.
+#[cfg(any(windows, test))]
+mod windows_input;
+
 /// A fast, native WhatsApp client.
 #[derive(Debug, Parser)]
 #[command(name = "zeus", version, about)]
@@ -858,6 +862,8 @@ impl eframe::App for Shell {
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        #[cfg(windows)]
+        windows_input::restore_at(input);
         #[cfg(target_os = "macos")]
         if let Some(pacer) = &mut self.pacer {
             pacer.hold();

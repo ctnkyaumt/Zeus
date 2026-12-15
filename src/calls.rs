@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow};
 use egui::ColorImage;
 
+use crate::call_video_loss::Urgency;
 use crate::model::CallDirection;
 use crate::video_rate::{Cadence, Change as RateChange, FrameClock, RateControl, RateShare};
 use whatsapp_rust::prelude::{Client, Jid};
@@ -614,6 +615,9 @@ pub enum VideoTick {
     RemoteFrom { sender: Jid, image: Arc<ColorImage> },
     /// The peer's picture could not be decoded: the peer is asked for a keyframe.
     Lost,
+    /// The peer's picture lost a reference and is held still until a keyframe: the peer is asked
+    /// for one at once, since nothing moves until it comes.
+    Frozen,
 }
 
 /// The most group members whose pictures are decoded at once. Each has a decoder of its own; a new
@@ -639,6 +643,10 @@ struct RemoteStream {
     /// Whether a keyframe has arrived, which is where a decoder can start.
     started: bool,
     waiting: FirstKeyframe,
+    /// Catches a picture that lost its reference, which openh264 decodes into smeared blocks.
+    loss: crate::call_video_loss::LossWatch,
+    /// Whether such a picture is being held, and when to ask for a keyframe again.
+    recovery: crate::call_video_loss::Recovery,
     orientation: u8,
 }
 
@@ -1595,6 +1603,8 @@ fn decode_remote(
                                     decoder,
                                     started: false,
                                     waiting: FirstKeyframe::default(),
+                                    loss: crate::call_video_loss::LossWatch::default(),
+                                    recovery: crate::call_video_loss::Recovery::default(),
                                     orientation: 0,
                                 },
                             );
@@ -1602,8 +1612,15 @@ fn decode_remote(
                         let Some(stream) = streams.get_mut(&key) else {
                             return std::ops::ControlFlow::Continue(());
                         };
+                        let idr = crate::call_diag::has_idr(&frame.data);
                         if !stream.started {
-                            if !frame.keyframe {
+                            if frame.keyframe && !idr {
+                                // Parameter sets on their own: the IDR after them needs them.
+                                let _ = stream.loss.intact(&frame.data);
+                                let _ = stream.decoder.decode(&frame.data);
+                                return std::ops::ControlFlow::Continue(());
+                            }
+                            if !idr {
                                 // The peer's video is flowing and none of it can be decoded: its
                                 // first keyframe went missing, or went out before this side could
                                 // read it. A peer sends another only when asked, so the screen
@@ -1617,6 +1634,33 @@ fn decode_remote(
                             }
                             stream.started = true;
                         }
+                        // A picture whose reference went missing decodes into blocks smeared over
+                        // the last good picture until the peer's next keyframe, seconds away. The
+                        // last good picture is held instead while a keyframe is asked for, and
+                        // every picture is still decoded, so the live one is current when the hold
+                        // ends. Only one to one: a group's members are not asked for keyframes.
+                        let intact = stream.loss.intact(&frame.data);
+                        if !intact {
+                            diag.counters.undecodable();
+                        }
+                        let show = if key.is_none() {
+                            let (show, ask) = stream.recovery.frame(idr, intact, Instant::now());
+                            match ask {
+                                Some(Urgency::Now) => {
+                                    log::debug!(
+                                        "[CALL] the peer's video lost a reference picture; holding it"
+                                    );
+                                    let _ = ticks.try_send(VideoTick::Frozen);
+                                }
+                                Some(Urgency::Again) => {
+                                    let _ = ticks.try_send(VideoTick::Lost);
+                                }
+                                None => {}
+                            }
+                            show
+                        } else {
+                            true
+                        };
                         // The peer's camera rotation, which the frames carry so a phone held
                         // upright arrives upright. It rides the same bits on a keyframe and on a
                         // delta frame, and a peer that turns its phone changes it mid-call, so it
@@ -1642,6 +1686,9 @@ fn decode_remote(
                                     log::info!(
                                         "[CALL] the peer's video decodes at {width}x{height}"
                                     );
+                                }
+                                if !show {
+                                    return std::ops::ControlFlow::Continue(());
                                 }
                                 // Keep H.264 reference state intact on every packet, but skip
                                 // converting stale 1:1 frames when newer access units wait.

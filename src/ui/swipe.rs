@@ -366,11 +366,14 @@ fn change(app: &App, action: SwipeAction, chat: &Chat) -> (Action, Vec<Action>, 
             vec![Action::MarkRead(id)],
             "marked as unread",
         ),
-        SwipeAction::TogglePin => (
-            Action::SetPinned(id.clone(), !chat.pinned),
-            vec![Action::SetPinned(id, chat.pinned)],
-            if chat.pinned { "unpinned" } else { "pinned" },
-        ),
+        SwipeAction::TogglePin => {
+            let pinned = app.is_chat_pinned(chat);
+            (
+                Action::SetPinned(id.clone(), !pinned),
+                vec![Action::SetPinned(id, pinned)],
+                if pinned { "unpinned" } else { "pinned" },
+            )
+        }
         SwipeAction::ToggleArchive => {
             let mut undo = vec![Action::SetArchived(id.clone(), chat.archived)];
             // Archiving the open chat closes it; undoing opens it again.
@@ -411,7 +414,7 @@ fn change(app: &App, action: SwipeAction, chat: &Chat) -> (Action, Vec<Action>, 
 }
 
 /// The picture of what the action will do to `chat`.
-pub fn icon(action: SwipeAction, chat: &Chat) -> Icon {
+pub fn icon(app: &App, action: SwipeAction, chat: &Chat) -> Icon {
     match action {
         SwipeAction::None | SwipeAction::OpenChat => Icon::MessageCircle,
         SwipeAction::Reply => Icon::Reply,
@@ -420,7 +423,7 @@ pub fn icon(action: SwipeAction, chat: &Chat) -> Icon {
         SwipeAction::PreviousChat => Icon::ArrowUp,
         SwipeAction::ToggleRead if chat.looks_unread() => Icon::CheckCheck,
         SwipeAction::ToggleRead => Icon::MessageCircle,
-        SwipeAction::TogglePin if chat.pinned => Icon::PinOff,
+        SwipeAction::TogglePin if app.is_chat_pinned(chat) => Icon::PinOff,
         SwipeAction::TogglePin => Icon::Pin,
         SwipeAction::ToggleArchive => Icon::Archive,
         SwipeAction::ToggleMute if chat.muted(crate::util::now()) => Icon::Bell,

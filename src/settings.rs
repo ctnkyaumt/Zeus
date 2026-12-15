@@ -867,8 +867,6 @@ pub struct Settings {
     pub tint_wallpaper: bool,
     /// How much the interface moves.
     pub motion_preference: crate::motion::MotionPreference,
-    /// The look the Custom style last used, to return to from Themes.
-    pub last_look: ChatTheme,
     /// The ready-made theme last used, to return to from Custom.
     pub last_theme: ChatTheme,
     /// Frosted glass under the header and composer, and the desktop through
@@ -907,10 +905,6 @@ pub struct Settings {
     /// egui zoom factor.
     pub zoom: f32,
     pub sidebar_width: f32,
-    /// Width of the search pane beside the open chat.
-    pub search_pane_width: f32,
-    /// Width of the info panel beside the open chat.
-    pub info_pane_width: f32,
     /// Whether Enter sends. Off, Enter adds a line and Ctrl+Enter (Cmd+Enter
     /// on macOS) sends.
     pub enter_sends: bool,
@@ -1112,7 +1106,6 @@ impl Default for Settings {
             custom_accent: None,
             tint_wallpaper: false,
             motion_preference: crate::motion::MotionPreference::Auto,
-            last_look: ChatTheme::WhatsApp,
             last_theme: ChatTheme::Catppuccin,
             blur: true,
             glass: crate::backdrop::GLASS_DEFAULT,
@@ -1125,8 +1118,6 @@ impl Default for Settings {
             system_theme_cache: None,
             zoom: 1.0,
             sidebar_width: 300.0,
-            search_pane_width: 380.0,
-            info_pane_width: 380.0,
             enter_sends: true,
             motion: MotionSpeed::Default,
             send_read_receipts: true,
@@ -1320,9 +1311,7 @@ impl Settings {
         self.chat_theme = choice;
         self.custom_theme = None;
         self.custom_theme_cache = None;
-        if choice.is_look() {
-            self.last_look = choice;
-        } else {
+        if !choice.is_look() {
             self.last_theme = choice;
         }
     }
@@ -1720,6 +1709,17 @@ impl AutoDownload {
     }
 }
 
+/// Maximum number of chats Zeus keeps pinned on standard accounts without
+/// overflowing WhatsApp's server pin limit.
+pub const LOCAL_PINNED_CHATS: usize = 6;
+
+/// A chat pinned locally in Zeus once WhatsApp's server pin cap is reached.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalPin {
+    pub id: String,
+    pub pinned_at: i64,
+}
+
 /// Preferences that belong to one WhatsApp account.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -1753,6 +1753,15 @@ pub struct AccountSettings {
     /// list's chip strip, as [`crate::model::ListFilter::key`] writes them
     /// (`"unread"`, `"label:<id>"`, etc.). `"all"` is never hidden.
     pub hidden_categories: Vec<String>,
+    /// Chats pinned locally in Zeus beyond WhatsApp's server cap, kept out of
+    /// app-state sync so they do not overwrite pins on the phone.
+    #[serde(default)]
+    pub local_pinned_chats: Vec<LocalPin>,
+    /// Custom chat order per category (`"unread"`, `"private"`, `"favorites"`,
+    /// `"groups"`, `"channels"`, `"label:<id>"`), stored as chat IDs in
+    /// display order. `"all"` is never custom-ordered.
+    #[serde(default)]
+    pub category_orders: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 impl Default for AccountSettings {
@@ -1771,6 +1780,8 @@ impl Default for AccountSettings {
             call_filter: None,
             chat_wallpapers: Default::default(),
             hidden_categories: Vec::new(),
+            local_pinned_chats: Vec::new(),
+            category_orders: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -1791,6 +1802,8 @@ impl AccountSettings {
             call_filter: None,
             chat_wallpapers: Default::default(),
             hidden_categories: Vec::new(),
+            local_pinned_chats: Vec::new(),
+            category_orders: std::collections::BTreeMap::new(),
         }
     }
 
@@ -2686,6 +2699,52 @@ mod tests {
         let json = serde_json::to_string(&saved).expect("serializes");
         let loaded: AccountSettings = serde_json::from_str(&json).expect("deserializes");
         assert_eq!(loaded.hidden_categories, ["groups", "label:work"]);
+    }
+
+    #[test]
+    fn local_pinned_chats_default_empty_and_round_trip_through_json() {
+        let legacy: AccountSettings = serde_json::from_str(r#"{"send_typing":true}"#).unwrap();
+        assert!(legacy.local_pinned_chats.is_empty());
+
+        let saved = AccountSettings {
+            local_pinned_chats: vec![
+                LocalPin {
+                    id: "4@s.whatsapp.net".into(),
+                    pinned_at: 1_700_000_000_000,
+                },
+                LocalPin {
+                    id: "5@g.us".into(),
+                    pinned_at: 1_700_000_001_000,
+                },
+            ],
+            ..AccountSettings::default()
+        };
+        let json = serde_json::to_string(&saved).expect("serializes");
+        let loaded: AccountSettings = serde_json::from_str(&json).expect("deserializes");
+        assert_eq!(loaded.local_pinned_chats, saved.local_pinned_chats);
+    }
+
+    #[test]
+    fn category_orders_default_empty_and_round_trip_through_json() {
+        let legacy: AccountSettings = serde_json::from_str(r#"{"send_typing":true}"#).unwrap();
+        assert!(legacy.category_orders.is_empty());
+
+        let mut category_orders = std::collections::BTreeMap::new();
+        category_orders.insert(
+            "groups".to_owned(),
+            vec!["2@g.us".to_owned(), "1@g.us".to_owned()],
+        );
+        category_orders.insert(
+            "label:work".to_owned(),
+            vec!["3@s.whatsapp.net".to_owned()],
+        );
+        let saved = AccountSettings {
+            category_orders,
+            ..AccountSettings::default()
+        };
+        let json = serde_json::to_string(&saved).expect("serializes");
+        let loaded: AccountSettings = serde_json::from_str(&json).expect("deserializes");
+        assert_eq!(loaded.category_orders, saved.category_orders);
     }
 
     #[test]

@@ -21,6 +21,14 @@ use crate::settings::AccountSettings;
 /// waiting out the worker's day-long cache.
 pub(crate) const AVATAR_REVALIDATE: Duration = Duration::from_secs(15 * 60);
 
+/// In-progress drag-reordering state for the active chat category.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CategorySortState {
+    pub key: String,
+    pub label: String,
+    pub order: Vec<ChatId>,
+}
+
 /// One WhatsApp account's runtime state.
 pub struct Account {
     pub id: AccountId,
@@ -169,6 +177,8 @@ pub struct Account {
     pub calls_search: String,
     /// What the new-call list's search field holds.
     pub new_call_search: String,
+    /// Active category reordering session for this account, if any.
+    pub category_sort: Option<CategorySortState>,
 }
 
 impl Account {
@@ -294,6 +304,7 @@ impl Account {
             new_call: false,
             calls_search: String::new(),
             new_call_search: String::new(),
+            category_sort: None,
         }
     }
 

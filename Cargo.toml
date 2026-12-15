@@ -1,12 +1,12 @@
 [package]
 name = "zeus"
-version = "1.2.0"
+version = "1.2.2"
 edition = "2024"
 rust-version = "1.98"
 license = "MIT"
 description = "A native WhatsApp client built with Rust and egui"
-homepage = "https://github.com/ItIsNotKeshav/zapfast"
-repository = "https://github.com/ItIsNotKeshav/zapfast"
+homepage = "https://github.com/ctnkyaumt/Zeus"
+repository = "https://github.com/ctnkyaumt/Zeus"
 keywords = ["whatsapp", "chat", "egui", "messaging"]
 categories = ["gui"]
 
@@ -98,7 +98,7 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 # to crates.io once released. `voip` is the call stack: signaling, the sans-IO
 # media engine with MLOW and libopus codecs, and the native UDP relay
 # transport.
-whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "8d17998a49e08ffbc3d7ff24ba0df88819928572", default-features = false, features = ["sqlite-storage", "tokio-transport", "tokio-runtime", "ureq-client", "tokio-native", "voip", "ring"] }
+whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "3f8915e8f932abdb2c62f95f154acade06436e85", default-features = false, features = ["sqlite-storage", "tokio-transport", "tokio-runtime", "ureq-client", "tokio-native", "voip", "ring"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "fs", "net", "io-util"] }
 # Queue between the call's audio streams and the engine.
 async-channel = "2.5"
@@ -345,10 +345,10 @@ block2 = "0.6"
 
 [target.'cfg(windows)'.dependencies]
 windows-native-keyring-store = { version = "1.1", default-features = false }
-# Locale calls, the benchmark's readings of its window's process (memory,
-# CPU time, the GPU Engine counters) and of the computer, and the working set
+# Locale and keyboard layout calls, the benchmark's readings of its window's process
+# (memory, CPU time, the GPU Engine counters) and of the computer, and the working set
 # for the opt-in memory probe.
-windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Gdi", "Win32_System_Performance", "Win32_System_Power", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading"] }
+windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Gdi", "Win32_System_Performance", "Win32_System_Power", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse"] }
 # Accesses the native window handle for the Messages theme's Mica backdrop.
 raw-window-handle = "0.6"
 # The camera for video calls, through Media Foundation.

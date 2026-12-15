@@ -495,6 +495,57 @@ pub fn badge(ui: &Ui, palette: &Palette, at: egui::Pos2, count: u32, muted: bool
     width
 }
 
+/// A badge's count, capped at "99+".
+fn badge_label(count: u32) -> String {
+    if count > 99 {
+        "99+".to_owned()
+    } else {
+        count.to_string()
+    }
+}
+
+/// Height of [`icon_badge`], without its ring.
+pub const ICON_BADGE_HEIGHT: f32 = 14.0;
+/// The ring around [`icon_badge`], in the colour behind it.
+pub const ICON_BADGE_RING: f32 = 1.5;
+
+/// A count on an icon's top-right corner, as a rail destination carries:
+/// smaller than a chat row's badge, so most of the icon shows, and ringed in
+/// `ring`, the colour behind it (no ring where that colour cannot be painted
+/// twice). A wide count ("99+") moves left rather than past `max_right`.
+/// Returns the badge's rectangle, room for the ring included.
+pub fn icon_badge(
+    ui: &Ui,
+    palette: &Palette,
+    icon: Rect,
+    count: u32,
+    ring: Option<Color32>,
+    max_right: f32,
+) -> Rect {
+    let galley =
+        ui.painter()
+            .layout_no_wrap(badge_label(count), theme::semibold(9.0), palette.on_accent);
+    let size = vec2(
+        (galley.size().x + 8.0).max(ICON_BADGE_HEIGHT),
+        ICON_BADGE_HEIGHT,
+    );
+    let mut center = pos2(icon.right(), icon.top() - 1.0);
+    center.x = center.x.min(max_right - ICON_BADGE_RING - size.x / 2.0);
+    let rect = Rect::from_center_size(center, size);
+    let outer = rect.expand(ICON_BADGE_RING);
+    let painter = ui.painter();
+    if let Some(ring) = ring {
+        painter.rect_filled(outer, outer.height() / 2.0, ring);
+    }
+    painter.rect_filled(rect, rect.height() / 2.0, palette.accent_fill);
+    painter.galley(
+        ink_centered(&galley, rect.center()),
+        galley,
+        palette.on_accent,
+    );
+    outer
+}
+
 /// Where to draw `galley` so its glyphs, not its line box, are centred
 /// vertically on `center`. A line box keeps room for the font's ascent and
 /// descent, so centring it leaves a glyph that sits low, like "@", or a
@@ -1974,22 +2025,32 @@ fn switch_knob(palette: &Palette) -> Color32 {
 /// Least contrast a white knob needs against the accent track to stay.
 const SWITCH_KNOB_CONTRAST: f32 = 2.0;
 
-/// Zeus's builder, linked from the credit line.
+/// This fork's repository, linked from the About view.
+pub const FORK_URL: &str = "https://github.com/ctnkyaumt/Zeus";
+/// This fork's maintainer, linked from the credit line.
+pub const MAINTAINER_URL: &str = "https://github.com/ctnkyaumt";
+/// Upstream Zeus repository, which this fork is based on.
+pub const UPSTREAM_ZEUS_URL: &str = "https://github.com/ItIsNotKeshav/Zeus";
+/// Upstream Zeus's builder, linked from the credit line.
 pub const BUILDER_URL: &str = "https://github.com/ItIsNotKeshav";
-/// ZapFast, which Zeus is forked from.
+/// ZapFast, which Zeus is originally forked from.
 pub const ZAPFAST_URL: &str = "https://github.com/crmne/zapfast";
 /// ZapFast's author's website.
 pub const AUTHOR_URL: &str = "https://paolino.me";
 
-/// "Made by Keshav", then "Forked from ZapFast by Carmine
-/// Paolino", each name a link. Returns the address of a clicked link.
+/// "Maintained by ctnkyaumt", "Forked from Zeus by Keshav", then
+/// "Originally from ZapFast by Carmine Paolino", each project and author a
+/// link. Returns the address of a clicked link.
 pub fn credit(ui: &mut Ui, palette: &Palette, locale: crate::i18n::Locale) -> Option<&'static str> {
     let mut clicked = None;
-    // Translators: {name} is replaced by the author's name, shown as a link.
-    let built = crate::i18n::gettext(locale, "Made by {name}");
-    // Translators: {app} and {name} are replaced by ZapFast and its author's
+    // Translators: {name} is replaced by the fork maintainer's name, shown as a link.
+    let maintained = crate::i18n::gettext(locale, "Maintained by {name}");
+    // Translators: {app} and {name} are replaced by Zeus and its builder's
     // name, each shown as a link.
     let forked = crate::i18n::gettext(locale, "Forked from {app} by {name}");
+    // Translators: {app} and {name} are replaced by ZapFast and its author's
+    // name, each shown as a link.
+    let original = crate::i18n::gettext(locale, "Originally from {app} by {name}");
     let mut sentence = |ui: &mut Ui, text: &str, links: &[(&str, &str, &'static str)]| {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
@@ -2028,10 +2089,18 @@ pub fn credit(ui: &mut Ui, palette: &Palette, locale: crate::i18n::Locale) -> Op
             }
         });
     };
-    sentence(ui, &built, &[("{name}", "Keshav", BUILDER_URL)]);
+    sentence(ui, &maintained, &[("{name}", "ctnkyaumt", MAINTAINER_URL)]);
     sentence(
         ui,
         &forked,
+        &[
+            ("{app}", "Zeus", UPSTREAM_ZEUS_URL),
+            ("{name}", "Keshav", BUILDER_URL),
+        ],
+    );
+    sentence(
+        ui,
+        &original,
         &[
             ("{app}", "ZapFast", ZAPFAST_URL),
             ("{name}", "Carmine Paolino", AUTHOR_URL),
@@ -2288,11 +2357,10 @@ fn vertical_fade(ui: &Ui, rect: Rect, top: Color32, bottom: Color32) {
     ui.painter().add(egui::Shape::mesh(mesh));
 }
 
-/// A horizontal row of chips that scrolls when it overflows. The scroll bar
-/// is the app's floating one: hidden at rest, it shows over the bottom of the
-/// chips only while the pointer is on the row, and takes no room of its own.
-/// A plain mouse wheel scrolls the row too, since most mice have no sideways
-/// wheel.
+/// A horizontal row of chips that scrolls when it overflows. Its scroll bar
+/// stays hidden (`ScrollBarVisibility::AlwaysHidden`) so the fade at the cut
+/// edge says the row scrolls on without drawing a bar. A plain mouse wheel
+/// scrolls the row too, since most mice have no sideways wheel.
 pub fn chip_scroll_row<R>(
     ui: &mut Ui,
     id_salt: &str,
@@ -4342,6 +4410,97 @@ mod tests {
                 .iter()
                 .all(|vertex| vertex.pos != rect.right_top())
         );
+    }
+
+    #[test]
+    fn credit_renders_fork_attribution_lines_and_links() {
+        assert_eq!(FORK_URL, "https://github.com/ctnkyaumt/Zeus");
+        assert_eq!(MAINTAINER_URL, "https://github.com/ctnkyaumt");
+        assert_eq!(UPSTREAM_ZEUS_URL, "https://github.com/ItIsNotKeshav/Zeus");
+        assert_eq!(BUILDER_URL, "https://github.com/ItIsNotKeshav");
+        assert_eq!(ZAPFAST_URL, "https://github.com/crmne/zapfast");
+        assert_eq!(AUTHOR_URL, "https://paolino.me");
+
+        fn collect_texts(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
+            match shape {
+                egui::Shape::Vec(shapes) => {
+                    shapes.iter().for_each(|shape| collect_texts(shape, out));
+                }
+                egui::Shape::Text(text) => {
+                    out.push((
+                        text.galley.text().to_owned(),
+                        Rect::from_min_size(text.pos, text.galley.size()),
+                    ));
+                }
+                _ => {}
+            }
+        }
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let palette = Palette::dark();
+        let draw = |events: Vec<egui::Event>| -> (Option<&'static str>, Vec<(String, Rect)>) {
+            let mut clicked = None;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(480.0, 200.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    clicked = credit(ui, &palette, crate::i18n::Locale::English);
+                },
+            );
+            output.textures_delta.clear();
+            let mut texts = Vec::new();
+            for clipped in &output.shapes {
+                collect_texts(&clipped.shape, &mut texts);
+            }
+            (clicked, texts)
+        };
+
+        let _ = draw(Vec::new());
+        let (clicked, texts) = draw(Vec::new());
+        assert_eq!(clicked, None);
+        let rendered: Vec<&str> = texts.iter().map(|(text, _)| text.as_str()).collect();
+        assert_eq!(
+            rendered,
+            [
+                "Maintained by ",
+                "ctnkyaumt",
+                "Forked from ",
+                "Zeus",
+                " by ",
+                "Keshav",
+                "Originally from ",
+                "ZapFast",
+                " by ",
+                "Carmine Paolino",
+            ]
+        );
+
+        let maintainer_pos = texts
+            .iter()
+            .find(|(text, _)| text == "ctnkyaumt")
+            .unwrap()
+            .1
+            .center();
+        let _ = draw(vec![
+            egui::Event::PointerMoved(maintainer_pos),
+            egui::Event::PointerButton {
+                pos: maintainer_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        let (clicked, _) = draw(vec![egui::Event::PointerButton {
+            pos: maintainer_pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert_eq!(clicked, Some(MAINTAINER_URL));
     }
 }
 

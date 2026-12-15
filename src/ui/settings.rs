@@ -10,7 +10,7 @@ use super::controls;
 use crate::app::App;
 use crate::chat_themes::Accent;
 use crate::i18n::Locale;
-use crate::model::{Action, Dialog, Page};
+use crate::model::{Action, ChatFilter, Dialog, ListFilter, Page};
 use crate::privacy::{PrivacyChoice, PrivacyKind};
 use crate::settings::{Settings, WallpaperColor};
 use crate::theme::{self, Icon, Palette};
@@ -1060,6 +1060,7 @@ fn sections(app: &App) -> Vec<Section> {
         &mut settings.auto_downloads.stickers
     });
     chats.absorb(auto_downloads);
+    chats.absorb(categories_section(app));
 
     let mut notifications = Section::new(translated(locale, "Notifications"));
     // Alerts.
@@ -1501,6 +1502,123 @@ fn swipe_section(locale: Locale) -> Section {
         });
     }
     swipes
+}
+
+/// Built-in and custom chat-list category visibility toggles plus the manager
+/// button, absorbed at the foot of Settings > Chats.
+fn categories_section(app: &App) -> Section {
+    const TOGGLEABLE_FILTERS: [ChatFilter; 5] = [
+        ChatFilter::Unread,
+        ChatFilter::Private,
+        ChatFilter::Favorites,
+        ChatFilter::Groups,
+        ChatFilter::Channels,
+    ];
+    let locale = app.locale;
+    let mut categories = Section::new(translated(locale, "Categories"));
+    for filter in TOGGLEABLE_FILTERS {
+        let title = Text {
+            shown: filter.label(locale),
+            source: filter.label(Locale::English),
+        };
+        categories.row(title, "", move |ui, app| {
+            let Some(key) = filter.key() else {
+                return;
+            };
+            let label = filter.label(app.locale);
+            let visible = !app.is_filter_hidden(filter);
+            category_switch(ui, app, key, label.as_ref(), visible);
+        });
+    }
+    for label in &app.labels {
+        let id = label.id.clone();
+        let name = label.name.clone();
+        let color_hex = label.color_hex.clone();
+        categories.block(vec![Text::from(name.clone())], move |ui, app| {
+            custom_category_row(ui, app, &id, &name, &color_hex);
+        });
+    }
+    categories.row(
+        translated(locale, "Manage categories"),
+        "",
+        move |ui, app| {
+            if theme::pill_button(
+                ui,
+                &app.palette,
+                &crate::i18n::gettext(app.locale, "Manage"),
+                false,
+            )
+            .clicked()
+            {
+                app.actions.push(Action::ShowDialog(Dialog::Labels));
+            }
+        },
+    );
+    categories
+}
+
+fn category_toggle_id(key: &str) -> egui::Id {
+    egui::Id::new(("settings-category-toggle", key))
+}
+
+fn category_switch(ui: &mut egui::Ui, app: &mut App, key: &str, label: &str, visible: bool) {
+    let palette = app.palette;
+    let mut on = visible;
+    let response = ui
+        .push_id(("settings-category", key), |ui| {
+            let response = widgets::switch(ui, &palette, &mut on);
+            theme::reveal_focus(&response);
+            response.widget_info(|| {
+                egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), on, label)
+            });
+            response
+        })
+        .inner;
+    ui.ctx()
+        .data_mut(|data| data.insert_temp(category_toggle_id(key), response.rect));
+    if response.changed() {
+        app.actions
+            .push(Action::ToggleCategoryVisibility(key.to_owned()));
+    }
+}
+
+fn custom_category_row(ui: &mut egui::Ui, app: &mut App, id: &str, name: &str, color_hex: &str) {
+    let Some(key) = ListFilter::key(ChatFilter::All, Some(id)) else {
+        return;
+    };
+    let palette = app.palette;
+    let dot = super::labels::color_of(&palette, color_hex);
+    let visible = !app.is_label_hidden(id);
+    let dot_width = 10.0;
+    let spare = controls::WIDTH + 52.0 + dot_width + ui.spacing().item_spacing.x;
+    let text_width = (ui.available_width() - spare).max(120.0);
+    let line = widgets::line(
+        ui,
+        name,
+        theme::medium(theme::TEXT_BODY),
+        palette.text,
+        text_width,
+        1,
+    );
+    let row_height = line.size().y.max(22.0);
+    ui.allocate_ui_with_layout(
+        vec2(ui.available_width(), row_height),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(dot_width), Sense::hover());
+            if ui.is_rect_visible(dot_rect) {
+                ui.painter().circle_filled(dot_rect.center(), 4.5, dot);
+            }
+            let (text_rect, _) = ui.allocate_exact_size(line.size(), Sense::hover());
+            if ui.is_rect_visible(text_rect) {
+                line.paint(ui, text_rect.min, palette.text);
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                category_switch(ui, app, &key, name, visible);
+            });
+        },
+    );
+    ui.add_space(8.0);
 }
 
 /// Settings' Shortcut to send message: Enter, or Command/Ctrl+Enter with
@@ -3094,7 +3212,7 @@ fn profile_field(
     response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter))
 }
 
-/// The version, links to more about ZapFast, and who made it.
+/// The version, links to more about Zeus, and who made it.
 fn about(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     ui.horizontal(|ui| {
@@ -3112,7 +3230,7 @@ fn about(app: &mut App, ui: &mut egui::Ui) {
                 ui,
                 crate::i18n::gettext(
                     app.locale,
-                    "A native WhatsApp client built with Rust, egui, and whatsapp-rust.",
+                    "A Windows-focused native WhatsApp client built with Rust, egui, and whatsapp-rust, forked from Zeus and ZapFast, with automatic updates disabled and privacy-first defaults.",
                 ),
                 theme::regular(theme::TEXT_CONTROL),
                 palette.secondary,
@@ -3166,7 +3284,7 @@ fn about(app: &mut App, ui: &mut egui::Ui) {
                 .push(Action::OpenUrl(env!("CARGO_PKG_REPOSITORY").to_owned()));
         }
     });
-    if app.update.is_none() {
+    if crate::brand::UPDATES && app.update.is_none() {
         let status = match &app.update_check {
             crate::updates::Check::UpToDate => Some((
                 crate::i18n::gettext(app.locale, "Zeus is up to date.").to_string(),
@@ -3466,5 +3584,219 @@ mod tests {
         let mut account = Section::new(translated(Locale::English, "Account"));
         account.block(Vec::new(), |_, _| {});
         assert!(account.visible(&Filter::new("unlink")).1.is_empty());
+    }
+
+    #[test]
+    fn about_section_renders_fork_version_and_attribution_without_updates() {
+        fn collect_texts(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Vec(shapes) => {
+                    shapes.iter().for_each(|shape| collect_texts(shape, out));
+                }
+                egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+                _ => {}
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, _events) = crate::app::App::headless(
+            crate::paths::AppDirs::under(directory.path()),
+            Settings::default(),
+        );
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(600.0, 500.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    about(&mut app, ui);
+                },
+            );
+            output.textures_delta.clear();
+            texts.clear();
+            for clipped in &output.shapes {
+                collect_texts(&clipped.shape, &mut texts);
+            }
+        }
+        let joined = texts.join("\n");
+        for expected in [
+            "Zeus 1.2.2",
+            "Windows-focused native WhatsApp client",
+            "Source code",
+            "ctnkyaumt",
+            "Keshav",
+            "ZapFast",
+            "Carmine Paolino",
+        ] {
+            assert!(joined.contains(expected), "missing {expected:?} in:\n{joined}");
+        }
+        assert!(!joined.contains("Check for updates"));
+    }
+
+    fn collect_text_rects(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
+        match shape {
+            egui::Shape::Text(text) => out.push((
+                text.galley.text().to_owned(),
+                text.galley.rect.translate(text.pos.to_vec2()),
+            )),
+            egui::Shape::Vec(shapes) => {
+                for child in shapes {
+                    collect_text_rects(child, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn find_text_rect(shapes: &[egui::epaint::ClippedShape], label: &str) -> Option<Rect> {
+        let mut found = Vec::new();
+        for clipped in shapes {
+            collect_text_rects(&clipped.shape, &mut found);
+        }
+        found
+            .into_iter()
+            .find(|(text, _)| text == label)
+            .map(|(_, rect)| rect)
+    }
+
+    fn click_at(
+        pos: egui::Pos2,
+        run: &mut dyn FnMut(Vec<egui::Event>) -> Vec<egui::epaint::ClippedShape>,
+    ) {
+        let button = egui::PointerButton::Primary;
+        run(vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        run(vec![egui::Event::PointerButton {
+            pos,
+            button,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+    }
+
+    #[test]
+    fn chats_settings_shows_categories_subsection_with_builtin_and_custom_toggles() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, _events) = crate::app::App::headless(
+            crate::paths::AppDirs::under(directory.path()),
+            Settings::default(),
+        );
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        app.attach(&ctx);
+        app.labels = vec![crate::model::Label {
+            id: "work".into(),
+            name: "Work".into(),
+            color_hex: "#3b82f6".into(),
+            created_at: 1,
+        }];
+        let chats_index = sections(&app)
+            .iter()
+            .position(|section| section.title.source == "Chats")
+            .expect("Chats settings section exists");
+        app.page = Page::Settings;
+        app.settings_section = chats_index;
+        ctx.data_mut(|data| data.insert_temp(super::super::side_columns_id(), true));
+
+        let mut run = |app: &mut App, events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(900.0, 1400.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| show(app, ui),
+            );
+            output.textures_delta.clear();
+            output.shapes
+        };
+
+        let mut shapes = Vec::new();
+        for _ in 0..2 {
+            shapes = run(&mut app, Vec::new());
+        }
+        for expected in [
+            "Categories",
+            "Unread",
+            "Private",
+            "Favorites",
+            "Groups",
+            "Channels",
+            "Work",
+            "Manage categories",
+            "Manage",
+        ] {
+            assert!(
+                find_text_rect(&shapes, expected).is_some(),
+                "missing {expected:?} in Settings > Chats"
+            );
+        }
+
+        let chats_section = sections(&app).swap_remove(chats_index);
+        let (_, matched) = chats_section.visible(&Filter::new("categories"));
+        assert!(
+            matched.iter().any(|(row, _)| row.title.source == "Unread"),
+            "searching \"categories\" matches built-in category toggles"
+        );
+        assert!(
+            matched
+                .iter()
+                .any(|(row, _)| row.title.source == "Manage categories"),
+            "searching \"categories\" matches Manage categories row"
+        );
+
+        let unread_toggle = ctx
+            .data(|data| data.get_temp::<Rect>(category_toggle_id("unread")))
+            .expect("Unread toggle rect recorded");
+        app.actions.clear();
+        click_at(unread_toggle.center(), &mut |e| run(&mut app, e));
+        assert!(
+            app.actions
+                .contains(&Action::ToggleCategoryVisibility("unread".into()))
+        );
+        app.apply_actions(&ctx);
+        assert!(app.is_filter_hidden(ChatFilter::Unread));
+        assert!(
+            app.account()
+                .settings
+                .hidden_categories
+                .contains(&"unread".to_owned())
+        );
+
+        shapes = run(&mut app, Vec::new());
+        let work_toggle = ctx
+            .data(|data| data.get_temp::<Rect>(category_toggle_id("label:work")))
+            .expect("Work toggle rect recorded");
+        app.actions.clear();
+        click_at(work_toggle.center(), &mut |e| run(&mut app, e));
+        assert!(
+            app.actions
+                .contains(&Action::ToggleCategoryVisibility("label:work".into()))
+        );
+        app.apply_actions(&ctx);
+        assert!(app.is_label_hidden("work"));
+        assert!(
+            app.account()
+                .settings
+                .hidden_categories
+                .contains(&"label:work".to_owned())
+        );
+
+        shapes = run(&mut app, Vec::new());
+        let manage_rect = find_text_rect(&shapes, "Manage").expect("Manage button rendered");
+        app.actions.clear();
+        click_at(manage_rect.center(), &mut |e| run(&mut app, e));
+        assert!(app.actions.contains(&Action::ShowDialog(Dialog::Labels)));
     }
 }

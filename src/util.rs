@@ -878,10 +878,14 @@ fn country_code_len(digits: &str) -> usize {
 /// Formats Brazil's `+55` numbers as `(DDD) XXXX-XXXX` or `(DDD) XXXXX-XXXX`.
 ///
 /// WhatsApp stores direct-chat ids in international form, while Brazilian
-/// numbers use a two-digit area code and either eight-digit fixed lines or
-/// nine-digit mobile numbers.
+/// numbers use a two-digit area code (11 to 99, no zero in it) and either
+/// eight-digit fixed lines or older eight-digit mobiles, or nine-digit mobile
+/// numbers. Numbers with a zero in the area code are not Brazilian and keep
+/// the generic grouping instead.
 fn brazilian_phone(digits: &str) -> Option<String> {
-    let national = digits.strip_prefix("55")?;
+    let national = digits
+        .strip_prefix("55")
+        .filter(|n| n.bytes().take(2).all(|d| d != b'0'))?;
     let subscriber_len = match national.len() {
         10 | 11 => national.len() - 2,
         _ => return None,
@@ -1357,6 +1361,11 @@ mod tests {
         assert_eq!(phone("551140028922"), "+55 (11) 4002-8922");
         assert_eq!(phone("551149508333"), "+55 (11) 4950-8333");
         assert_eq!(phone("+55 (11) 99999-9999"), "+55 (11) 99999-9999");
+        assert_eq!(phone("551199999999"), "+55 (11) 9999-9999");
+        assert_eq!(phone("554198765432"), "+55 (41) 9876-5432");
+        // No Brazilian area code has a zero in it.
+        assert_eq!(phone("550198765432"), "+55 019 876 5432");
+        assert_eq!(phone("551098765432"), "+55 109 876 5432");
         assert_eq!(phone(""), "");
     }
 

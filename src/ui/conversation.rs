@@ -869,7 +869,8 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat, pane: Pane) -> Rect {
                             .set(more_glass, glass_button(&palette, more.rect));
                     }
                     let info_label = crate::i18n::gettext(app.locale, "Info");
-                    let pin_label = if chat.pinned {
+                    let pinned = app.is_chat_pinned(chat);
+                    let pin_label = if pinned {
                         crate::i18n::gettext(app.locale, "Unpin")
                     } else {
                         crate::i18n::gettext(app.locale, "Pin to top")
@@ -951,11 +952,10 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat, pane: Pane) -> Rect {
                             if widgets::menu_item(
                                 ui,
                                 &palette,
-                                Some(if chat.pinned { Icon::PinOff } else { Icon::Pin }),
+                                Some(if pinned { Icon::PinOff } else { Icon::Pin }),
                                 pin_label.as_ref(),
                             ) {
-                                app.actions
-                                    .push(Action::SetPinned(chat.id.clone(), !chat.pinned));
+                                app.actions.push(Action::SetPinned(chat.id.clone(), !pinned));
                             }
                             if widgets::menu_item(
                                 ui,
@@ -2033,7 +2033,12 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat) {
                         .size()
                         .y
                 })
-                .or_else(|| ui.ctx().read_response(id).map(|previous| previous.rect.height()))
+                // The text's own height last frame: the editor's box adds its margin.
+                .or_else(|| {
+                    ui.ctx()
+                        .data(|data| data.get_temp::<Rect>(composer_text_id()))
+                        .map(|painted| painted.height())
+                })
                 .unwrap_or(line_height)
                 .clamp(min_text_height, min_text_height * 6.0);
             // The field eases to its new height as lines wrap or go, as the
@@ -2178,14 +2183,26 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat) {
                         ui.set_width((field_width - 16.0).max(0.0));
                         ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
-                        ui.add_space(top);
+                        // The scroll area clips the text. One as tall as the
+                        // lines cut off the Arabic fallback, which is enlarged
+                        // to read as large as Latin text and draws beyond its
+                        // line, so it reaches into the padding around the text
+                        // and the editor's margin keeps the lines in place.
+                        let margin = Margin {
+                            left: 0,
+                            right: 0,
+                            top: whole_points(top),
+                            bottom: whole_points(bottom),
+                        };
+                        let overhang = f32::from(margin.top) + f32::from(margin.bottom);
+                        ui.add_space(top - f32::from(margin.top));
                         // Grow from one to six lines, then scroll. The height
                         // is this frame's draft, measured above, rather than
                         // the scroll area's memory of the last frame.
                         egui::ScrollArea::vertical()
                             .id_salt("composer-scroll")
-                            .max_height(shown_height)
-                            .min_scrolled_height(shown_height)
+                            .max_height(shown_height + overhang)
+                            .min_scrolled_height(shown_height + overhang)
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 // Keep emoji in the buffer so character offsets match, then
@@ -2217,8 +2234,7 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat) {
                                     range_before.filter(|range| !range.is_empty());
                                 let mut output = egui::TextEdit::multiline(&mut app.composer)
                                     .id(id)
-                                    .frame(Frame::NONE)
-                                    .margin(Margin::ZERO)
+                                    .frame(Frame::NONE.inner_margin(margin))
                                     .hint_text(
                                         egui::RichText::new(if app.pending.is_empty() {
                                             crate::i18n::gettext(app.locale, "Type a message")
@@ -2261,7 +2277,7 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat) {
                                     output.cursor_range = Some(range);
                                     egui::TextEdit::store_state(ui.ctx(), id, output.state.clone());
                                 }
-                                reveal_caret(ui, id, &output, range_before);
+                                reveal_caret(ui, id, &output, range_before, margin);
                                 for (start, length, cluster) in &clusters {
                                     let Some(bounds) = crate::bidi::char_bounds(
                                         &output.galley,
@@ -2464,7 +2480,7 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat) {
                                     }
                                 }
                             });
-                        ui.add_space(bottom);
+                        ui.add_space(bottom - f32::from(margin.bottom));
                         });
                     });
                 if view_once_shown > 0.0
@@ -2655,6 +2671,7 @@ fn reveal_caret(
     id: egui::Id,
     output: &egui::text_edit::TextEditOutput,
     range_before: Option<egui::text::CCursorRange>,
+    margin: Margin,
 ) {
     let until_id = id.with("reveal-caret");
     let now = ui.input(|input| input.time);
@@ -2685,6 +2702,12 @@ fn reveal_caret(
         .galley
         .pos_from_cursor(range.primary)
         .translate(output.galley_pos.to_vec2() - vec2(output.galley.rect.left(), 0.0));
+    // Include the editor's margin so a moved caret leaves room for marks above
+    // and descenders below inside the scroll clip.
+    let caret = Rect::from_min_max(
+        pos2(caret.left(), caret.top() - f32::from(margin.top)),
+        pos2(caret.right(), caret.bottom() + f32::from(margin.bottom)),
+    );
     if !ui.clip_rect().contains_rect(caret) {
         // At once, as a text field follows its caret: easing there behind
         // each keystroke left the caret out of view while typing.
@@ -2709,6 +2732,11 @@ pub(crate) fn composer_pill_id() -> egui::Id {
 /// precisely. `App::at_bottom` covers ordinary UI checks.
 pub(crate) fn scroll_metrics_id(chat: &ChatId) -> egui::Id {
     in_window(egui::Id::new(("message-scroll-metrics", chat)))
+}
+
+/// `points` rounded down to whole points, for an editor's [`Margin`].
+fn whole_points(points: f32) -> i8 {
+    points.floor().clamp(0.0, f32::from(i8::MAX)) as i8
 }
 
 /// How far below the top of a composer text row the middle of its ink sits,
@@ -3494,6 +3522,9 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32, over: f32
     let mut first_row: Option<&str> = None;
     let scroll_to_bottom =
         app.scroll_to_bottom && divider.as_ref().is_none_or(|(.., placed)| *placed);
+    // Stuck to the end as the frame starts: whatever the reader did before is
+    // behind them, so reaching the top again takes a move of their own.
+    let stuck_to_end = app.scroll_to_bottom;
     // The message a quote or search result jumped to flashes once in view.
     let jump = app
         .jump_highlight
@@ -4917,6 +4948,20 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32, over: f32
     if first_show && pinned && !redo && (output.state.offset.y - offset).abs() >= 0.5 {
         ui.ctx().request_discard("scrolled to the end");
     }
+    // The reader moved the view this frame, as opposed to the program placing
+    // it (the end, the unread divider, a jump, a page landing above).
+    let moved_now = reader_scrolled
+        || wheel_over_list
+        || carried != 0.0
+        || edge_scrolled_up
+        || pending_scroll.is_some()
+        || key_scroll.is_some();
+    if moved_now {
+        conversation.reader_moved = true;
+    } else if stuck_to_end {
+        conversation.reader_moved = false;
+    }
+    let reader_moved = conversation.reader_moved;
     if reader_scrolled {
         key_scroll = None;
     }
@@ -5015,8 +5060,9 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32, over: f32
     let fits = output.content_size.y <= output.inner_rect.height() + 1.0;
     let near_top = output.state.offset.y < 80.0;
     // Only a transcript the reader scrolled up through is their ask; a short
-    // chat, or one still on its way to the end, is not.
-    let explicit = near_top && !fits && !scroll_to_bottom;
+    // chat, one still on its way to the end, or one the unread divider left
+    // near its top (#1375) is not.
+    let explicit = near_top && !fits && !scroll_to_bottom && reader_moved;
     // A reader reaching the top while an automatic request waits claims it.
     let claim = fetching && explicit && !fetching_explicit;
     if !held_place
@@ -6335,6 +6381,27 @@ fn bubble_frame(
                 None
             } else {
                 match settled {
+                    Some(width) if loose_reply(message) => {
+                        if let Some(quoted) = &message.quoted {
+                            reply_card(ui, view, message, quoted, width, actions);
+                        }
+                        let media = ui
+                            .scope(|ui| content(ui, view, message, width, reserve, actions))
+                            .response
+                            .rect;
+                        if reserve > 0.0 {
+                            // The time stays under the loose media, at its outer
+                            // edge, however wide the quote's card above it is.
+                            let (row, _) = ui.allocate_exact_size(
+                                vec2(ui.min_rect().width().max(reserve), FOOTER_HEIGHT),
+                                Sense::hover(),
+                            );
+                            let right = media.right().max(row.left() + reserve).min(row.right());
+                            Some(Rect::from_x_y_ranges(row.left()..=right, row.y_range()))
+                        } else {
+                            None
+                        }
+                    }
                     Some(width) => {
                         if let Some(quoted) = &message.quoted {
                             quote_block(ui, view, message, quoted, width, actions);
@@ -6659,8 +6726,14 @@ const CAROUSEL_CARD_WIDTH: f32 = 280.0;
 const LOCATION_CARD_WIDTH: f32 = 300.0;
 const CAROUSEL_GAP: f32 = 8.0;
 
-/// Returns the shared card width, bounded by [`CARD_WIDTH`] and `cap`.
+/// Returns the shared card width, bounded by [`CARD_WIDTH`] and `cap`. A
+/// sticker's or round video's reply settles on its quote card's width.
 fn settled_width(ui: &egui::Ui, view: &View<'_>, message: &Message, cap: f32) -> Option<f32> {
+    if let Some(quoted) = &message.quoted
+        && let Some(media) = loose_media_width(message)
+    {
+        return Some(reply_card_width(ui, view, quoted, media, cap));
+    }
     if matches!(
         message.content,
         Content::Location { .. } | Content::LiveLocation { .. }
@@ -6800,6 +6873,124 @@ fn natural_text_width(ui: &egui::Ui, view: &View<'_>, message: &Message, cap: f3
     })
 }
 
+/// Width of the media a message draws loose, without a bubble around it,
+/// even when it replies: a sticker or a round video.
+fn loose_media_width(message: &Message) -> Option<f32> {
+    match &message.content {
+        Content::Sticker { media, .. } => Some(
+            fit_sticker(
+                media.width.unwrap_or(STICKER_SIDE as u32) as f32,
+                media.height.unwrap_or(STICKER_SIDE as u32) as f32,
+            )
+            .x,
+        ),
+        Content::Video { note: true, .. } => Some(NOTE_SIDE),
+        _ => None,
+    }
+}
+
+/// Whether `message` is a sticker or round video replying to another: as
+/// in WhatsApp, the media stays loose and only its quote sits on a card in
+/// the bubble's colour, above it.
+fn loose_reply(message: &Message) -> bool {
+    message.quoted.is_some() && loose_media_width(message).is_some()
+}
+
+/// Room between a loose reply's card and the quote inside it.
+const REPLY_CARD_PAD: f32 = 4.0;
+
+/// A loose reply's card width: the quote on one line, no narrower than the
+/// media under it, so a short quote lines up with both its edges, and no
+/// wider than the quote of any other reply.
+fn reply_card_width(
+    ui: &egui::Ui,
+    view: &View<'_>,
+    quoted: &crate::model::Quoted,
+    media: f32,
+    cap: f32,
+) -> f32 {
+    let mine = view.me == Some(quoted.sender.as_str());
+    let who = if mine {
+        crate::i18n::gettext(view.locale, "You").into_owned()
+    } else {
+        (view.names_or)(&quoted.sender, quoted.sender_name.as_deref())
+    };
+    let summary = markup::plain(
+        &quoted.summary_in(view.locale),
+        &quote_mentions(view, quoted),
+    );
+    let line = |text: &str, font| {
+        widgets::line(ui, text, font, view.palette.text, cap.max(1.0), 1)
+            .size()
+            .x
+    };
+    let text = line(&who, theme::semibold(theme::TEXT_CAPTION))
+        .max(line(&summary, theme::regular(theme::TEXT_CAPTION)));
+    let natural = text + QUOTE_BAR + f32::from(QUOTE_SIDE) * 2.0 + 2.0 * REPLY_CARD_PAD;
+    natural
+        .max(media.min(cap))
+        .min(CARD_WIDTH.min(cap))
+        .max(0.0)
+}
+
+/// Draws a loose reply's quote on a card of its own in the bubble's colour.
+fn reply_card(
+    ui: &mut egui::Ui,
+    view: &View<'_>,
+    message: &Message,
+    quoted: &crate::model::Quoted,
+    width: f32,
+    actions: &mut Vec<Action>,
+) {
+    let palette = view.palette;
+    let fill = if message.from_me {
+        palette.bubble_out
+    } else {
+        palette.bubble_in
+    };
+    let backdrop = ui.painter().add(egui::Shape::Noop);
+    let rect = Frame::new()
+        .inner_margin(Margin::same(REPLY_CARD_PAD as i8))
+        .show(ui, |ui| {
+            quote_block_with_bleed(
+                ui,
+                view,
+                message,
+                quoted,
+                (width - 2.0 * REPLY_CARD_PAD).max(0.0),
+                false,
+                actions,
+            );
+        })
+        .response
+        .rect;
+    if ui.is_rect_visible(rect) {
+        let right = view.on_right(message);
+        let shape = if palette.bubbles == theme::BubbleStyle::Nothing {
+            widgets::grouped_bubble_shape(rect, fill, right, true, true)
+        } else {
+            widgets::bubble_shape(
+                &palette,
+                rect,
+                fill,
+                None,
+                ui.ctx().pixels_per_point(),
+                ui.clip_rect().y_range(),
+            )
+        };
+        let corners = (palette.bubbles == theme::BubbleStyle::Nothing)
+            .then(|| widgets::grouped_bubble_corners(right, true, true));
+        let shape = widgets::bubble_relief(&palette, rect, None, corners, shape);
+        ui.painter().set(backdrop, shape);
+    }
+    ui.ctx().data_mut(|data| {
+        data.insert_temp(
+            bubble_id(&view.chat.id, &message.id).with("reply-card"),
+            rect,
+        );
+    });
+}
+
 /// Width of a quote's accent bar.
 const QUOTE_BAR: f32 = 4.0;
 /// Corner radius of a quote.
@@ -6899,6 +7090,18 @@ fn quote_block(
     width: f32,
     actions: &mut Vec<Action>,
 ) {
+    quote_block_with_bleed(ui, view, message, quoted, width, true, actions);
+}
+
+fn quote_block_with_bleed(
+    ui: &mut egui::Ui,
+    view: &View<'_>,
+    message: &Message,
+    quoted: &crate::model::Quoted,
+    width: f32,
+    edge_bleed: bool,
+    actions: &mut Vec<Action>,
+) {
     let palette = view.palette;
     let mine = view.me == Some(quoted.sender.as_str());
     let who = if mine {
@@ -6929,7 +7132,11 @@ fn quote_block(
             3.0,
         )
     });
-    let (bleed, radius) = edge_card(ui, &palette, QUOTE_RADIUS);
+    let (bleed, radius) = if edge_bleed {
+        edge_card(ui, &palette, QUOTE_RADIUS)
+    } else {
+        (Margin::ZERO, QUOTE_RADIUS)
+    };
     let picture = quoted_picture(view, quoted);
     // The picture takes a square at the card's right edge, as tall as the
     // two lines of text with their padding.
@@ -14423,6 +14630,67 @@ END:VCARD"
             }
         }
         assert_eq!(opened, ["newest", "older", "newest"]);
+    }
+
+    #[test]
+    fn a_loose_reply_card_spans_its_media_and_grows_only_to_a_quote_width() {
+        with_still_view(|view| {
+            let ctx = egui::Context::default();
+            crate::theme::install(&ctx);
+            let quoted = |summary: &str| crate::model::Quoted {
+                labelled: None,
+                chat: None,
+                id: "original".into(),
+                sender: "1@s.whatsapp.net".into(),
+                sender_name: Some("Ada".into()),
+                summary: summary.into(),
+                mentions: Vec::new(),
+            };
+            let long = "A long quoted message that runs well past the sticker under it.".repeat(3);
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                assert_eq!(
+                    reply_card_width(ui, view, &quoted("Ok"), STICKER_SIDE, 600.0),
+                    STICKER_SIDE
+                );
+                assert_eq!(
+                    reply_card_width(ui, view, &quoted(&long), STICKER_SIDE, 600.0),
+                    CARD_WIDTH
+                );
+                // A narrow window narrows the card with the media.
+                assert_eq!(
+                    reply_card_width(ui, view, &quoted(&long), NOTE_SIDE, 150.0),
+                    150.0
+                );
+            });
+            output.textures_delta.clear();
+        });
+        let mut message = crate::archive::tests::message("1@s.whatsapp.net", "reply", 0, false);
+        message.content = Content::Sticker {
+            media: Media {
+                mime: "image/webp".into(),
+                size: 1,
+                width: Some(128),
+                height: Some(512),
+                album: None,
+                path: None,
+                state: MediaState::Idle,
+            },
+            animated: false,
+        };
+        assert_eq!(loose_media_width(&message), Some(STICKER_SIDE / 4.0));
+        assert!(!loose_reply(&message), "a sticker without a quote");
+        message.quoted = Some(crate::model::Quoted {
+            labelled: None,
+            chat: None,
+            id: "original".into(),
+            sender: "1@s.whatsapp.net".into(),
+            sender_name: None,
+            summary: "Hi".into(),
+            mentions: Vec::new(),
+        });
+        assert!(loose_reply(&message));
+        message.content = Content::text("Hi");
+        assert!(!loose_reply(&message), "a text reply keeps its bubble");
     }
 
     #[test]

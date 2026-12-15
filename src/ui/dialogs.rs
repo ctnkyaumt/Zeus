@@ -1627,7 +1627,7 @@ fn about(app: &mut App, ui: &mut egui::Ui) {
         ui,
         crate::i18n::gettext(
             app.locale,
-            "A native WhatsApp client written in Rust with egui. It connects through whatsapp-rust. Messages are end-to-end encrypted on this device.",
+            "A Windows-focused native WhatsApp client built with Rust, egui, and whatsapp-rust, forked from Zeus and ZapFast. Automatic updates are disabled and media auto-downloads stay off until enabled; messages remain end-to-end encrypted on this device.",
         ),
         theme::regular(theme::TEXT_CONTROL),
         palette.text,
@@ -1643,7 +1643,7 @@ fn about(app: &mut App, ui: &mut egui::Ui) {
         palette.secondary,
     );
     ui.add_space(8.0);
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if theme::link(
             ui,
             crate::i18n::gettext(app.locale, "Source code"),
@@ -1654,6 +1654,18 @@ fn about(app: &mut App, ui: &mut egui::Ui) {
         {
             app.actions
                 .push(Action::OpenUrl(env!("CARGO_PKG_REPOSITORY").to_owned()));
+        }
+        theme::text(ui, "·", theme::regular(theme::TEXT_CONTROL), palette.dim);
+        if theme::link(
+            ui,
+            crate::i18n::gettext(app.locale, "Releases"),
+            theme::medium(theme::TEXT_CONTROL),
+            palette.link,
+        )
+        .clicked()
+        {
+            app.actions
+                .push(Action::OpenUrl(format!("{}/releases", super::widgets::FORK_URL)));
         }
         theme::text(ui, "·", theme::regular(theme::TEXT_CONTROL), palette.dim);
         if theme::link(
@@ -3108,6 +3120,98 @@ mod tests {
             );
             assert!(list.height() >= 16.0, "{tab:?}: list collapsed ({list:?})");
         }
+    }
+
+    #[test]
+    fn about_dialog_renders_fork_version_links_and_attribution() {
+        use crate::model::Action;
+
+        fn collect_texts(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Vec(shapes) => {
+                    shapes.iter().for_each(|shape| collect_texts(shape, out));
+                }
+                egui::Shape::Text(text) => {
+                    out.push((
+                        text.galley.text().to_owned(),
+                        egui::Rect::from_min_size(text.pos, text.galley.size()),
+                    ));
+                }
+                _ => {}
+            }
+        }
+
+        assert_eq!(env!("CARGO_PKG_VERSION"), "1.2.2");
+        assert_eq!(env!("CARGO_PKG_REPOSITORY"), "https://github.com/ctnkyaumt/Zeus");
+
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, _events) = crate::app::App::headless(
+            crate::paths::AppDirs::under(directory.path()),
+            crate::settings::Settings::default(),
+        );
+        app.dialog = Some(crate::model::Dialog::About);
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        let size = egui::vec2(720.0, 760.0);
+
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    ..Default::default()
+                },
+                |ui| {
+                    super::show(&mut app, ui.ctx());
+                },
+            );
+            output.textures_delta.clear();
+            texts.clear();
+            for clipped in &output.shapes {
+                collect_texts(&clipped.shape, &mut texts);
+            }
+        }
+
+        let joined: String = texts
+            .iter()
+            .map(|(text, _)| text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for expected in [
+            "Version 1.2.2",
+            "Windows-focused native WhatsApp client",
+            "Source code",
+            "Releases",
+            "whatsapp-rust",
+            "ctnkyaumt",
+            "Zeus",
+            "Keshav",
+            "ZapFast",
+            "Carmine Paolino",
+        ] {
+            assert!(joined.contains(expected), "missing {expected:?} in:\n{joined}");
+        }
+
+        let source_pos = texts
+            .iter()
+            .find(|(text, _)| text == "Source code")
+            .unwrap()
+            .1
+            .center();
+        click_at(&mut app, &ctx, size, source_pos);
+        let open_source = Action::OpenUrl("https://github.com/ctnkyaumt/Zeus".to_owned());
+        assert!(app.actions.contains(&open_source));
+        app.actions.clear();
+
+        let releases_pos = texts
+            .iter()
+            .find(|(text, _)| text == "Releases")
+            .unwrap()
+            .1
+            .center();
+        click_at(&mut app, &ctx, size, releases_pos);
+        let open_releases = Action::OpenUrl("https://github.com/ctnkyaumt/Zeus/releases".to_owned());
+        assert!(app.actions.contains(&open_releases));
     }
 }
 
