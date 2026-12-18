@@ -137,7 +137,9 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
         key(Modifiers::COMMAND, Key::Equals, Action::ZoomBy(0.1));
         key(Modifiers::COMMAND, Key::Minus, Action::ZoomBy(-0.1));
         key(Modifiers::COMMAND, Key::Num0, Action::ResetZoom);
-        key(Modifiers::COMMAND, Key::End, Action::ScrollToBottom);
+        if !editing_text {
+            key(Modifiers::COMMAND, Key::End, Action::ScrollToBottom);
+        }
         // The rail's Chats and Calls, by the digit's place on the keyboard:
         // with Shift held, layouts report the digits as their symbols.
         // Ctrl+1..9 without Shift open chats by their place in the list.

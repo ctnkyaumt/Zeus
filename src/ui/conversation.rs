@@ -2233,6 +2233,8 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat) {
                                     .and_then(|state| state.cursor.char_range());
                                 let selection_before =
                                     range_before.filter(|range| !range.is_empty());
+                                let text_layer = ui.layer_id();
+                                let text_start = next_layer_shape(ui.ctx(), text_layer);
                                 let mut output = egui::TextEdit::multiline(&mut app.composer)
                                     .id(id)
                                     .frame(Frame::NONE.inner_margin(margin))
@@ -2263,6 +2265,7 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat) {
                                     })
                                     .layouter(&mut layouter)
                                     .show(ui);
+                                widen_text_clip(ui, text_layer, text_start);
                                 // egui moves the caret on any pointer press, a
                                 // secondary click included. Keep the selection the
                                 // formatting menu acts on until it closes.
@@ -2738,6 +2741,40 @@ pub(crate) fn scroll_metrics_id(chat: &ChatId) -> egui::Id {
 /// `points` rounded down to whole points, for an editor's [`Margin`].
 fn whole_points(points: f32) -> i8 {
     points.floor().clamp(0.0, f32::from(i8::MAX)) as i8
+}
+
+/// Next shape slot on `layer` in this frame's paint list.
+fn next_layer_shape(ctx: &egui::Context, layer: egui::LayerId) -> egui::layers::ShapeIdx {
+    ctx.graphics(|graphics| {
+        graphics
+            .get(layer)
+            .map_or(egui::layers::ShapeIdx(0), |list| list.next_idx())
+    })
+}
+
+/// Lets a `TextEdit`'s painted text use the surrounding scroll clip vertically
+/// on egui 0.36, which otherwise clips glyphs to `inner_rect.expand(1.0)`
+/// instead of the frame margin around it (`emilk/egui#8812`).
+fn widen_text_clip(ui: &egui::Ui, layer: egui::LayerId, start: egui::layers::ShapeIdx) {
+    let scroll_clip = ui.clip_rect();
+    let end = next_layer_shape(ui.ctx(), layer);
+    if start.0 >= end.0 {
+        return;
+    }
+    ui.ctx().graphics_mut(|graphics| {
+        let list = graphics.entry(layer);
+        for index in start.0..end.0 {
+            let index = egui::layers::ShapeIdx(index);
+            list.mutate_shape(index, |clipped| {
+                if matches!(&clipped.shape, egui::Shape::Text(_)) {
+                    clipped.clip_rect = Rect::from_x_y_ranges(
+                        clipped.clip_rect.x_range(),
+                        scroll_clip.y_range(),
+                    );
+                }
+            });
+        }
+    });
 }
 
 /// How far below the top of a composer text row the middle of its ink sits,

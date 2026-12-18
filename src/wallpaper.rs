@@ -1159,10 +1159,12 @@ mod tests {
         let tinted = ink(&look(1.5, Some(accent)));
         assert_eq!(ink_alpha(tinted), ink_alpha(grey));
         // The ink is stored premultiplied at a low alpha, so each channel
-        // comes back within a few steps of the accent.
+        // comes back within half a premultiplied byte step of the accent.
+        let alpha = ink_alpha(tinted);
+        let tolerance = (127.5 / f32::from(alpha.max(1))).ceil() as u8;
         let rgb = tinted.to_srgba_unmultiplied();
         for (channel, want) in rgb[..3].iter().zip([0x20u8, 0x90, 0xf0]) {
-            assert!(channel.abs_diff(want) <= 3, "{rgb:?}");
+            assert!(channel.abs_diff(want) <= tolerance, "{rgb:?}");
         }
         assert_ne!(
             tinted.to_srgba_unmultiplied()[..3],
