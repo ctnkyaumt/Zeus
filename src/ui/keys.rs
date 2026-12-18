@@ -1932,11 +1932,10 @@ mod tests {
         let (_root, mut app, ids) = app_with_chats(2);
         let ctx = egui::Context::default();
         app.open_chat = Some(ids[0].clone());
-        app.apply(
-            Action::SetChatFilter(crate::model::ChatFilter::Private),
-            &ctx,
-        );
-        app.apply(Action::StartCategorySort, &ctx);
+        let filter = Action::SetChatFilter(crate::model::ChatFilter::Private);
+        app.actions.push(filter);
+        app.actions.push(Action::StartCategorySort);
+        app.apply_actions(&ctx);
         assert!(app.is_sorting_category());
 
         app.actions.clear();
@@ -1948,7 +1947,8 @@ mod tests {
         assert_eq!(app.open_chat.as_deref(), Some(ids[0].as_str()));
 
         // Enter confirms when no text field is focused.
-        app.apply(Action::StartCategorySort, &ctx);
+        app.actions.push(Action::StartCategorySort);
+        app.apply_actions(&ctx);
         assert!(app.is_sorting_category());
         app.actions.clear();
         let survived = press(&mut app, &ctx, Key::Enter, Modifiers::NONE);

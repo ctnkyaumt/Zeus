@@ -3712,7 +3712,7 @@ mod tests {
         app.settings_section = chats_index;
         ctx.data_mut(|data| data.insert_temp(super::super::side_columns_id(), true));
 
-        let mut run = |app: &mut App, events| {
+        let run = |app: &mut App, events| {
             let mut output = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(900.0, 1400.0))),
@@ -3777,7 +3777,7 @@ mod tests {
                 .contains(&"unread".to_owned())
         );
 
-        shapes = run(&mut app, Vec::new());
+        run(&mut app, Vec::new());
         let work_toggle = ctx
             .data(|data| data.get_temp::<Rect>(category_toggle_id("label:work")))
             .expect("Work toggle rect recorded");

@@ -5952,7 +5952,9 @@ mod tests {
         for chat in &mut app.chats {
             chat.labels = vec!["work".into()];
         }
-        app.apply(Action::SelectLabel(Some("work".into())), &ctx);
+        let select_work = Action::SelectLabel(Some("work".into()));
+        app.actions.push(select_work);
+        app.apply_actions(&ctx);
 
         let run = |app: &mut App, time: f64, events: Vec<egui::Event>| {
             let mut output = ctx.run_ui(
@@ -6085,7 +6087,9 @@ mod tests {
         assert!(reset_rect.right() < confirm_rect.left());
 
         // Reorder rows using MoveCategorySortChat and click green Done button.
-        app.apply(Action::MoveCategorySortChat { from: 0, to: 2 }, &ctx);
+        let move_chat = Action::MoveCategorySortChat { from: 0, to: 2 };
+        app.actions.push(move_chat);
+        app.apply_actions(&ctx);
         assert_eq!(
             app.visible_chats()
                 .into_iter()
