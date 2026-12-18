@@ -1371,7 +1371,10 @@ fn category_sort_banner(app: &mut App, ui: &mut egui::Ui) {
     }
     let inner = Rect::from_min_max(
         pos2(rect.left() + 10.0, rect.top() + 6.0),
-        pos2((rect.right() - 6.0).max(rect.left() + 10.0), rect.bottom() - 6.0),
+        pos2(
+            (rect.right() - 6.0).max(rect.left() + 10.0),
+            rect.bottom() - 6.0,
+        ),
     );
     let done_text = crate::i18n::gettext(locale, "Done");
     let done_galley = ui.painter().layout_no_wrap(
@@ -1408,7 +1411,11 @@ fn category_sort_banner(app: &mut App, ui: &mut egui::Ui) {
     theme::reveal_focus(&confirm);
     theme::focus_outline(ui, confirm.id, done_rect, done_rect.height() / 2.0);
     confirm.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), done_text.as_ref())
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            ui.is_enabled(),
+            done_text.as_ref(),
+        )
     });
     ui.ctx()
         .data_mut(|data| data.insert_temp(category_sort_confirm_id(), done_rect));
@@ -1419,8 +1426,7 @@ fn category_sort_banner(app: &mut App, ui: &mut egui::Ui) {
             SORT_CONFIRM_GREEN
         };
         let dark_ink = egui::Color32::from_rgb(8, 28, 16);
-        let ink = if theme::contrast(dark_ink, fill)
-            >= theme::contrast(egui::Color32::WHITE, fill)
+        let ink = if theme::contrast(dark_ink, fill) >= theme::contrast(egui::Color32::WHITE, fill)
         {
             dark_ink
         } else {
@@ -1468,11 +1474,8 @@ fn category_sort_banner(app: &mut App, ui: &mut egui::Ui) {
     if ui.is_rect_visible(reset_rect) {
         let hovered = reset.hovered() || reset.has_focus();
         if hovered {
-            ui.painter().rect_filled(
-                reset_rect,
-                reset_rect.height() / 2.0,
-                palette.surface_hover,
-            );
+            ui.painter()
+                .rect_filled(reset_rect, reset_rect.height() / 2.0, palette.surface_hover);
         }
         let ink = if hovered {
             palette.text
@@ -1958,10 +1961,7 @@ fn list(app: &mut App, ui: &mut egui::Ui) {
         let (title, body) = if app.show_archived {
             ("Nothing archived", "Archived chats appear here.")
         } else if app.label_filter.is_some() {
-            (
-                "No chats in this category",
-                "Choose All to see every chat.",
-            )
+            ("No chats in this category", "Choose All to see every chat.")
         } else if app.chat_filter != ChatFilter::All {
             let title = match app.chat_filter {
                 ChatFilter::Unread => "No unread chats",
@@ -2129,11 +2129,8 @@ fn chat_rows(app: &mut App, ui: &mut egui::Ui, chats: &[usize], to_top: bool, in
                 && active_drag.is_some()
                 && let Some(pointer) = ui.input(|input| input.pointer.latest_pos())
             {
-                let delta = super::conversation::edge_scroll(
-                    pointer.y,
-                    visible_top,
-                    visible_bottom,
-                );
+                let delta =
+                    super::conversation::edge_scroll(pointer.y, visible_top, visible_bottom);
                 if delta != 0.0 {
                     ui.scroll_with_delta_animation(
                         vec2(0.0, -delta),
@@ -2242,11 +2239,7 @@ fn chat_rows(app: &mut App, ui: &mut egui::Ui, chats: &[usize], to_top: bool, in
                     .ctx()
                     .data(|data| data.get_temp::<bool>(long_press_consumed_id()))
                     .unwrap_or(false);
-                if !sorting
-                    && !long_press_consumed
-                    && response.clicked()
-                    && !app.show_archived
-                {
+                if !sorting && !long_press_consumed && response.clicked() && !app.show_archived {
                     app.actions.push(Action::KeepUnread(chat.id.clone()));
                 }
             }
@@ -3308,7 +3301,11 @@ fn chat_row(
     let shapes = super::swipe::mark(ui);
     let (rect, response) = ui.allocate_exact_size(
         vec2(ui.available_width(), theme::ROW_HEIGHT),
-        if sorting { Sense::drag() } else { Sense::click() },
+        if sorting {
+            Sense::drag()
+        } else {
+            Sense::click()
+        },
     );
     theme::reveal_focus(&response);
     // The preview area and the whole last message, when the row cuts it short.
@@ -3808,15 +3805,14 @@ fn chat_row(
                 .data_mut(|data| data.remove::<LongPressState>(long_press_id()));
         }
     }
-    let response = if sorting {
-        response.on_hover_cursor(if is_dragged || response.dragged() {
-            egui::CursorIcon::Grabbing
-        } else {
-            egui::CursorIcon::Grab
-        })
+    let cursor = if !sorting {
+        egui::CursorIcon::PointingHand
+    } else if is_dragged || response.dragged() {
+        egui::CursorIcon::Grabbing
     } else {
-        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+        egui::CursorIcon::Grab
     };
+    let response = response.on_hover_cursor(cursor);
     if let Some(index) = sort_index {
         if response.drag_started()
             || (response.dragged()
@@ -4385,7 +4381,8 @@ fn context_menu(app: &mut App, ui: &mut egui::Ui, chat: &Chat, palette: &Palette
         Some(if pinned { Icon::PinOff } else { Icon::Pin }),
         pin_label.as_ref(),
     ) {
-        app.actions.push(Action::SetPinned(chat.id.clone(), !pinned));
+        app.actions
+            .push(Action::SetPinned(chat.id.clone(), !pinned));
     }
     let now = crate::util::now();
     if chat.muted(now) {
@@ -5997,7 +5994,9 @@ mod tests {
         run(&mut app, 0.3, vec![egui::Event::PointerMoved(moved)]);
         run(&mut app, 0.3 + LONG_PRESS_SECS + 0.2, Vec::new());
         assert!(
-            !app.actions.iter().any(|a| matches!(a, Action::StartCategorySort)),
+            !app.actions
+                .iter()
+                .any(|a| matches!(a, Action::StartCategorySort)),
             "moving past slop cancels long press: {:?}",
             app.actions
         );
@@ -6028,7 +6027,9 @@ mod tests {
             ],
         );
         assert!(
-            !app.actions.iter().any(|a| matches!(a, Action::StartCategorySort)),
+            !app.actions
+                .iter()
+                .any(|a| matches!(a, Action::StartCategorySort)),
             "should not enter sorting immediately on press"
         );
         run(&mut app, 1.0 + LONG_PRESS_SECS + 0.05, Vec::new());

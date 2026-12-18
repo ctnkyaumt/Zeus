@@ -330,9 +330,7 @@ mod windows_shortcuts {
             return Cow::Owned(PathBuf::from(format!(r"\\{rest}")));
         }
         match text.strip_prefix(r"\\?\") {
-            Some(rest) if rest.as_bytes().get(1) == Some(&b':') => {
-                Cow::Owned(PathBuf::from(rest))
-            }
+            Some(rest) if rest.as_bytes().get(1) == Some(&b':') => Cow::Owned(PathBuf::from(rest)),
             _ => Cow::Borrowed(path),
         }
     }
@@ -840,7 +838,10 @@ mod tests {
         );
         assert_eq!(reset_index, 0);
         let (other_icon_after, other_index_after) = read_shortcut_icon(&other_lnk);
-        assert!(windows_shortcuts::same_windows_path(&other_icon_after, &other_exe));
+        assert!(windows_shortcuts::same_windows_path(
+            &other_icon_after,
+            &other_exe
+        ));
         assert_eq!(other_index_after, 2);
     }
 }

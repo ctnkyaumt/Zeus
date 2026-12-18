@@ -68,7 +68,7 @@ pub(super) fn swipe_chat(
     let whole = |right| {
         let action = crate::ui::swipe::action(app, true, right);
         (action != SwipeAction::Reply && crate::ui::swipe::available(app, action, chat, false))
-            .then(|| crate::ui::swipe::icon(action, chat))
+            .then(|| crate::ui::swipe::icon(app, action, chat))
     };
     let id = egui::Id::new(("swipe-open-chat", &chat.id));
     crate::ui::swipe::edge_badge(ui, id, area, pull, whole, &app.palette);

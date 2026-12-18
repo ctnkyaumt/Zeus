@@ -3173,14 +3173,15 @@ impl App {
         }
         if let Some(id) = self.label_filter.as_deref() {
             let name = self.label(id)?.name.clone();
-            return crate::model::ListFilter::key(ChatFilter::All, Some(id))
-                .map(|key| (key, name));
+            return crate::model::ListFilter::key(ChatFilter::All, Some(id)).map(|key| (key, name));
         }
         if self.chat_filter != ChatFilter::All {
-            return self
-                .chat_filter
-                .key()
-                .map(|key| (key.to_owned(), self.chat_filter.label(self.locale).into_owned()));
+            return self.chat_filter.key().map(|key| {
+                (
+                    key.to_owned(),
+                    self.chat_filter.label(self.locale).into_owned(),
+                )
+            });
         }
         None
     }
@@ -10218,7 +10219,10 @@ impl App {
                     && !sort.order.is_empty()
                 {
                     let account = self.account_mut();
-                    account.settings.category_orders.insert(sort.key, sort.order);
+                    account
+                        .settings
+                        .category_orders
+                        .insert(sort.key, sort.order);
                     account.mark_settings_dirty();
                 }
             }
@@ -11414,15 +11418,24 @@ impl App {
 
     fn set_local_pin(&mut self, id: String, pinned_at: i64) {
         let account = self.account_mut();
-        account.settings.local_pinned_chats.retain(|pin| pin.id != id);
-        account.settings.local_pinned_chats.push(LocalPin { id, pinned_at });
+        account
+            .settings
+            .local_pinned_chats
+            .retain(|pin| pin.id != id);
+        account
+            .settings
+            .local_pinned_chats
+            .push(LocalPin { id, pinned_at });
         account.mark_settings_dirty();
     }
 
     fn remove_local_pin(&mut self, id: &str) -> bool {
         let account = self.account_mut();
         let before = account.settings.local_pinned_chats.len();
-        account.settings.local_pinned_chats.retain(|pin| pin.id != id);
+        account
+            .settings
+            .local_pinned_chats
+            .retain(|pin| pin.id != id);
         let removed = account.settings.local_pinned_chats.len() != before;
         if removed {
             account.mark_settings_dirty();
@@ -20016,8 +20029,7 @@ mod tests {
         let ctx = egui::Context::default();
         let root = tempfile::tempdir().unwrap();
         let dirs = AppDirs::under(root.path());
-        let (mut a1, _) =
-            Account::detached(&dirs, AccountId::first(), Default::default()).unwrap();
+        let (mut a1, _) = Account::detached(&dirs, AccountId::first(), Default::default()).unwrap();
         let (a2, _) =
             Account::detached(&dirs, AccountId::parse("2").unwrap(), Default::default()).unwrap();
         a1.labels = vec![label("work", "Work")];
@@ -20061,7 +20073,9 @@ mod tests {
             app.apply(Action::SetChatFilter(filter), &ctx);
             assert!(!app.is_sorting_category(), "switching clears sorting");
             assert_eq!(
-                app.active_sortable_category().as_ref().map(|(k, _)| k.as_str()),
+                app.active_sortable_category()
+                    .as_ref()
+                    .map(|(k, _)| k.as_str()),
                 Some(expected_key)
             );
             app.apply(Action::StartCategorySort, &ctx);
@@ -27257,7 +27271,10 @@ mod tests {
         assert_eq!(app.composer, "");
         app.open_chat("1@s.whatsapp.net".into());
         assert_eq!(app.composer, "hello ada");
-        assert_eq!(app.account().settings.last_chat.as_deref(), Some("1@s.whatsapp.net"));
+        assert_eq!(
+            app.account().settings.last_chat.as_deref(),
+            Some("1@s.whatsapp.net")
+        );
     }
 
     #[test]

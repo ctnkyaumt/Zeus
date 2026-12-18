@@ -2734,10 +2734,7 @@ mod tests {
             "groups".to_owned(),
             vec!["2@g.us".to_owned(), "1@g.us".to_owned()],
         );
-        category_orders.insert(
-            "label:work".to_owned(),
-            vec!["3@s.whatsapp.net".to_owned()],
-        );
+        category_orders.insert("label:work".to_owned(), vec!["3@s.whatsapp.net".to_owned()]);
         let saved = AccountSettings {
             category_orders,
             ..AccountSettings::default()

@@ -3632,7 +3632,10 @@ mod tests {
             "ZapFast",
             "Carmine Paolino",
         ] {
-            assert!(joined.contains(expected), "missing {expected:?} in:\n{joined}");
+            assert!(
+                joined.contains(expected),
+                "missing {expected:?} in:\n{joined}"
+            );
         }
         assert!(!joined.contains("Check for updates"));
     }

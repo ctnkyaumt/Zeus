@@ -1529,7 +1529,10 @@ mod tests {
         assert!(tile.left() < tile.right());
         let our_tile = mirrored(tile);
         assert!(our_tile.left() > our_tile.right());
-        assert_eq!((our_tile.top(), our_tile.bottom()), (tile.top(), tile.bottom()));
+        assert_eq!(
+            (our_tile.top(), our_tile.bottom()),
+            (tile.top(), tile.bottom())
+        );
         assert!((our_tile.center().x - 0.5).abs() < 1e-6);
     }
 }

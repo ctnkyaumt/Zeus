@@ -3634,7 +3634,10 @@ pub enum Action {
     /// Enters long-press chat reordering mode for the active category.
     StartCategorySort,
     /// Moves a chat from `from` to `to` while reordering a category.
-    MoveCategorySortChat { from: usize, to: usize },
+    MoveCategorySortChat {
+        from: usize,
+        to: usize,
+    },
     /// Saves the active category order and exits sorting mode.
     ConfirmCategorySort,
     /// Discards unsaved changes and exits category sorting mode.

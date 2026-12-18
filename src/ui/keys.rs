@@ -1932,7 +1932,10 @@ mod tests {
         let (_root, mut app, ids) = app_with_chats(2);
         let ctx = egui::Context::default();
         app.open_chat = Some(ids[0].clone());
-        app.apply(Action::SetChatFilter(crate::model::ChatFilter::Private), &ctx);
+        app.apply(
+            Action::SetChatFilter(crate::model::ChatFilter::Private),
+            &ctx,
+        );
         app.apply(Action::StartCategorySort, &ctx);
         assert!(app.is_sorting_category());
 

@@ -955,7 +955,8 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat, pane: Pane) -> Rect {
                                 Some(if pinned { Icon::PinOff } else { Icon::Pin }),
                                 pin_label.as_ref(),
                             ) {
-                                app.actions.push(Action::SetPinned(chat.id.clone(), !pinned));
+                                app.actions
+                                    .push(Action::SetPinned(chat.id.clone(), !pinned));
                             }
                             if widgets::menu_item(
                                 ui,
@@ -6383,7 +6384,7 @@ fn bubble_frame(
                 match settled {
                     Some(width) if loose_reply(message) => {
                         if let Some(quoted) = &message.quoted {
-                            reply_card(ui, view, message, quoted, width, actions);
+                            loose_reply_card(ui, view, message, quoted, width, actions);
                         }
                         let media = ui
                             .scope(|ui| content(ui, view, message, width, reserve, actions))
@@ -6934,7 +6935,7 @@ fn reply_card_width(
 }
 
 /// Draws a loose reply's quote on a card of its own in the bubble's colour.
-fn reply_card(
+fn loose_reply_card(
     ui: &mut egui::Ui,
     view: &View<'_>,
     message: &Message,

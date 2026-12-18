@@ -1664,8 +1664,10 @@ fn about(app: &mut App, ui: &mut egui::Ui) {
         )
         .clicked()
         {
-            app.actions
-                .push(Action::OpenUrl(format!("{}/releases", super::widgets::FORK_URL)));
+            app.actions.push(Action::OpenUrl(format!(
+                "{}/releases",
+                super::widgets::FORK_URL
+            )));
         }
         theme::text(ui, "·", theme::regular(theme::TEXT_CONTROL), palette.dim);
         if theme::link(
@@ -3142,7 +3144,10 @@ mod tests {
         }
 
         assert_eq!(env!("CARGO_PKG_VERSION"), "1.2.2");
-        assert_eq!(env!("CARGO_PKG_REPOSITORY"), "https://github.com/ctnkyaumt/Zeus");
+        assert_eq!(
+            env!("CARGO_PKG_REPOSITORY"),
+            "https://github.com/ctnkyaumt/Zeus"
+        );
 
         let directory = tempfile::tempdir().unwrap();
         let (mut app, _events) = crate::app::App::headless(
@@ -3189,7 +3194,10 @@ mod tests {
             "ZapFast",
             "Carmine Paolino",
         ] {
-            assert!(joined.contains(expected), "missing {expected:?} in:\n{joined}");
+            assert!(
+                joined.contains(expected),
+                "missing {expected:?} in:\n{joined}"
+            );
         }
 
         let source_pos = texts
@@ -3210,7 +3218,8 @@ mod tests {
             .1
             .center();
         click_at(&mut app, &ctx, size, releases_pos);
-        let open_releases = Action::OpenUrl("https://github.com/ctnkyaumt/Zeus/releases".to_owned());
+        let open_releases =
+            Action::OpenUrl("https://github.com/ctnkyaumt/Zeus/releases".to_owned());
         assert!(app.actions.contains(&open_releases));
     }
 }

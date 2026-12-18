@@ -16153,7 +16153,11 @@ mod tests {
         conversation.phone_exhausted = false;
         render(&mut app, &ctx);
         assert_eq!(phone_requests(&app), [false; 0], "nothing asked at the end");
-        frame_with(&mut app, &ctx, vec![key(egui::Key::Home, egui::Modifiers::NONE)]);
+        frame_with(
+            &mut app,
+            &ctx,
+            vec![key(egui::Key::Home, egui::Modifiers::NONE)],
+        );
         settle_key_scroll(&mut app, &ctx);
         let (offset, _) = scroll_metrics(&ctx, &chat);
         assert!(offset < 80.0, "at the top: {offset}");
