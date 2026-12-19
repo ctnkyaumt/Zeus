@@ -2767,10 +2767,8 @@ fn widen_text_clip(ui: &egui::Ui, layer: egui::LayerId, start: egui::layers::Sha
             let index = egui::layers::ShapeIdx(index);
             list.mutate_shape(index, |clipped| {
                 if matches!(&clipped.shape, egui::Shape::Text(_)) {
-                    clipped.clip_rect = Rect::from_x_y_ranges(
-                        clipped.clip_rect.x_range(),
-                        scroll_clip.y_range(),
-                    );
+                    clipped.clip_rect =
+                        Rect::from_x_y_ranges(clipped.clip_rect.x_range(), scroll_clip.y_range());
                 }
             });
         }

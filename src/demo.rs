@@ -19599,15 +19599,24 @@ mod tests {
             };
             frame(&mut app, vec![]);
             ctx.memory_mut(|memory| memory.request_focus(egui::Id::new("composer-text")));
-            for (end, last) in [(egui::Key::Home, false), (egui::Key::End, true)] {
-                // Ctrl+Home and Ctrl+End, as a Windows or Linux keyboard
-                // sends them: egui reads `ctrl` for these keys.
-                let ctrl = egui::Modifiers {
-                    ctrl: true,
-                    command: true,
-                    ..Default::default()
-                };
-                frame(&mut app, vec![key(end, ctrl)]);
+            for last in [false, true] {
+                if last {
+                    // Ctrl+End jumps the chat to the newest message even while
+                    // editing, so step down through the draft to its last line.
+                    for _ in 0..10 {
+                        let down = key(egui::Key::ArrowDown, egui::Modifiers::NONE);
+                        frame(&mut app, vec![down]);
+                    }
+                } else {
+                    // Ctrl+Home, as a Windows or Linux keyboard sends it: egui
+                    // reads `ctrl` for this key.
+                    let ctrl = egui::Modifiers {
+                        ctrl: true,
+                        command: true,
+                        ..Default::default()
+                    };
+                    frame(&mut app, vec![key(egui::Key::Home, ctrl)]);
+                }
                 let mut shapes = Vec::new();
                 // Let the scroll to the caret settle.
                 for _ in 0..30 {
