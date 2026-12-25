@@ -196,8 +196,14 @@ mod tests {
     #[test]
     fn a_bot_chat_with_the_placeholder_name_still_asks_for_its_profile_name() {
         let bot = "1807000000000001@bot";
-        assert!(needs_bot_name(&Chat::new(bot.into(), "AI assistant".into())));
-        assert!(needs_bot_name(&Chat::new(bot.into(), "ai assistant".into())));
+        assert!(needs_bot_name(&Chat::new(
+            bot.into(),
+            "AI assistant".into()
+        )));
+        assert!(needs_bot_name(&Chat::new(
+            bot.into(),
+            "ai assistant".into()
+        )));
         assert!(!needs_bot_name(&Chat::new(bot.into(), "Muse".into())));
     }
 }

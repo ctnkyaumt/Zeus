@@ -8166,24 +8166,24 @@ impl App {
             // what the lock hides.
             match action {
                 Action::OpenPinned { chat, message } => {
-                self.apply(
-                    Action::OpenMessage {
-                        chat: chat.clone(),
-                        message: message.clone(),
-                    },
-                    ctx,
-                );
-                // Straight there: a glide over a long day of messages would
-                // lay out every loaded row on each of its frames.
-                if let Some(jump) = self
-                    .jump_highlight
-                    .as_mut()
-                    .filter(|jump| jump.chat == chat && jump.message == message)
-                {
-                    jump.glide = false;
+                    self.apply(
+                        Action::OpenMessage {
+                            chat: chat.clone(),
+                            message: message.clone(),
+                        },
+                        ctx,
+                    );
+                    // Straight there: a glide over a long day of messages would
+                    // lay out every loaded row on each of its frames.
+                    if let Some(jump) = self
+                        .jump_highlight
+                        .as_mut()
+                        .filter(|jump| jump.chat == chat && jump.message == message)
+                    {
+                        jump.glide = false;
+                    }
                 }
-            }
-            Action::OpenMessage { chat, message } => {
+                Action::OpenMessage { chat, message } => {
                     let account = self.account().id.clone();
                     self.app_lock.defer(crate::app_lock::Deferred::Message(
                         crate::notify::NotificationTarget {
@@ -15638,8 +15638,9 @@ mod tests {
         app.forward_search = "debora".into();
         let ctx = egui::Context::default();
         let draw = |app: &mut App| {
-            let mut output =
-                ctx.run_ui(Default::default(), |ui| crate::ui::dialogs::show(app, ui.ctx()));
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                crate::ui::dialogs::show(app, ui.ctx())
+            });
             output.textures_delta.clear();
         };
         draw(&mut app);
@@ -22207,7 +22208,10 @@ mod tests {
             app.chats.push(chat);
         }
         for index in 3..6 {
-            app.apply(Action::SetPinned(format!("{index}@s.whatsapp.net"), true), &ctx);
+            app.apply(
+                Action::SetPinned(format!("{index}@s.whatsapp.net"), true),
+                &ctx,
+            );
         }
         assert_eq!(app.pinned_count(), 6);
         assert_eq!(app.account().settings.local_pinned_chats.len(), 3);
@@ -23057,7 +23061,10 @@ mod tests {
         app.voice_clip_chat = Some(chat.into());
         app.voice_wanted = Some((chat.into(), "second".into(), Instant::now()));
         assert!(app.player.is_playing());
-        assert_eq!(app.player.status("first").state, crate::audio::State::Playing);
+        assert_eq!(
+            app.player.status("first").state,
+            crate::audio::State::Playing
+        );
 
         app.apply(Action::StartRecording, &ctx);
         assert!(app.recording.is_some());
@@ -23094,7 +23101,10 @@ mod tests {
         app.apply(Action::StartRecording, &ctx);
         assert!(app.recording.is_none());
         assert!(app.player.is_playing());
-        assert_eq!(app.player.status("clip").state, crate::audio::State::Playing);
+        assert_eq!(
+            app.player.status("clip").state,
+            crate::audio::State::Playing
+        );
     }
 
     #[test]

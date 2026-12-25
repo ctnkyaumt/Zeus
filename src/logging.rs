@@ -251,7 +251,11 @@ fn phone_span_start(first_word: &str) -> Option<(usize, usize)> {
         if digits == 0 {
             return None;
         }
-        let min_total = if value.starts_with('+') { 7 } else { min_digits };
+        let min_total = if value.starts_with('+') {
+            7
+        } else {
+            min_digits
+        };
         return Some((digits, min_total));
     }
     if first_trimmed.starts_with('+') && is_valid_phone_shape(first_trimmed) {

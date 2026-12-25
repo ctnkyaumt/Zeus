@@ -897,8 +897,14 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[test]
     fn windows_url_scheme_ignores_leading_whitespace() {
-        assert_eq!(windows::url_scheme("  https://example.invalid/"), Some("https"));
-        assert_eq!(windows::url_scheme("\tHTTP://example.invalid/"), Some("http"));
+        assert_eq!(
+            windows::url_scheme("  https://example.invalid/"),
+            Some("https")
+        );
+        assert_eq!(
+            windows::url_scheme("\tHTTP://example.invalid/"),
+            Some("http")
+        );
         assert_eq!(windows::url_scheme("mailto:ada@example.invalid"), None);
         assert_eq!(windows::url_scheme("javascript:alert(1)"), None);
     }

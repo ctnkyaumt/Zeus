@@ -2079,7 +2079,10 @@ mod tests {
             .dirs
             .saved_sticker_dir()
             .join(format!("{local_hash}.webp"));
-        assert!(saved_local.exists(), "local favorite copies without network");
+        assert!(
+            saved_local.exists(),
+            "local favorite copies without network"
+        );
         assert!(worker.sticker_pace.is_empty());
         assert!(worker.favorite_fetches.is_empty());
 

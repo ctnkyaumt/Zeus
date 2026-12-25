@@ -1052,11 +1052,8 @@ fn forward_chats(app: &mut App, ui: &mut egui::Ui, footer_rect: Rect, show_headi
                     pos2(rect.right() - 18.0, rect.center().y),
                     egui::Vec2::splat(28.0),
                 );
-                let checkbox = ui.interact(
-                    check,
-                    ui.id().with(("forward-check", &id)),
-                    Sense::click(),
-                );
+                let checkbox =
+                    ui.interact(check, ui.id().with(("forward-check", &id)), Sense::click());
                 checkbox.widget_info(|| {
                     egui::WidgetInfo::selected(
                         egui::WidgetType::Checkbox,
@@ -3181,14 +3178,11 @@ mod tests {
         let (_directory, mut app) = forward_app();
         app.me = Some("490000000000@s.whatsapp.net".into());
         let ada = "491700000001@s.whatsapp.net";
-        app.contacts.insert(
-            ada.into(),
-            crate::model::Contact {
-                id: ada.into(),
-                full_name: Some("Débora".into()),
-                ..Default::default()
-            },
-        );
+        app.contacts.insert(crate::model::Contact {
+            id: ada.into(),
+            full_name: Some("Débora".into()),
+            ..Default::default()
+        });
         let chat = "491700000003@s.whatsapp.net";
         app.chats.push(Chat::new(chat.into(), "Chat Name".into()));
         let mut locked = Chat::new("491700000002@s.whatsapp.net".into(), "Locked".into());
@@ -3205,13 +3199,10 @@ mod tests {
         assert_eq!(search(&app, "debora"), [ada]);
         assert_eq!(search(&app, "55119999"), [phone]);
         let italian = "393331234567@s.whatsapp.net";
-        app.contacts.insert(
-            italian.into(),
-            crate::model::Contact {
-                id: italian.into(),
-                ..Default::default()
-            },
-        );
+        app.contacts.insert(crate::model::Contact {
+            id: italian.into(),
+            ..Default::default()
+        });
         assert_eq!(search(&app, "333 123"), [italian]);
         assert_eq!(search(&app, "+39 333"), [italian]);
     }
@@ -3226,19 +3217,16 @@ mod tests {
             ("491500000004", "Eva"),
         ] {
             let id = format!("{number}@s.whatsapp.net");
-            app.contacts.insert(
-                id.clone(),
-                crate::model::Contact {
-                    id,
-                    full_name: Some(name.into()),
-                    ..Default::default()
-                },
-            );
+            app.contacts.insert(crate::model::Contact {
+                id,
+                full_name: Some(name.into()),
+                ..Default::default()
+            });
         }
         let names = |needle: &str| -> Vec<String> {
             super::contact_choices(&app, &crate::util::search_key(needle))
                 .into_iter()
-                .filter_map(|id| app.contacts[&id].full_name.clone())
+                .filter_map(|id| app.contacts.get(&id).and_then(|c| c.full_name.clone()))
                 .collect()
         };
         assert_eq!(names(""), ["Ada", "émile", "Eva", "Zoe"]);
@@ -3255,14 +3243,11 @@ mod tests {
         let (_directory, mut app) = forward_app();
         for index in 0..3_000 {
             let id = format!("5527{index:09}@s.whatsapp.net");
-            app.contacts.insert(
-                id.clone(),
-                crate::model::Contact {
-                    id,
-                    full_name: Some(format!("Contato Simões {index}")),
-                    ..Default::default()
-                },
-            );
+            app.contacts.insert(crate::model::Contact {
+                id,
+                full_name: Some(format!("Contato Simões {index}")),
+                ..Default::default()
+            });
         }
         for index in 0..3_000 {
             app.chats.push(Chat::new(

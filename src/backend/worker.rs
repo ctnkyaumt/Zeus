@@ -1497,7 +1497,9 @@ enum RuntimeEvent {
         succeeded: bool,
     },
     /// A contact's presence could not be asked for.
-    PresenceNotSubscribed { chat: ChatId },
+    PresenceNotSubscribed {
+        chat: ChatId,
+    },
     PreferencesRecovered {
         generation: u64,
         locks: bool,
@@ -12655,11 +12657,9 @@ impl Worker {
         let commands = self.commands.clone();
         tokio::spawn(async move {
             let kind = match admin_sender {
-                Some((sender, known_lid)) => {
-                    original_participant(&client, &jid, sender, known_lid)
-                        .await
-                        .map(|original_sender| RevokeType::Admin { original_sender })
-                }
+                Some((sender, known_lid)) => original_participant(&client, &jid, sender, known_lid)
+                    .await
+                    .map(|original_sender| RevokeType::Admin { original_sender }),
                 None => Ok(RevokeType::Sender),
             };
             let sent = match kind {
@@ -29103,7 +29103,7 @@ mod revoke_media_tests {
 
     #[test]
     fn our_revoke_keeps_the_file_and_original_until_whatsapp_accepts_it() {
-        let (worker, _, _, _) = receipt_tests::worker();
+        let (worker, events, _, _) = receipt_tests::worker();
         let cache = worker.dirs.media_cache_dir();
         std::fs::create_dir_all(&cache).unwrap();
         let file = cache.join("ours.jpg");

@@ -8812,7 +8812,10 @@ fn selection_can_revoke(
     for message in messages {
         if remaining.remove(message.id.as_str()) {
             if !(message.from_me || moderator && message.admin_revocable())
-                || matches!(message.content, Content::Revoked | Content::DisappearingTimer { .. })
+                || matches!(
+                    message.content,
+                    Content::Revoked | Content::DisappearingTimer { .. }
+                )
                 || now - message.timestamp > crate::app::REVOKE_WINDOW.as_secs() as i64
             {
                 return false;
@@ -9021,9 +9024,11 @@ fn context_menu(
     let can_edit = message.from_me
         && matches!(message.content, Content::Text { .. })
         && age <= crate::app::EDIT_WINDOW.as_secs() as i64;
-    let can_revoke = (message.from_me
-        || view.chat.can_manage_group() && message.admin_revocable())
-        && !matches!(message.content, Content::Revoked | Content::DisappearingTimer { .. })
+    let can_revoke = (message.from_me || view.chat.can_manage_group() && message.admin_revocable())
+        && !matches!(
+            message.content,
+            Content::Revoked | Content::DisappearingTimer { .. }
+        )
         && age <= crate::app::REVOKE_WINDOW.as_secs() as i64;
     // From the starred list the source chat is not on screen, and the
     // private reply starts from the group the reader is looking at.
@@ -13706,8 +13711,8 @@ fn recording_strip(app: &mut App, ui: &mut egui::Ui) {
                 let shown = &levels[levels.len().saturating_sub(count)..];
                 let wave = ui.painter().with_clip_rect(rect.expand2(vec2(0.0, 4.0)));
                 for (index, level) in shown.iter().enumerate() {
-                    let x = rect.right() - (shown.len() - index) as f32 * pitch + 1.0
-                        + slide * pitch;
+                    let x =
+                        rect.right() - (shown.len() - index) as f32 * pitch + 1.0 + slide * pitch;
                     wave.rect_filled(
                         Rect::from_center_size(
                             egui::pos2(x, rect.center().y),
@@ -14688,7 +14693,10 @@ mod tests {
             id: format!("{}synthetic", crate::model::CALL_ENTRY_PREFIX),
             ..member.clone()
         };
-        assert!(!call.admin_revocable(), "a call record never reached WhatsApp");
+        assert!(
+            !call.admin_revocable(),
+            "a call record never reached WhatsApp"
+        );
         let direct = Message {
             chat: "5511900000000@s.whatsapp.net".into(),
             ..member.clone()
@@ -15012,27 +15020,29 @@ END:VCARD"
         }
         let ctx = egui::Context::default();
         crate::theme::install(&ctx);
-        let mut row = message(Content::Interactive {
-            text: "Body\n\n• Reply".into(),
-            card: Some(Box::new(crate::model::InteractiveCard {
-                body: "Body".into(),
-                buttons: vec![crate::model::InteractiveButton {
-                    label: "Reply".into(),
-                    url: None,
-                    action: crate::model::InteractiveAction::Reply,
-                }],
-                document: Some(crate::model::InteractiveDocument {
-                    media: Media {
-                        mime: "application/pdf".into(),
-                        ..media(None, None)
-                    },
-                    file_name: "Invoice.pdf".into(),
-                    pages: Some(3),
-                }),
-                ..Default::default()
-            })),
-        });
-        row.chat = "1@s.whatsapp.net".into();
+        let mut row = Message {
+            content: Content::Interactive {
+                text: "Body\n\n• Reply".into(),
+                card: Some(Box::new(crate::model::InteractiveCard {
+                    body: "Body".into(),
+                    buttons: vec![crate::model::InteractiveButton {
+                        label: "Reply".into(),
+                        url: None,
+                        action: crate::model::InteractiveAction::Reply,
+                    }],
+                    document: Some(crate::model::InteractiveDocument {
+                        media: Media {
+                            mime: "application/pdf".into(),
+                            ..media(None, None)
+                        },
+                        file_name: "Invoice.pdf".into(),
+                        pages: Some(3),
+                    }),
+                    ..Default::default()
+                })),
+            },
+            ..crate::archive::tests::message("1@s.whatsapp.net", "m1", 0, false)
+        };
         let run = |row: &Message, events: Vec<egui::Event>| {
             let mut actions = Vec::new();
             let mut shapes = Vec::new();
@@ -16560,7 +16570,10 @@ mod reaction_tests {
                 "Ada\u{2069} \u{2067}Bo".to_owned()
             }
         });
-        assert_eq!(lines, vec!["😂: \u{2068}Ada Bo\u{2069}, \u{2068}You\u{2069}"]);
+        assert_eq!(
+            lines,
+            vec!["😂: \u{2068}Ada Bo\u{2069}, \u{2068}You\u{2069}"]
+        );
     }
 
     #[test]

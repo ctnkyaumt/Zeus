@@ -1874,7 +1874,9 @@ mod tests {
         );
         recorder.resume();
         assert!(recorder.so_far().is_none());
-        assert!(wait_for(|| recorder.levels().len() * voice::RATE as usize / 20 > before));
+        assert!(wait_for(|| recorder.levels().len() * voice::RATE as usize
+            / 20
+            > before));
         let take = recorder.finish().unwrap();
         assert!(take.len() > before);
         assert!(take.len() < before + voice::RATE as usize, "{}", take.len());

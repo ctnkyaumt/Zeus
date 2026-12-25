@@ -1417,7 +1417,10 @@ mod tests {
         assert_eq!(ffmpeg_size(1280, 720), (320, 180));
         assert_eq!(ffmpeg_size(200, 101), (200, 100));
         let (width, height) = ffmpeg_size(320, 100_000);
-        assert!(height <= MAX_IMAGE_SIDE && height.is_multiple_of(2), "{height}");
+        assert!(
+            height <= MAX_IMAGE_SIDE && height.is_multiple_of(2),
+            "{height}"
+        );
         assert!((1..=MAX_WIDTH).contains(&width));
         let (width, height) = ffmpeg_size(100_000, 1);
         assert_eq!((width, height), (MAX_WIDTH, 2));
