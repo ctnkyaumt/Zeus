@@ -6006,6 +6006,10 @@ fn message_copy_row(
         } if card.image.is_some() || card.carousel.iter().any(|card| card.image.is_some()) => {
             Some("[photo]".to_owned())
         }
+        Content::Interactive { .. } => message
+            .content
+            .document_name()
+            .map(|name| format!("[document: {name}]")),
         _ => None,
     };
     let reactions = if message.reactions.is_empty() {
@@ -9547,9 +9551,10 @@ fn content(
     // Add non-text messages to cross-message transcript copies.
     let has_body = match &message.content {
         Content::Text { .. } => true,
-        // Image-only cards and carousels without a body draw no text.
+        // Attachment-only cards and carousels without a body draw no text.
         Content::Interactive { card, .. } => card.as_ref().is_none_or(|card| {
-            !card.body.is_empty() || (card.image.is_none() && card.carousel.is_empty())
+            !card.body.is_empty()
+                || (card.image.is_none() && card.document.is_none() && card.carousel.is_empty())
         }),
         Content::Image { caption, .. }
         | Content::Video { caption, .. }
@@ -9588,21 +9593,46 @@ fn content(
                     return None;
                 }
             }
+            if let Some(document) = &card.document
+                && card.image.is_none()
+            {
+                document_row(
+                    ui,
+                    view,
+                    message,
+                    &document.media,
+                    &document.file_name,
+                    document.pages,
+                    width,
+                    actions,
+                );
+                if card.body.is_empty() {
+                    return None;
+                }
+                ui.add_space(4.0);
+            }
             let body = if card.body.is_empty() {
                 "Interactive message"
             } else {
                 &card.body
             };
-            rich_body(
-                ui,
-                view,
-                message,
-                body,
-                width,
-                footer_reserve,
-                Some(width),
-                actions,
-            )
+            let room = attachment_text_margin(&view.palette, message);
+            let width = (width - room.sum().x).max(0.0);
+            Frame::new()
+                .inner_margin(Margin { top: 0, ..room })
+                .show(ui, |ui| {
+                    rich_body(
+                        ui,
+                        view,
+                        message,
+                        body,
+                        width,
+                        footer_reserve,
+                        Some(width),
+                        actions,
+                    )
+                })
+                .inner
         }
         Content::Text { text, preview } => {
             if let Some(preview) = preview {
@@ -9751,20 +9781,7 @@ fn content(
             caption,
             pages,
         } => {
-            let mut detail = Vec::new();
-            detail.extend(page_count(view.locale, *pages));
-            detail.push(crate::util::bytes(media.size));
-            attachment(
-                ui,
-                view,
-                message,
-                media,
-                Icon::FileText,
-                file_name,
-                &detail.join(" · "),
-                width,
-                actions,
-            );
+            document_row(ui, view, message, media, file_name, *pages, width, actions);
             caption.as_ref().and_then(|caption| {
                 // Under the card, lined up with its icon and with the words
                 // of the text bubbles around it, with a text bubble's room
@@ -11347,6 +11364,33 @@ pub(super) fn page_count(locale: crate::i18n::Locale, pages: Option<u32>) -> Opt
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn document_row(
+    ui: &mut egui::Ui,
+    view: &View<'_>,
+    message: &Message,
+    media: &Media,
+    file_name: &str,
+    pages: Option<u32>,
+    width: f32,
+    actions: &mut Vec<Action>,
+) {
+    let mut detail = Vec::new();
+    detail.extend(page_count(view.locale, pages));
+    detail.push(crate::util::bytes(media.size));
+    attachment(
+        ui,
+        view,
+        message,
+        media,
+        Icon::FileText,
+        file_name,
+        &detail.join(" · "),
+        width,
+        actions,
+    );
+}
+
 /// Link preview with image, title, and description.
 fn preview_card(
     ui: &mut egui::Ui,
@@ -12737,7 +12781,7 @@ fn attachment(
     actions: &mut Vec<Action>,
 ) {
     let palette = view.palette;
-    let document = matches!(message.content, Content::Document { .. });
+    let document = message.content.document_name().is_some();
     // Named or typed as a PDF: the card shows it reads here.
     let pdf = document
         && (media.mime.eq_ignore_ascii_case("application/pdf")
@@ -13462,11 +13506,20 @@ fn voice_player(
         })
 }
 
-/// Voice-recording controls and live waveform.
+/// Voice-recording controls and live waveform. While paused, the take so
+/// far can be played back and scrubbed, and recording resumed.
 fn recording_strip(app: &mut App, ui: &mut egui::Ui) {
+    use crate::audio::State;
     let palette = app.palette;
-    let (elapsed, levels, listening) = match app.recording.as_ref() {
-        Some(recorder) => (recorder.elapsed(), recorder.levels(), recorder.listening()),
+    let locale = app.locale;
+    let (elapsed, levels, listening, paused, playback) = match app.recording.as_ref() {
+        Some(recorder) => (
+            recorder.elapsed(),
+            recorder.levels(),
+            recorder.listening(),
+            recorder.is_paused(),
+            recorder.playback(),
+        ),
         None => return,
     };
     // As tall as the one-line composer it replaces, so the field keeps its
@@ -13483,8 +13536,10 @@ fn recording_strip(app: &mut App, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
     let (entry, loudness, slide) = recording_motion(&ctx, &levels);
     // As in WhatsApp: discard at the start, the light and the time, the
-    // waveform across the rest, and send at the end. The row slides in from
-    // the right as it appears; only its drawing moves, never its layout.
+    // waveform across the rest, then pause and send at the end. Paused, the
+    // light gives way to playback, the time follows the waveform, and the
+    // microphone records again. The row slides in from the right as it
+    // appears; only its drawing moves, never its layout.
     let (row_rect, _) = ui.allocate_exact_size(
         vec2(ui.available_width().max(0.0), row_height),
         Sense::hover(),
@@ -13513,50 +13568,180 @@ fn recording_strip(app: &mut App, ui: &mut egui::Ui) {
                 crate::haptics::tap(crate::haptics::Feel::Alignment);
                 app.actions.push(Action::CancelRecording);
             }
-            // The light breathes while recording; while the microphone wakes
-            // it stays dim, and the time at zero.
-            let (dot, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
-            let light = if listening {
-                let (scale, opacity) = recording_breath(ctx.input(|input| input.time) as f32);
-                (palette.danger.gamma_multiply(opacity), 5.0 * scale)
+            let time = theme::tabular(fastframe_fonts::Weight::Medium, 14.0);
+            if paused {
+                let (icon, label) = if playback.state == State::Playing {
+                    (Icon::Pause, crate::i18n::gettext(locale, "Pause playback"))
+                } else {
+                    (Icon::Play, crate::i18n::gettext(locale, "Play recording"))
+                };
+                if theme::circle_button(
+                    ui,
+                    icon,
+                    button,
+                    palette.surface,
+                    palette.surface_hover,
+                    palette.text,
+                    &label,
+                )
+                .clicked()
+                {
+                    app.actions.push(Action::PlayRecording);
+                }
             } else {
-                (palette.secondary.gamma_multiply(0.5), 5.0)
-            };
-            ui.painter().circle_filled(dot.center(), light.1, light.0);
-            theme::text(
-                ui,
-                crate::util::duration(elapsed.as_secs() as u32),
-                theme::tabular(fastframe_fonts::Weight::Medium, 14.0),
-                palette.text,
-            );
-            // Recent audio levels, newest on the right against send.
+                // The light breathes while recording; while the microphone
+                // wakes it stays dim, and the time at zero.
+                let (dot, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
+                let light = if listening {
+                    let (scale, opacity) = recording_breath(ctx.input(|input| input.time) as f32);
+                    (palette.danger.gamma_multiply(opacity), 5.0 * scale)
+                } else {
+                    (palette.secondary.gamma_multiply(0.5), 5.0)
+                };
+                ui.painter().circle_filled(dot.center(), light.1, light.0);
+                theme::text(
+                    ui,
+                    crate::util::duration(elapsed.as_secs() as u32),
+                    time.clone(),
+                    palette.text,
+                );
+            }
             let spacing = ui.spacing().item_spacing.x;
-            let wave_width = (ui.available_width() - button - spacing).max(0.0);
-            let (rect, _) = ui.allocate_exact_size(vec2(wave_width, 28.0), Sense::hover());
+            // Paused, the time sits between the waveform and the controls.
+            let shown_time = if matches!(playback.state, State::Playing | State::Paused) {
+                playback.position
+            } else {
+                elapsed
+            };
+            let time_text = crate::util::duration(shown_time.as_secs() as u32);
+            let time_width = if paused {
+                ui.painter()
+                    .layout_no_wrap(time_text.clone(), time.clone(), palette.text)
+                    .size()
+                    .x
+                    + spacing
+            } else {
+                0.0
+            };
+            let wave_width =
+                (ui.available_width() - 2.0 * (button + spacing) - time_width).max(0.0);
+            let sense = if paused {
+                Sense::click()
+            } else {
+                Sense::hover()
+            };
+            let (rect, response) = ui.allocate_exact_size(vec2(wave_width, 28.0), sense);
             ui.ctx()
                 .data_mut(|data| data.insert_temp(recording_wave_id(), rect));
             let pitch = 3.0;
             let count = (rect.width() / pitch).floor() as usize;
-            let shown = &levels[levels.len().saturating_sub(count)..];
-            // The newest bar slides in from the right by the share of its
-            // interval not yet elapsed, so bars glide rather than step.
-            let wave = ui.painter().with_clip_rect(rect.expand2(vec2(0.0, 4.0)));
-            for (index, level) in shown.iter().enumerate() {
-                let height = 2.0_f32 + (level * 4.0).min(1.0) * 24.0;
-                let x = rect.right() - (shown.len() - index) as f32 * pitch + 1.0 + slide * pitch;
-                wave.rect_filled(
-                    Rect::from_center_size(egui::pos2(x, rect.center().y), vec2(2.0, height)),
-                    1.0,
-                    palette.accent,
+            let bar = |level: f32| 2.0_f32 + (level * 4.0).min(1.0) * 24.0;
+            if paused {
+                // The whole take across the width, the part played in accent.
+                let fraction = if playback.total > Duration::ZERO {
+                    playback.position.as_secs_f32() / playback.total.as_secs_f32()
+                } else {
+                    0.0
+                };
+                let played_until = rect.left() + fraction * rect.width();
+                let active = matches!(playback.state, State::Playing | State::Paused);
+                let quiet = palette.secondary.gamma_multiply(0.7);
+                if count > 0 && !levels.is_empty() {
+                    for index in 0..count {
+                        let from = index * levels.len() / count;
+                        let to = ((index + 1) * levels.len() / count).max(from + 1);
+                        let level = levels[from..to.min(levels.len())]
+                            .iter()
+                            .fold(0.0_f32, |peak, level| peak.max(*level));
+                        let x = rect.left() + index as f32 * pitch + 1.0;
+                        let colour = if active && x <= played_until {
+                            palette.accent
+                        } else {
+                            quiet
+                        };
+                        ui.painter().rect_filled(
+                            Rect::from_center_size(
+                                egui::pos2(x, rect.center().y),
+                                vec2(2.0, bar(level)),
+                            ),
+                            1.0,
+                            colour,
+                        );
+                    }
+                }
+                if active && rect.width() >= 10.0 {
+                    let knob = played_until.clamp(rect.left() + 5.0, rect.right() - 5.0);
+                    ui.painter().circle_filled(
+                        egui::pos2(knob, rect.center().y),
+                        5.0,
+                        palette.accent,
+                    );
+                }
+                let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                if response.clicked()
+                    && let Some(pointer) = response.interact_pointer_pos()
+                    && rect.width() > 0.0
+                {
+                    let fraction = ((pointer.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+                    app.actions.push(Action::SeekRecording(fraction));
+                }
+                theme::text(ui, time_text, time, palette.text);
+                if theme::circle_button(
+                    ui,
+                    Icon::Mic,
+                    button,
+                    palette.surface,
+                    palette.surface_hover,
+                    palette.danger,
+                    &crate::i18n::gettext(locale, "Resume recording"),
+                )
+                .clicked()
+                {
+                    app.actions.push(Action::ResumeRecording);
+                }
+            } else {
+                // Recent audio levels, newest on the right against pause.
+                // The newest bar slides in from the right by the share of its
+                // interval not yet elapsed, so bars glide rather than step.
+                let shown = &levels[levels.len().saturating_sub(count)..];
+                let wave = ui.painter().with_clip_rect(rect.expand2(vec2(0.0, 4.0)));
+                for (index, level) in shown.iter().enumerate() {
+                    let x = rect.right() - (shown.len() - index) as f32 * pitch + 1.0
+                        + slide * pitch;
+                    wave.rect_filled(
+                        Rect::from_center_size(
+                            egui::pos2(x, rect.center().y),
+                            vec2(2.0, bar(*level)),
+                        ),
+                        1.0,
+                        palette.accent,
+                    );
+                }
+                // Nothing to pause until the microphone delivers sound.
+                let pause = ui
+                    .add_enabled_ui(listening, |ui| {
+                        theme::circle_button(
+                            ui,
+                            Icon::Pause,
+                            button,
+                            palette.surface,
+                            palette.surface_hover,
+                            palette.text,
+                            &crate::i18n::gettext(locale, "Pause recording"),
+                        )
+                    })
+                    .inner;
+                if pause.clicked() {
+                    app.actions.push(Action::PauseRecording);
+                }
+                // A soft circle behind send swells with the voice.
+                let glow_center = egui::pos2(ui.cursor().min.x + button / 2.0, rect.center().y);
+                ui.painter().circle_filled(
+                    glow_center,
+                    button / 2.0 * (1.0 + 0.35 * loudness),
+                    palette.accent.gamma_multiply(0.25),
                 );
             }
-            // A soft circle behind send swells with the voice.
-            let glow_center = egui::pos2(ui.cursor().min.x + button / 2.0, rect.center().y);
-            ui.painter().circle_filled(
-                glow_center,
-                button / 2.0 * (1.0 + 0.35 * loudness),
-                palette.accent.gamma_multiply(0.25),
-            );
             if theme::circle_button(
                 ui,
                 Icon::Send,
@@ -13713,9 +13898,12 @@ fn selection_bar(app: &mut App, ui: &mut egui::Ui, chat: &str, selected: &[Strin
 /// a crafted name cannot point the dialog somewhere else, and invisible
 /// controls so it cannot disguise its extension.
 pub(crate) fn attachment_name(content: &Content, path: &Path) -> String {
-    let name = match content {
-        Content::Document { file_name, .. } if !file_name.trim().is_empty() => file_name.clone(),
-        _ => path
+    let name = match content
+        .document_name()
+        .filter(|name| !name.trim().is_empty())
+    {
+        Some(file_name) => file_name.to_owned(),
+        None => path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| "attachment".to_owned()),
@@ -14811,6 +14999,131 @@ END:VCARD"
             "invoice_fdp.scr"
         );
         assert_eq!(attachment_name(&document("  "), cached), "abc123.pdf");
+    }
+
+    #[test]
+    fn interactive_document_draws_the_filename_and_uses_download_and_open_actions() {
+        fn drawn(shape: &egui::Shape, text: &str) -> bool {
+            match shape {
+                egui::Shape::Text(label) => label.galley.text() == text,
+                egui::Shape::Vec(shapes) => shapes.iter().any(|shape| drawn(shape, text)),
+                _ => false,
+            }
+        }
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut row = message(Content::Interactive {
+            text: "Body\n\n• Reply".into(),
+            card: Some(Box::new(crate::model::InteractiveCard {
+                body: "Body".into(),
+                buttons: vec![crate::model::InteractiveButton {
+                    label: "Reply".into(),
+                    url: None,
+                    action: crate::model::InteractiveAction::Reply,
+                }],
+                document: Some(crate::model::InteractiveDocument {
+                    media: Media {
+                        mime: "application/pdf".into(),
+                        ..media(None, None)
+                    },
+                    file_name: "Invoice.pdf".into(),
+                    pages: Some(3),
+                }),
+                ..Default::default()
+            })),
+        });
+        row.chat = "1@s.whatsapp.net".into();
+        let run = |row: &Message, events: Vec<egui::Event>| {
+            let mut actions = Vec::new();
+            let mut shapes = Vec::new();
+            with_still_view(|view| {
+                let view = View {
+                    auto_download: crate::settings::AutoDownload::default(),
+                    ..*view
+                };
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            vec2(600.0, 500.0),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        bubble(
+                            ui,
+                            &view,
+                            row,
+                            None,
+                            RunPlace {
+                                show_sender: false,
+                                show_avatar: false,
+                                tailed: false,
+                                first_in_run: true,
+                                last_in_run: true,
+                                last_outgoing: false,
+                                shows_time: false,
+                            },
+                            false,
+                            &mut actions,
+                        );
+                    },
+                );
+                output.textures_delta.clear();
+                shapes = output.shapes;
+            });
+            (actions, shapes)
+        };
+        let (_, shapes) = run(&row, Vec::new());
+        for text in ["Invoice.pdf", "3 pages · 1 B", "Body", "Reply"] {
+            assert!(
+                shapes.iter().any(|shape| drawn(&shape.shape, text)),
+                "{text}"
+            );
+        }
+        run(&row, Vec::new());
+        let id = bubble_id(&row.chat, &row.id);
+        let rect = ctx
+            .data(|data| data.get_temp::<Rect>(id.with("card")))
+            .unwrap();
+        assert!(
+            ctx.data(|data| data.get_temp::<Rect>(id.with(("interactive-button", 0usize))))
+                .is_some()
+        );
+        let press = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let pos = rect.center();
+        run(&row, vec![egui::Event::PointerMoved(pos), press(pos, true)]);
+        let actions = run(&row, vec![press(pos, false)]).0;
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                Action::Download {
+                    manual: true,
+                    card: None,
+                    chat,
+                    message,
+                } if chat == &row.chat && message == &row.id
+            )),
+            "{actions:?}"
+        );
+        let path = PathBuf::from("/synthetic/invoice.pdf");
+        row.content.media_mut().unwrap().path = Some(path.clone());
+        run(&row, vec![egui::Event::PointerMoved(pos), press(pos, true)]);
+        let actions = run(&row, vec![press(pos, false)]).0;
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                Action::ViewDocument { path: opened, .. } if opened == &path
+            )),
+            "{actions:?}"
+        );
+        assert_eq!(attachment_name(&row.content, &path), "Invoice.pdf");
     }
 
     /// Builds synthetic attachment metadata for media-state and album regression tests.
@@ -17172,12 +17485,14 @@ mod reaction_tests {
                     body: String::new(),
                     buttons: Vec::new(),
                     image: None,
+                    document: None,
                     needs_phone: false,
                     carousel: vec![
                         crate::model::InteractiveCard {
                             body: card_text.into(),
                             buttons: Vec::new(),
                             image: None,
+                            document: None,
                             needs_phone: false,
                             carousel: Vec::new(),
                             thumbnail: None,
@@ -17186,6 +17501,7 @@ mod reaction_tests {
                             body: clipped_text.into(),
                             buttons: Vec::new(),
                             image: None,
+                            document: None,
                             needs_phone: false,
                             carousel: Vec::new(),
                             thumbnail: None,

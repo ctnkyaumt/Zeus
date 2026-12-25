@@ -1561,6 +1561,51 @@ fn interactive_sample(app: &mut App, with_image: bool) {
     app.scroll_to_bottom = true;
 }
 
+fn interactive_document_sample(app: &mut App) {
+    use crate::model::{
+        InteractiveAction, InteractiveButton, InteractiveCard, InteractiveDocument,
+    };
+    interactive_sample(app, false);
+    let id = SAMPLES[0].id;
+    let body = "Your workshop notes are ready. Keep a copy for the next session.";
+    let c = app.conversations.get_mut(id).unwrap();
+    c.messages.truncate(1);
+    c.messages[0].content = Content::Interactive {
+        text: format!("{body}\n\n• View details"),
+        card: Some(Box::new(InteractiveCard {
+            body: body.into(),
+            buttons: vec![InteractiveButton {
+                label: "View details".into(),
+                url: Some("https://example.com/workshops".into()),
+                action: InteractiveAction::Unavailable,
+            }],
+            document: Some(InteractiveDocument {
+                media: media("application/pdf", 482_113, None, None),
+                file_name: "Workshop notes.pdf".into(),
+                pages: Some(3),
+            }),
+            ..Default::default()
+        })),
+    };
+    c.messages.push(message(
+        id,
+        "interactive-document-only",
+        false,
+        crate::util::now() - 60,
+        Content::Interactive {
+            text: "Document: Workshop resources.zip".into(),
+            card: Some(Box::new(InteractiveCard {
+                document: Some(InteractiveDocument {
+                    media: media("application/zip", 21_804, None, None),
+                    file_name: "Workshop resources.zip".into(),
+                    pages: None,
+                }),
+                ..Default::default()
+            })),
+        },
+    ));
+}
+
 /// The first chat with only its last two messages: a conversation shorter
 /// than the view, which sits at its bottom.
 fn short_chat_sample(app: &mut App) {
@@ -2368,6 +2413,7 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
             }
             "chat-header-menu" => app.open_header_menu = app.open_chat.clone(),
             "interactive-actions" => interactive_actions_sample(app),
+            "interactive-document" => interactive_document_sample(app),
             "interactive-list" => interactive_list_sample(app),
             "interactive-list-dialog" => {
                 interactive_list_sample(app);
@@ -2900,11 +2946,35 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
             // The call surface itself: the incoming call waiting to be answered, and a call that
             // has been up for a few minutes.
             "call" => call_sample(app, true, false),
-            // A call link from a message asks before joining, voice or video.
-            "call-link-confirm" | "call-link-confirm-video" => {
+            // A call rings while a proxy is set: the prompt says the call
+            // goes around it.
+            "call-proxy" | "call-proxy-asked" => {
+                let proxy = [1; 32];
+                app.proxy_for_calls = Some(Some(proxy));
+                call_sample(app, true, false);
+                if part == "call-proxy-asked" {
+                    app.call_proxy_asked = app.call.as_ref().map(|call| (call.generation, proxy));
+                }
+            }
+            // Placing a call while a proxy is set asks first.
+            "call-without-proxy" => {
+                let proxy = [1; 32];
+                app.proxy_for_calls = Some(Some(proxy));
+                app.dialog = Some(Dialog::ConfirmCallWithoutProxy {
+                    chat: JONAS.to_owned(),
+                    video: false,
+                    proxy,
+                });
+            }
+            // A call link from a message asks before joining, voice or
+            // video, and with a proxy set says the call goes around it.
+            "call-link-confirm" | "call-link-confirm-video" | "call-link-confirm-proxy" => {
+                let proxy = (part == "call-link-confirm-proxy").then_some([1; 32]);
+                app.proxy_for_calls = Some(proxy);
                 app.dialog = Some(Dialog::ConfirmJoinCallLink {
                     token: "AbCdEf1234567890".to_owned(),
                     video: part == "call-link-confirm-video",
+                    proxy,
                 });
             }
             "call-active" => call_sample(app, false, false),
@@ -4062,6 +4132,9 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                 }
             }
             "recording" => app.recording = Some(crate::audio::Recorder::rehearsal()),
+            "recording-paused" => {
+                app.recording = Some(crate::audio::Recorder::paused_rehearsal());
+            }
             // A PDF sent in the demo chat, open in the viewer; with
             // `pdf-search`, searching it.
             "pdf" | "pdf-search" => pdf_sample(app, part == "pdf-search", true),
@@ -5419,6 +5492,39 @@ mod tests {
                 "{case}"
             );
         }
+    }
+
+    #[test]
+    fn interactive_document_demo_draws_files_and_preserves_the_body() {
+        let mut app = app();
+        apply_flags(&mut app, Some("interactive-document"));
+        app.locale = crate::i18n::Locale::German;
+        let mut document = app.conversations[SAMPLES[0].id].messages[1].clone();
+        assert_eq!(
+            app.message_text(&document),
+            "Dokument: Workshop resources.zip"
+        );
+        if let Content::Interactive { text, .. } = &mut document.content {
+            *text = "Document: Invoice@12345.pdf".into();
+        }
+        app.me = Some("12345@s.whatsapp.net".into());
+        assert_eq!(app.message_text(&document), "Dokument: Invoice@12345.pdf");
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        render(&mut app, &ctx);
+        let rows = app.copy_rows.lock().unwrap();
+        assert!(
+            rows.iter()
+                .any(|row| row.body.contains("Your workshop notes are ready"))
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.marker.as_deref() == Some("[document: Workshop notes.pdf]"))
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.marker.as_deref() == Some("[document: Workshop resources.zip]"))
+        );
     }
 
     #[test]
@@ -7044,6 +7150,7 @@ mod tests {
             "keyring",
             "interactive",
             "interactive-actions",
+            "interactive-document",
             "interactive-media",
             "interactive-list",
             "interactive-list-dialog",
@@ -7217,6 +7324,7 @@ mod tests {
             "voice",
             "voice,voice-menu",
             "recording",
+            "recording-paused",
             "preview",
             "preview-group",
             "pdf",
@@ -7241,6 +7349,9 @@ mod tests {
             "call-bubbles",
             "call-bubbles,light",
             "call",
+            "call-proxy",
+            "call-proxy-asked",
+            "call-without-proxy",
             "call-active",
             "call-outgoing",
             "call-connecting",
@@ -7259,6 +7370,7 @@ mod tests {
             "call-link",
             "call-link-confirm",
             "call-link-confirm-video",
+            "call-link-confirm-proxy",
             "calls-link",
             "call-video",
             "call-video,light",
@@ -7305,6 +7417,37 @@ mod tests {
                 },
             );
             output.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn incoming_proxy_confirmation_fits_the_minimum_window_at_150_percent() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        app.locale = crate::i18n::Locale::English;
+        app.settings.zoom = 1.5;
+        apply_flags(&mut app, Some("call-proxy-asked"));
+        // egui receives the window size in points after applying the zoom.
+        let size = egui::vec2(400.0, 300.0) / app.settings.zoom;
+        render_sized(&mut app, &ctx, size);
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            },
+            |ui| app.frame_ui(ui),
+        );
+        let warning = crate::ui::dialogs::proxy_skipped_by_calls(app.locale);
+        for label in [warning.as_str(), "Decline", "Answer anyway"] {
+            assert!(
+                output.shapes.iter().any(|clipped| matches!(
+                    &clipped.shape,
+                    egui::Shape::Text(text) if text.galley.text() == label
+                        && clipped.clip_rect.contains_rect(text.visual_bounding_rect())
+                )),
+                "{label:?} should be fully visible"
+            );
         }
     }
 
@@ -20907,6 +21050,43 @@ mod tests {
             .data(|data| data.get_temp::<egui::Rect>(crate::ui::conversation::recording_wave_id()))
             .expect("the recorder is drawn");
         // The window is 1180 points wide; the old strip stopped at 150.
+        assert!(
+            wave.width() > 400.0,
+            "the waveform is {} wide",
+            wave.width()
+        );
+    }
+
+    #[test]
+    fn a_paused_recording_offers_playback_resume_and_send() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        app.recording = Some(crate::audio::Recorder::rehearsal());
+        let labels = accessible_labels(&mut app, &ctx);
+        for label in ["Discard", "Pause recording", "Send"] {
+            assert!(
+                labels.iter().any(|text| text == label),
+                "{label} in {labels:?}"
+            );
+        }
+        assert!(!labels.iter().any(|text| text == "Play recording"));
+        app.recording = Some(crate::audio::Recorder::paused_rehearsal());
+        let labels = accessible_labels(&mut app, &ctx);
+        for label in ["Discard", "Play recording", "Resume recording", "Send"] {
+            assert!(
+                labels.iter().any(|text| text == label),
+                "{label} in {labels:?}"
+            );
+        }
+        assert!(!labels.iter().any(|text| text == "Pause recording"));
+        // The whole take spreads across the field, between the controls.
+        for _ in 0..3 {
+            frame_sized(&mut app, &ctx, 780.0, Vec::new());
+        }
+        let wave = ctx
+            .data(|data| data.get_temp::<egui::Rect>(crate::ui::conversation::recording_wave_id()))
+            .expect("the paused recorder is drawn");
         assert!(
             wave.width() > 400.0,
             "the waveform is {} wide",

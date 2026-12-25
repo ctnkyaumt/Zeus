@@ -1185,6 +1185,9 @@ pub struct InteractiveCard {
     pub body: String,
     pub buttons: Vec<InteractiveButton>,
     pub image: Option<Media>,
+    /// The message's own document; carousel cards remain image-only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document: Option<InteractiveDocument>,
     /// Unrenderable attachments, forms, or missing message text.
     pub needs_phone: bool,
     /// Independent carousel cards, in wire order. No protocol ids or keys.
@@ -1192,6 +1195,14 @@ pub struct InteractiveCard {
     pub carousel: Vec<InteractiveCard>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thumbnail: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct InteractiveDocument {
+    pub media: Media,
+    pub file_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pages: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1461,7 +1472,10 @@ impl Content {
     /// a preview is built from the same set.
     fn searchable_fields(&self) -> Vec<&str> {
         match self {
-            Self::Text { text, .. } | Self::Interactive { text, .. } => vec![text],
+            Self::Text { text, .. } => vec![text],
+            Self::Interactive { text, .. } => std::iter::once(text.as_str())
+                .chain(self.document_name())
+                .collect(),
             Self::Image { caption, .. } | Self::Video { caption, .. } => {
                 caption.as_deref().into_iter().collect()
             }
@@ -1477,6 +1491,20 @@ impl Content {
             Self::Contact { display_name, .. } => vec![display_name],
             Self::Location { name, .. } => name.as_deref().into_iter().collect(),
             _ => Vec::new(),
+        }
+    }
+
+    /// The sender's name for a standalone or interactive document.
+    pub fn document_name(&self) -> Option<&str> {
+        match self {
+            Self::Document { file_name, .. } => Some(file_name),
+            Self::Interactive {
+                card: Some(card), ..
+            } => card
+                .document
+                .as_ref()
+                .map(|document| document.file_name.as_str()),
+            _ => None,
         }
     }
 
@@ -1539,7 +1567,13 @@ impl Content {
     /// Whether [`Self::summary`] starts with a content label such as "Photo"
     /// rather than the message's own text.
     pub fn labelled(&self) -> bool {
-        !matches!(self, Self::Text { .. } | Self::Interactive { .. })
+        match self {
+            Self::Interactive {
+                card: Some(card), ..
+            } => card.document.is_some() && card.body.is_empty() && card.buttons.is_empty(),
+            Self::Text { .. } | Self::Interactive { .. } => false,
+            _ => true,
+        }
     }
 
     /// [`Self::summary`] with its content label in `locale`.
@@ -1672,7 +1706,10 @@ impl Content {
             | Self::Sticker { media, .. } => Some(media),
             Self::Interactive {
                 card: Some(card), ..
-            } => card.image.as_ref(),
+            } => card
+                .image
+                .as_ref()
+                .or_else(|| card.document.as_ref().map(|document| &document.media)),
             _ => None,
         }
     }
@@ -1901,7 +1938,10 @@ impl Content {
             | Self::Sticker { media, .. } => Some(media),
             Self::Interactive {
                 card: Some(card), ..
-            } => card.image.as_mut(),
+            } => card
+                .image
+                .as_mut()
+                .or_else(|| card.document.as_mut().map(|document| &mut document.media)),
             _ => None,
         }
     }
@@ -2933,12 +2973,20 @@ pub enum Dialog {
         chat: ChatId,
         member: ChatId,
     },
+    /// Asks before placing a call while a proxy is set: call audio and
+    /// video travel over UDP straight to WhatsApp's relays, around it.
+    ConfirmCallWithoutProxy {
+        chat: ChatId,
+        video: bool,
+        proxy: crate::proxy::CallProxyKey,
+    },
     /// Asks before joining a call link, whose text or button may say
     /// something else, since joining turns on the microphone (and the
     /// camera for a video link).
     ConfirmJoinCallLink {
         token: String,
         video: bool,
+        proxy: Option<crate::proxy::CallProxyKey>,
     },
 }
 
@@ -3171,6 +3219,12 @@ pub enum Action {
     StartCall(ChatId),
     /// Starts a video call with the chat: the person, or everyone in a group.
     StartVideoCall(ChatId),
+    /// Places a call the reader agreed may skip the proxy.
+    CallWithoutProxy {
+        chat: ChatId,
+        video: bool,
+        proxy: crate::proxy::CallProxyKey,
+    },
     /// Picks a call history row on the Calls page: its chat opens beside the
     /// list at the call, with the chat's own call buttons in its header.
     /// Carries the row's first call, which picks the row out.
@@ -3182,6 +3236,8 @@ pub enum Action {
     ShowNewCall(bool),
     /// Answers the ringing incoming call.
     AnswerCall,
+    /// Confirms answering this generation around the proxy.
+    AnswerCallWithoutProxy(u64, crate::proxy::CallProxyKey),
     /// Declines the ringing incoming call.
     DeclineCall,
     /// Ends the current call.
@@ -3357,6 +3413,14 @@ pub enum Action {
     StartRecording,
     CancelRecording,
     SendRecording,
+    /// Pauses the voice recording, keeping what it has so far, or records
+    /// again after a pause.
+    PauseRecording,
+    ResumeRecording,
+    /// Plays or pauses what a paused recording has so far.
+    PlayRecording,
+    /// Plays a paused recording from a fraction from 0 to 1.
+    SeekRecording(f32),
     /// Drops a voice message the worker refused to send.
     DiscardUnsentVoice,
     /// Opens a downloaded image in ZapFast's native preview. Only the file
@@ -3433,6 +3497,7 @@ pub enum Action {
     JoinCallLink {
         token: String,
         video: bool,
+        proxy: Option<crate::proxy::CallProxyKey>,
     },
     CopyText(String),
     CopyImage(PathBuf),

@@ -427,6 +427,7 @@ const SEARCHED_TEXT: &str = "lower(
     coalesce(json_extract(content, '$.text'), '') || char(10) ||
     coalesce(json_extract(content, '$.caption'), '') || char(10) ||
     coalesce(json_extract(content, '$.file_name'), '') || char(10) ||
+    coalesce(json_extract(content, '$.card.document.file_name'), '') || char(10) ||
     coalesce(json_extract(content, '$.question'), '') || char(10) ||
     coalesce(json_extract(content, '$.display_name'), '') || char(10) ||
     coalesce(json_extract(content, '$.name'), '')
@@ -1386,7 +1387,8 @@ impl Archive {
     pub fn media_paths(&self) -> Result<Vec<(String, String, std::path::PathBuf)>> {
         let mut statement = self.connection.prepare(
             "SELECT chat, id, coalesce(json_extract(content, '$.media.path'),
-                 json_extract(content, '$.card.image.path')) AS path
+                 json_extract(content, '$.card.image.path'),
+                 json_extract(content, '$.card.document.media.path')) AS path
              FROM messages WHERE path IS NOT NULL",
         )?;
         let rows = statement.query_map([], |row| {
@@ -2643,7 +2645,8 @@ impl Archive {
     }
 
     /// Whether a message other than `id` in the JSON list `chats` points at
-    /// `file`, as an attachment, a card or carousel picture, or a motion clip.
+    /// `file`, as an attachment, a card picture or document, a carousel
+    /// picture, or a motion clip.
     fn file_used_outside(&self, chats: &str, id: &str, file: &Path) -> Result<bool> {
         self.connection
             .prepare_cached(
@@ -2651,6 +2654,7 @@ impl Archive {
                      WHERE NOT (id = ?2 AND chat IN (SELECT value FROM json_each(?1)))
                        AND (json_extract(content, '$.media.path') = ?3
                             OR json_extract(content, '$.card.image.path') = ?3
+                            OR json_extract(content, '$.card.document.media.path') = ?3
                             OR json_extract(content, '$.motion.path') = ?3
                             OR EXISTS (SELECT 1 FROM json_each(content, '$.card.carousel') c
                                        WHERE json_extract(c.value, '$.image.path') = ?3)))",
@@ -2659,13 +2663,15 @@ impl Archive {
     }
 
     /// Attachment paths of the messages matching `filter` (over `messages m`),
-    /// including an interactive card's image and each carousel card's image.
+    /// including an interactive card's image or document and each carousel card's image.
     fn cached_media(&self, filter: &str, params: impl rusqlite::Params) -> Result<Vec<PathBuf>> {
         let mut statement = self.connection.prepare(&format!(
             "SELECT file FROM (
                  SELECT json_extract(m.content, '$.media.path') AS file FROM messages m WHERE {filter}
                  UNION ALL
                  SELECT json_extract(m.content, '$.card.image.path') FROM messages m WHERE {filter}
+                 UNION ALL
+                 SELECT json_extract(m.content, '$.card.document.media.path') FROM messages m WHERE {filter}
                  UNION ALL
                  SELECT json_extract(m.content, '$.motion.path') FROM messages m WHERE {filter}
                  UNION ALL

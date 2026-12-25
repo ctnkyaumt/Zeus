@@ -771,6 +771,9 @@ pub struct App {
     /// Demo/test: keep the selection bar's delete menu open.
     #[cfg(any(test, feature = "demo"))]
     pub open_selection_delete_menu: bool,
+    /// Demo/test: override the effective proxy key for call warnings.
+    #[cfg(any(test, feature = "demo"))]
+    pub proxy_for_calls: Option<Option<crate::proxy::CallProxyKey>>,
     /// Emoji-grid header to scroll into view.
     pub emoji_jump: Option<&'static str>,
     /// Attachments pending in the composer.
@@ -1032,6 +1035,8 @@ pub struct App {
     /// takes seconds, and the call keeps ringing on screen until it is up, so
     /// Accept stays disabled meanwhile and a second click is not sent.
     call_answering: Option<u64>,
+    /// The incoming call and proxy waiting for explicit confirmation.
+    pub(crate) call_proxy_asked: Option<(u64, crate::proxy::CallProxyKey)>,
     /// The ringback and ringtone, played on the default output in the real
     /// app and only tracked in tests and demos.
     call_tones: crate::call_tones::Tones,
@@ -1192,6 +1197,8 @@ pub(crate) struct AttachmentDraft {
     pub(crate) pending: Vec<Staged>,
     pub(crate) view_once: bool,
     quoting: Option<crate::model::ReplyTarget>,
+    /// A voice recording left unsent, paused.
+    recording: Option<Recorder>,
 }
 
 /// Localizes known number-lookup failures while preserving unknown failure details.
@@ -1532,6 +1539,7 @@ impl App {
             .min(accounts.len() - 1);
         let mut app = Self::with_accounts(dirs, settings, roster, accounts, active, waker.clone());
         app.proxy_keyring = proxy_keyring;
+        app.clear_stale_call_proxy();
         app.pauses_media = true;
         #[cfg(windows)]
         {
@@ -1786,6 +1794,8 @@ impl App {
             open_member_menu: None,
             #[cfg(any(test, feature = "demo"))]
             open_selection_delete_menu: false,
+            #[cfg(any(test, feature = "demo"))]
+            proxy_for_calls: None,
             emoji_jump: None,
             pending: Vec::new(),
             pending_view_once: false,
@@ -1903,6 +1913,7 @@ impl App {
             call_notified: None,
             call_rings: None,
             call_answering: None,
+            call_proxy_asked: None,
             call_tones: Default::default(),
             call_dismissed: None,
             call_cancel: None,
@@ -2073,10 +2084,12 @@ impl App {
             self.pending = attachments.pending;
             self.pending_view_once = attachments.view_once;
             self.reply_to = attachments.quoting;
+            self.recording = attachments.recording;
         } else {
             self.composer.clear();
             self.composer_mentions.clear();
             self.pending_view_once = false;
+            self.recording = None;
         }
         self.focus_composer = self.open_chat.is_some();
     }
@@ -3582,6 +3595,9 @@ impl App {
     /// One-line plain-text message summary with resolved mentions.
     pub fn message_text(&self, message: &Message) -> String {
         match &message.content {
+            Content::Interactive { .. } if message.content.labelled() => {
+                message.summary_in(self.locale)
+            }
             Content::Text { text, .. } | Content::Interactive { text, .. } => {
                 crate::markup::plain(text, &self.mention_list(message))
             }
@@ -4026,7 +4042,7 @@ impl App {
             || self
                 .attachment_drafts
                 .get(chat)
-                .is_some_and(|draft| !draft.pending.is_empty())
+                .is_some_and(|draft| !draft.pending.is_empty() || draft.recording.is_some())
     }
 
     /// Opening a draft keeps its priority until the reader leaves. New
@@ -4043,7 +4059,9 @@ impl App {
     /// message is not a draft.
     fn has_draft(&self, chat: &str) -> bool {
         if self.open_chat.as_deref() == Some(chat) {
-            (self.editing.is_none() && !self.composer.trim().is_empty()) || !self.pending.is_empty()
+            (self.editing.is_none() && !self.composer.trim().is_empty())
+                || !self.pending.is_empty()
+                || self.recording.is_some()
         } else {
             self.parked_draft(chat)
         }
@@ -4064,7 +4082,11 @@ impl App {
         if !line.is_empty() {
             return Some(line);
         }
-        let attachment = &self.attachment_drafts.get(chat)?.pending.first()?.item;
+        let draft = self.attachment_drafts.get(chat)?;
+        if draft.recording.is_some() {
+            return Some(crate::i18n::gettext(self.locale, "Voice message").into_owned());
+        }
+        let attachment = &draft.pending.first()?.item;
         Some(match attachment {
             Pending::File(path) | Pending::Document(path) => path.file_name().map_or_else(
                 || "📎".to_owned(),
@@ -6831,6 +6853,7 @@ impl App {
             self.close_chat_search();
             self.close_info();
             self.reply_to = attachments.quoting;
+            self.recording = attachments.recording;
             self.editing = None;
             // A starred row's pending quote belongs to its own chat too.
             if self
@@ -7277,22 +7300,30 @@ impl App {
         (text, mentions)
     }
 
-    /// Parks staged attachments, and the reply they carry, before leaving a
-    /// chat or account. A reply without attachments is not kept, as before,
-    /// except a private reply: its quote comes from a group and cannot be
-    /// picked again in this chat.
+    /// Parks staged attachments and an unsent recording, and the reply they
+    /// carry, before leaving a chat or account. A recording waits paused: it
+    /// is for this chat only, and nothing shows it elsewhere. A reply without
+    /// either is not kept, as before, except a private reply: its quote comes
+    /// from a group and cannot be picked again in this chat.
     fn save_attachment_draft(&mut self, chat: &str) {
         let private = self
             .reply_to
             .as_ref()
             .is_some_and(|target| target.chat.is_some());
-        if self.pending.is_empty() && !private {
+        let recording = self.recording.take().and_then(|mut recorder| {
+            recorder.hold_playback();
+            recorder.pause();
+            // One whose microphone never woke has nothing to keep.
+            recorder.is_paused().then_some(recorder)
+        });
+        if self.pending.is_empty() && !private && recording.is_none() {
             self.attachment_drafts.remove(chat);
         } else {
             let draft = AttachmentDraft {
                 pending: std::mem::take(&mut self.pending),
                 view_once: self.pending_view_once,
                 quoting: self.reply_to.take(),
+                recording,
             };
             self.attachment_drafts.insert(chat.to_owned(), draft);
         }
@@ -8367,7 +8398,9 @@ impl App {
             }
             // Applied by `apply_call_action` before anything else.
             Action::StartCall(_)
+            | Action::CallWithoutProxy { .. }
             | Action::AnswerCall
+            | Action::AnswerCallWithoutProxy(..)
             | Action::DeclineCall
             | Action::HangupCall
             | Action::StartVideoCall(_)
@@ -8970,7 +9003,12 @@ impl App {
             Action::OpenUrl(url) => {
                 if let Some((token, video)) = crate::safety::call_link(&url) {
                     if crate::calls::group_calls_enabled() {
-                        self.dialog = Some(Dialog::ConfirmJoinCallLink { token, video });
+                        let proxy = self.call_proxy_to_confirm();
+                        self.dialog = Some(Dialog::ConfirmJoinCallLink {
+                            token,
+                            video,
+                            proxy,
+                        });
                     } else {
                         self.toast(crate::i18n::gettext(
                             self.locale,
@@ -8990,15 +9028,30 @@ impl App {
                     self.toast_error("This link type cannot be opened from Zeus");
                 }
             }
-            Action::JoinCallLink { token, video } => {
+            Action::JoinCallLink {
+                token,
+                video,
+                proxy,
+            } => {
                 let asked = Dialog::ConfirmJoinCallLink {
                     token: token.clone(),
                     video,
+                    proxy,
                 };
-                if self.dialog.as_ref() == Some(&asked) {
-                    self.dialog = None;
+                if self.dialog.as_ref() != Some(&asked) {
+                    return;
                 }
-                self.join_call_link(token, video);
+                let current = self.call_proxy_to_confirm();
+                if current == proxy {
+                    self.dialog = None;
+                    self.join_call_link(token, video, proxy);
+                } else {
+                    self.dialog = Some(Dialog::ConfirmJoinCallLink {
+                        token,
+                        video,
+                        proxy: current,
+                    });
+                }
             }
             Action::CopyText(text) => {
                 ctx.copy_text(text);
@@ -9402,6 +9455,7 @@ impl App {
                                 pending: std::mem::take(&mut self.pending),
                                 view_once: std::mem::take(&mut self.pending_view_once),
                                 quoting: self.reply_to.take(),
+                                recording: None,
                             },
                         });
                     }
@@ -9596,6 +9650,7 @@ impl App {
                 // One sound at a time, and the clip the reader picked wins
                 // over one a run is still fetching.
                 self.video.stop();
+                self.hold_recording_playback();
                 self.voice_wanted = None;
                 self.voice_chat = self.open_chat.clone();
                 self.voice_clip_chat = self.open_chat.clone();
@@ -9640,6 +9695,24 @@ impl App {
                 self.send_recording();
                 self.refocus_composer(ctx);
             }
+            Action::PauseRecording => {
+                if let Some(recorder) = self.recording.as_mut() {
+                    recorder.pause();
+                }
+            }
+            Action::ResumeRecording => {
+                if let Some(recorder) = self.recording.as_mut() {
+                    if recorder.ended() {
+                        // What is said now would be lost without a word; the
+                        // take so far can still be sent.
+                        self.recording_failed("The microphone stopped delivering audio");
+                    } else {
+                        recorder.resume();
+                    }
+                }
+            }
+            Action::PlayRecording => self.play_recording(None),
+            Action::SeekRecording(fraction) => self.play_recording(Some(fraction)),
             Action::DiscardUnsentVoice => self.unsent_voice = None,
             Action::SetMuted(chat, until) => {
                 if let Some(known) = self.chat_mut(&chat) {
@@ -11108,6 +11181,7 @@ impl App {
                 self.settings.set_proxy(&value, &self.proxy_keyring);
                 self.mark_settings_dirty();
                 crate::proxy::configure(&value);
+                self.clear_stale_call_proxy();
                 for account in &self.accounts {
                     account.backend.send(Command::SetProxy(value.clone()));
                 }
@@ -12170,8 +12244,13 @@ impl App {
         if self.app_lock.is_locked() {
             return;
         }
-        // Recording a voice message is using ZapFast, keys or not.
-        if self.recording.is_some() {
+        // Recording a voice message, or listening back to it, is using
+        // ZapFast, keys or not. A paused take left alone is not.
+        if self
+            .recording
+            .as_ref()
+            .is_some_and(|recorder| !recorder.is_paused() || recorder.is_playing_back())
+        {
             self.app_lock.note_input();
         }
         let left = self
@@ -12198,6 +12277,11 @@ impl App {
         self.window_focused = false;
         self.flush_open_draft();
         self.recording = None;
+        for account in &mut self.accounts {
+            for draft in account.attachment_drafts.values_mut() {
+                draft.recording = None;
+            }
+        }
         self.player.stop();
         self.video.stop();
         self.voice_chat = None;
@@ -12392,13 +12476,23 @@ impl App {
             self.recording = None;
             self.recording_failed(&error);
         }
+        if let Some(Err(error)) = self.recording.as_mut().map(Recorder::poll_playback) {
+            self.toast_error(error);
+        }
         // The playback bar, the recording light and the waveform only show
         // progress, so they step while a screen reader is attached.
         let stepped = crate::motion::screen_reader_attached(ctx);
         if let Some(recorder) = &self.recording {
             recorder.set_stepped(stepped);
         }
-        if self.player.is_playing() || self.recording.is_some() {
+        // A paused take sits still, unless it is playing back or its
+        // playback is still being prepared.
+        let recording_moves = self.recording.as_ref().is_some_and(|recorder| {
+            !recorder.is_paused()
+                || recorder.is_playing_back()
+                || (recorder.so_far().is_none() && !recorder.ended())
+        });
+        if self.player.is_playing() || recording_moves {
             self.waker.wake_after(if stepped {
                 crate::motion::STEP
             } else {
@@ -12469,6 +12563,7 @@ impl App {
         };
         // One sound at a time; a video also ends a run of voice messages.
         self.player.stop();
+        self.hold_recording_playback();
         self.voice_chat = None;
         self.voice_wanted = None;
         let starting = self.video.message() != Some(message.as_str());
@@ -12618,6 +12713,7 @@ impl App {
     /// Plays or pauses audio and sends the first played receipt when needed.
     fn play_voice(&mut self, message: String, path: PathBuf) {
         self.video.stop();
+        self.hold_recording_playback();
         self.voice_wanted = None;
         self.voice_chat = self.open_chat.clone();
         self.voice_clip_chat = self.open_chat.clone();
@@ -12810,6 +12906,44 @@ impl App {
                 self.follow_outgoing(quoted.as_ref());
             }
             Err(error) => self.recording_failed(&error),
+        }
+    }
+
+    /// Plays or pauses a paused recording, or plays it from `fraction`. One
+    /// sound at a time: a voice message or video that is playing pauses.
+    fn play_recording(&mut self, fraction: Option<f32>) {
+        let Some(recorder) = self.recording.as_mut() else {
+            return;
+        };
+        if !recorder.is_paused() {
+            return;
+        }
+        let played = match fraction {
+            Some(fraction) => recorder.seek_playback(fraction),
+            None => recorder.toggle_playback(),
+        };
+        if let Err(error) = played {
+            self.toast_error(error);
+            return;
+        }
+        if self
+            .recording
+            .as_ref()
+            .is_some_and(Recorder::is_playing_back)
+        {
+            self.video.stop();
+            self.voice_wanted = None;
+            if let Err(error) = self.player.hold() {
+                self.toast_error(error);
+            }
+        }
+    }
+
+    /// Pauses playback of a paused take, which plays from the recorder's own
+    /// player: one sound at a time, and only in the chat it is for.
+    fn hold_recording_playback(&mut self) {
+        if let Some(recorder) = self.recording.as_mut() {
+            recorder.hold_playback();
         }
     }
 
@@ -24648,6 +24782,137 @@ mod tests {
     }
 
     #[test]
+    fn a_paused_recording_resumes_and_sends_as_one_message() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, _) = App::headless(AppDirs::under(root.path()), Settings::default());
+        let (backend, mut commands) = Backend::recording();
+        app.backend = backend;
+        let ctx = egui::Context::default();
+        let chat = "fixture@s.whatsapp.net";
+        app.open_chat = Some(chat.into());
+        app.recording = Some(Recorder::simulated(app.waker.clone()));
+        let segment = crate::voice::RATE as usize / 20;
+        let recorded = |app: &App| app.recording.as_ref().map_or(0, |r| r.levels().len());
+        let wait = |app: &App, ready: &dyn Fn(&App) -> bool| {
+            let started = std::time::Instant::now();
+            while !ready(app) && started.elapsed() < Duration::from_secs(2) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(ready(app));
+        };
+        // Longer than the half second a voice message needs at the least.
+        wait(&app, &|app| recorded(app) >= 8);
+        app.apply(Action::PauseRecording, &ctx);
+        wait(&app, &|app| {
+            app.recording.as_ref().is_some_and(|r| r.so_far().is_some())
+        });
+        let before = recorded(&app);
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(recorded(&app), before, "nothing is recorded while paused");
+        app.apply(Action::ResumeRecording, &ctx);
+        assert!(app.recording.as_ref().is_some_and(|r| !r.is_paused()));
+        wait(&app, &|app| recorded(app) >= before + 6);
+        app.apply(Action::SendRecording, &ctx);
+        assert!(app.recording.is_none());
+        let sent = match commands.try_recv() {
+            Ok(Command::SendVoice {
+                chat: sent,
+                samples,
+                ..
+            }) if sent == chat => samples,
+            other => panic!("expected the voice message, got {other:?}"),
+        };
+        assert!(sent.len() >= (before + 6) * segment, "both parts are sent");
+        assert!(commands.try_recv().is_err(), "as one message");
+    }
+
+    #[test]
+    fn discarding_a_paused_recording_drops_it() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, _) = App::headless(AppDirs::under(root.path()), Settings::default());
+        let (backend, mut commands) = Backend::recording();
+        app.backend = backend;
+        let ctx = egui::Context::default();
+        app.open_chat = Some("fixture@s.whatsapp.net".into());
+        app.recording = Some(Recorder::paused_rehearsal());
+        // Recording only moves on while it records: a paused take is still.
+        app.apply(Action::CancelRecording, &ctx);
+        assert!(app.recording.is_none());
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_recording_waits_paused_in_its_own_chat_and_never_reaches_another() {
+        let mut app = app();
+        let (backend, mut commands) = Backend::recording();
+        app.backend = backend;
+        let ctx = egui::Context::default();
+        let (ada, bo) = ("1@s.whatsapp.net", "2@s.whatsapp.net");
+        for (id, name) in [(ada, "Ada"), (bo, "Bo")] {
+            app.chats.push(Chat::new(id.into(), name.into()));
+        }
+        let sent = |commands: &mut tokio::sync::mpsc::UnboundedReceiver<Command>| {
+            std::iter::from_fn(|| commands.try_recv().ok())
+                .any(|command| matches!(command, Command::SendVoice { .. }))
+        };
+        app.apply(Action::OpenChat(ada.into()), &ctx);
+        app.recording = Some(Recorder::rehearsal());
+        app.apply(Action::OpenChat(bo.into()), &ctx);
+        assert!(app.recording.is_none(), "the take is not Bo's");
+        assert!(app.draft_preview(ada).is_some(), "the list shows it waits");
+        app.apply(Action::SendRecording, &ctx);
+        assert!(!sent(&mut commands));
+        app.apply(Action::OpenChat(ada.into()), &ctx);
+        assert!(app.recording.as_ref().is_some_and(Recorder::is_paused));
+
+        app.apply(Action::CloseChat, &ctx);
+        assert!(app.recording.is_none());
+        app.apply(Action::SendRecording, &ctx);
+        assert!(!sent(&mut commands));
+        app.apply(Action::OpenChat(ada.into()), &ctx);
+        assert!(app.recording.as_ref().is_some_and(Recorder::is_paused));
+    }
+
+    #[test]
+    fn switching_accounts_keeps_a_paused_recording_in_its_chat() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, _commands) = two_accounts(directory.path());
+        let ctx = egui::Context::default();
+        app.open_chat = Some("fixture@s.whatsapp.net".into());
+        app.recording = Some(Recorder::paused_rehearsal());
+        app.apply(Action::SwitchAccount(AccountId::parse("2").unwrap()), &ctx);
+        assert!(app.recording.is_none());
+        app.apply(Action::SwitchAccount(AccountId::first()), &ctx);
+        assert!(app.recording.as_ref().is_some_and(Recorder::is_paused));
+    }
+
+    #[test]
+    fn a_take_whose_microphone_went_away_is_kept_but_not_resumed() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, _) = App::headless(AppDirs::under(root.path()), Settings::default());
+        let ctx = egui::Context::default();
+        app.open_chat = Some("fixture@s.whatsapp.net".into());
+        app.recording = Some(Recorder::ended_rehearsal());
+        app.apply(Action::ResumeRecording, &ctx);
+        assert!(app.recording.as_ref().is_some_and(Recorder::is_paused));
+        assert!(!app.toasts.is_empty(), "and says why");
+    }
+
+    #[test]
+    fn playback_of_a_recording_waits_for_a_pause() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, _) = App::headless(AppDirs::under(root.path()), Settings::default());
+        let ctx = egui::Context::default();
+        app.open_chat = Some("fixture@s.whatsapp.net".into());
+        app.recording = Some(Recorder::rehearsal());
+        app.apply(Action::PlayRecording, &ctx);
+        app.apply(Action::SeekRecording(0.5), &ctx);
+        let recorder = app.recording.as_ref().unwrap();
+        assert!(!recorder.is_playing_back());
+        assert_eq!(recorder.playback().state, crate::audio::State::Idle);
+    }
+
+    #[test]
     fn replying_while_editing_starts_a_new_message() {
         let mut app = app();
         app.open_chat = Some("fixture@s.whatsapp.net".into());
@@ -25086,6 +25351,7 @@ mod tests {
                     pending: Vec::new(),
                     view_once: false,
                     quoting: Some(quote.clone()),
+                    recording: None,
                 },
             );
             if delete {
@@ -29117,6 +29383,40 @@ mod app_lock_tests {
         advance(&now, Duration::from_secs(2));
         app.background_frame(&ctx);
         assert!(app.app_lock.is_locked());
+    }
+
+    #[test]
+    fn recording_holds_off_the_lock_but_a_paused_take_left_alone_does_not() {
+        let ctx = egui::Context::default();
+        let mut app = unlocked_app();
+        app.settings.app_lock_after = crate::settings::AutoLock::OneMinute;
+        let now = manual_clock(&mut app);
+        app.recording = Some(Recorder::rehearsal());
+        advance(&now, Duration::from_secs(61));
+        app.background_frame(&ctx);
+        assert!(!app.app_lock.is_locked(), "recording is using ZapFast");
+        app.recording = Some(Recorder::paused_rehearsal());
+        advance(&now, Duration::from_secs(61));
+        app.background_frame(&ctx);
+        assert!(
+            app.app_lock.is_locked(),
+            "a paused take does not keep it open"
+        );
+    }
+
+    #[test]
+    fn locking_discards_a_recording_waiting_in_another_chat() {
+        let mut app = unlocked_app();
+        app.attachment_drafts.insert(
+            "waiting".into(),
+            AttachmentDraft {
+                recording: Some(Recorder::paused_rehearsal()),
+                ..Default::default()
+            },
+        );
+        app.lock_app();
+        assert!(app.app_lock.is_locked());
+        assert!(app.attachment_drafts["waiting"].recording.is_none());
     }
 
     #[test]

@@ -1007,6 +1007,9 @@ pub struct Settings {
     /// settings.json.
     #[serde(skip)]
     pub proxy_credentials: Option<crate::proxy::Credentials>,
+    /// The current proxy endpoint the reader agreed calls may bypass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remembered_call_proxy: Option<crate::proxy::CallProxyKey>,
     /// Ask GitHub whether a newer release exists. Off by default.
     pub check_for_updates: bool,
     /// The update channel older releases offered. Every copy follows stable
@@ -1155,6 +1158,7 @@ impl Default for Settings {
             keep_chats_archived: true,
             proxy: String::new(),
             proxy_credentials: None,
+            remembered_call_proxy: None,
             check_for_updates: false,
             update_channel: crate::updates::Channel::Stable,
             split_view: false,

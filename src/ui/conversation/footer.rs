@@ -289,7 +289,7 @@ pub(super) fn picture_bleed(
 
 /// File cards have their own inset surface inside the message balloon.
 pub(super) fn compact_attachment_message(message: &Message) -> bool {
-    matches!(message.content, Content::Document { .. })
+    message.content.document_name().is_some()
         || matches!(
             &message.content,
             Content::Video { media, .. } if message.thumbnail.is_none() && media.path.is_none()
