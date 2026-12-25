@@ -15,8 +15,9 @@ use std::time::Duration;
 /// How often a running copy asks GitHub for a newer release.
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(2 * 60 * 60);
 
-/// Zeus's releases, signed with Zeus's own key, so a Zeus copy never takes a
-/// ZapFast release or the other way round. The repository is its name as
+/// Zeus's releases from `ctnkyaumt/Zeus`. Updates are verified by GitHub HTTPS
+/// origin, `checksums.txt` SHA-256 checksums, and `--version` output without a
+/// publisher signing key (`publisher_key: None`). The repository is its name as
 /// GitHub has it now: download links must match it exactly, so a rename
 /// leaves installed copies unable to update until they get it.
 pub const CONFIG: UpdateConfig = UpdateConfig {
@@ -26,9 +27,9 @@ pub const CONFIG: UpdateConfig = UpdateConfig {
         executable_names: &[],
         legacy_bundle_names: &[],
     },
-    publisher_key: Some(include_str!("../assets/zeus-update-public-key.hex")),
+    publisher_key: None,
     ..UpdateConfig::new(
-        "ItIsNotKeshav/Zeus",
+        "ctnkyaumt/Zeus",
         crate::brand::NAME,
         crate::brand::ID,
         env!("CARGO_PKG_VERSION"),
@@ -82,6 +83,8 @@ mod tests {
         CONFIG.validate().unwrap();
         assert_eq!(CONFIG.current_version, env!("CARGO_PKG_VERSION"));
         assert_eq!(CONFIG.slug, "zeus");
+        assert_eq!(CONFIG.repository, "ctnkyaumt/Zeus");
+        assert!(CONFIG.publisher_key.is_none());
     }
 
     #[test]

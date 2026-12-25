@@ -16,3 +16,6 @@ pub const APP_USER_MODEL_ID: &str = "app.zeus.Zeus";
 /// Whether to check for, download and offer updates, from Zeus's own
 /// releases (`packaging/windows/release-zeus.cmd` publishes them).
 pub const UPDATES: bool = false;
+/// Whether user-initiated checks via Settings > About are enabled while
+/// automatic/background checks and downloads remain off.
+pub const MANUAL_UPDATES: bool = true;

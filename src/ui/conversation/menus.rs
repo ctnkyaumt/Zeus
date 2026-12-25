@@ -2,36 +2,6 @@
 
 use super::*;
 
-/// How many reactors the pill's tooltip names before summarizing the rest.
-pub(super) const REACTION_TOOLTIP_ROWS: usize = 12;
-
-/// Who reacted with what, built only while the tooltip is showing: a message
-/// with hundreds of reactions would otherwise format a name per reaction on
-/// every frame it scrolls past.
-pub(super) fn reaction_tooltip(view: &View<'_>, message: &Message) -> String {
-    let mut lines: Vec<String> = message
-        .reactions
-        .iter()
-        .take(REACTION_TOOLTIP_ROWS)
-        .map(|reaction| {
-            let who = if reaction.from_me {
-                "You".to_owned()
-            } else {
-                (view.names_or)(&reaction.sender, None)
-            };
-            format!("{} {who}", reaction.emoji)
-        })
-        .collect();
-    let more = message
-        .reactions
-        .len()
-        .saturating_sub(REACTION_TOOLTIP_ROWS);
-    if more > 0 {
-        lines.push(format!("+{more}"));
-    }
-    lines.join("\n")
-}
-
 /// Records that a message was drawn with no reactions.
 pub(super) fn note_no_reactions(ui: &egui::Ui, view: &View<'_>, message: &Message) {
     let tally_id = egui::Id::new(("reaction-tally", &view.chat.id, &message.id));

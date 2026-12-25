@@ -352,14 +352,7 @@ mod windows_shortcuts {
     }
 
     fn matches_zeus_target(target: &Path, current_exe: &Path) -> bool {
-        if same_windows_path(target, current_exe) {
-            return true;
-        }
-        let is_zeus = |path: &Path| {
-            path.file_name()
-                .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("zeus.exe"))
-        };
-        is_zeus(current_exe) && is_zeus(target)
+        same_windows_path(target, current_exe)
     }
 
     fn known_folder(id: &GUID) -> Option<PathBuf> {
@@ -843,5 +836,40 @@ mod tests {
             &other_exe
         ));
         assert_eq!(other_index_after, 2);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_shortcut_icon_ignores_sibling_zeus_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let install_a = dir.path().join("install-a");
+        let install_b = dir.path().join("install-b");
+        std::fs::create_dir_all(&install_a).unwrap();
+        std::fs::create_dir_all(&install_b).unwrap();
+
+        let zeus_a = install_a.join("zeus.exe");
+        let zeus_b = install_b.join("zeus.exe");
+        std::fs::write(&zeus_a, b"").unwrap();
+        std::fs::write(&zeus_b, b"").unwrap();
+
+        let custom_ico = install_a.join("zeus-lagoon.ico");
+        std::fs::write(&custom_ico, encode_ico(AppIcon::Lagoon).unwrap()).unwrap();
+
+        let shortcut_a = dir.path().join("Zeus A.lnk");
+        let shortcut_b = dir.path().join("Zeus B.lnk");
+        create_shortcut(&shortcut_a, &zeus_a, None);
+        create_shortcut(&shortcut_b, &zeus_b, Some((&zeus_b, 0)));
+
+        let dirs = [dir.path().to_path_buf()];
+        let updated = windows_shortcuts::update_shortcuts_in_dirs(&dirs, &zeus_a, &custom_ico, 0);
+        assert_eq!(updated, 1);
+
+        let (icon_a, index_a) = read_shortcut_icon(&shortcut_a);
+        assert!(windows_shortcuts::same_windows_path(&icon_a, &custom_ico));
+        assert_eq!(index_a, 0);
+
+        let (icon_b, index_b) = read_shortcut_icon(&shortcut_b);
+        assert!(windows_shortcuts::same_windows_path(&icon_b, &zeus_b));
+        assert_eq!(index_b, 0);
     }
 }

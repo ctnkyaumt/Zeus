@@ -1298,6 +1298,84 @@ fn action_tile(
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+/// The group in the info panel. Dropping its sorted rows also drops the
+/// search results that index them, even if the query stays the same.
+pub(crate) struct MemberList {
+    chat: String,
+    rows: Vec<(String, String)>,
+    query: String,
+    /// None shows every row directly. An empty vector means no matches.
+    matches: Option<Vec<usize>>,
+}
+
+impl MemberList {
+    pub(crate) fn new(chat: &str, rows: Vec<(String, String)>) -> Self {
+        Self {
+            chat: chat.to_owned(),
+            rows,
+            query: String::new(),
+            matches: None,
+        }
+    }
+
+    /// Repaints only re-read the cached match indices unless the query changed.
+    fn filter(&mut self, query: &str) {
+        let typed = query.trim();
+        if self.query == typed {
+            return;
+        }
+        self.query = typed.to_owned();
+        let needle = crate::util::search_key(typed);
+        if needle.is_empty() {
+            self.matches = None;
+            return;
+        }
+        let digits: String = typed.chars().filter(char::is_ascii_digit).collect();
+        let matches = self.matches.get_or_insert_with(Vec::new);
+        matches.clear();
+        matches.extend(
+            self.rows
+                .iter()
+                .enumerate()
+                .filter(|(_, (id, name))| member_matches(id, name, &needle, &digits))
+                .map(|(index, _)| index),
+        );
+    }
+
+    fn shown(&self) -> usize {
+        self.matches.as_ref().map_or(self.rows.len(), Vec::len)
+    }
+
+    fn row(&self, position: usize) -> &(String, String) {
+        let index = self
+            .matches
+            .as_ref()
+            .map_or(position, |rows| rows[position]);
+        &self.rows[index]
+    }
+}
+
+fn member_matches(id: &str, name: &str, needle: &str, digits: &str) -> bool {
+    (!needle.is_empty() && crate::util::search_key(name).contains(needle))
+        || (!digits.is_empty()
+            && crate::model::phone_of(id).is_some_and(|phone| phone.contains(digits)))
+}
+
+/// Take the list for the frame rather than clone it. The member rows only
+/// push actions; put the list back in `app.info_members` after drawing.
+fn take_members(app: &mut App, id: &str) -> MemberList {
+    if let Some(list) = app.info_members.take()
+        && list.chat == id
+    {
+        return list;
+    }
+    let rows = app
+        .chat(id)
+        .map(|chat| app.participant_list(chat))
+        .unwrap_or_default();
+    MemberList::new(id, rows)
+}
+
 /// The group's members, each opening their own panel. They are sorted once
 /// per change of the chat list or the contacts, not every frame. Ten are
 /// listed with "Show all" under them; a large group gets a search field that
@@ -1306,17 +1384,7 @@ fn action_tile(
 fn members(app: &mut App, ui: &mut egui::Ui, group: &Shown) {
     let palette = app.palette;
     let id = group.id.as_str();
-    if app.info_members.as_ref().is_none_or(|(chat, _)| chat != id) {
-        let list = app
-            .chat(id)
-            .map(|chat| app.participant_list(chat))
-            .unwrap_or_default();
-        app.info_members = Some((id.to_owned(), list));
-    }
-    // Taken for the frame rather than cloned: the rows only push actions.
-    let Some((_, members)) = app.info_members.take() else {
-        return;
-    };
+    let mut members = take_members(app, id);
     let (_, mut query) = ui
         .ctx()
         .data(|data| data.get_temp::<(String, String)>(member_filter_id()))
@@ -1326,7 +1394,7 @@ fn members(app: &mut App, ui: &mut egui::Ui, group: &Shown) {
         ui,
         &palette,
         &crate::i18n::gettext(app.locale, "Members"),
-        Some(members.len().to_string()),
+        Some(members.rows.len().to_string()),
     );
     ui.add_space(crate::theme::SPACE_XS);
     if group.can_add {
@@ -1351,7 +1419,7 @@ fn members(app: &mut App, ui: &mut egui::Ui, group: &Shown) {
     let ours: Vec<&str> = ours.iter().map(String::as_str).collect();
     let locale = app.locale;
     let mut chosen: Option<(String, crate::group_admin::MemberChange)> = None;
-    if members.len() > SEARCH_FROM {
+    if members.rows.len() > SEARCH_FROM {
         let width = ui.available_width();
         widgets::search_field(
             ui,
@@ -1365,26 +1433,20 @@ fn members(app: &mut App, ui: &mut egui::Ui, group: &Shown) {
     }
     ui.ctx()
         .data_mut(|data| data.insert_temp(member_filter_id(), (id.to_owned(), query.clone())));
-    let needle = query.trim().to_lowercase();
-    let shown: Vec<&(String, String)> = members
-        .iter()
-        .filter(|(member, name)| {
-            needle.is_empty()
-                || name.to_lowercase().contains(&needle)
-                || crate::model::phone_of(member).is_some_and(|phone| phone.contains(&needle))
-        })
-        .collect();
+    members.filter(&query);
     let all = ui
         .ctx()
         .data(|data| data.get_temp::<String>(members_open_id()))
         .is_some_and(|chat| chat == id);
-    let total = shown.len();
-    let capped = needle.is_empty() && !all && total > MEMBERS_SHOWN;
+    let total = members.shown();
+    let unfiltered = members.matches.is_none();
+    let capped = unfiltered && !all && total > MEMBERS_SHOWN;
     let listed = if capped { MEMBERS_SHOWN } else { total };
     let mut open = None;
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
-        for (member, name) in &shown[..listed] {
+        for position in 0..listed {
+            let (member, name) = members.row(position);
             let (rect, response) =
                 ui.allocate_exact_size(vec2(ui.available_width(), MEMBER_HEIGHT), Sense::click());
             response
@@ -1538,7 +1600,7 @@ fn members(app: &mut App, ui: &mut egui::Ui, group: &Shown) {
             }
         }
     });
-    if shown.is_empty() {
+    if total == 0 {
         ui.add_space(crate::theme::SPACE_S);
         theme::text(
             ui,
@@ -1547,7 +1609,7 @@ fn members(app: &mut App, ui: &mut egui::Ui, group: &Shown) {
             palette.dim,
         );
     }
-    if needle.is_empty() && total > MEMBERS_SHOWN {
+    if unfiltered && total > MEMBERS_SHOWN {
         ui.add_space(8.0);
         let label = if capped {
             crate::i18n::gettext(app.locale, "Show all {} members")
@@ -1570,7 +1632,7 @@ fn members(app: &mut App, ui: &mut egui::Ui, group: &Shown) {
             }
         });
     }
-    app.info_members = Some((id.to_owned(), members));
+    app.info_members = Some(members);
     if let Some((member, change)) = chosen {
         app.actions.push(match change {
             crate::group_admin::MemberChange::Remove => {
@@ -3738,5 +3800,59 @@ mod tests {
             .collect();
         assert_eq!(names, ["alpha", "Zeta"]);
         assert!(super::groups_in_common(&app, "9@s.whatsapp.net").is_empty());
+    }
+
+    #[test]
+    fn a_search_does_not_carry_a_previous_groups_rows() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, _events) = crate::app::App::headless(
+            crate::paths::AppDirs::under(directory.path()),
+            crate::settings::Settings::default(),
+        );
+        let mut first = super::MemberList::new(
+            "1@g.us",
+            vec![
+                ("11@s.whatsapp.net".into(), "Ana".into()),
+                ("22@s.whatsapp.net".into(), "Ben".into()),
+            ],
+        );
+        first.filter("22");
+        assert_eq!(first.row(0).0, "22@s.whatsapp.net");
+        app.info_members = Some(first);
+        let mut other = crate::model::Chat::new("2@g.us".into(), "Other".into());
+        other.participants.push("221@s.whatsapp.net".into());
+        app.chats.push(other);
+        let mut list = super::take_members(&mut app, "2@g.us");
+        list.filter("22");
+        assert_eq!(list.shown(), 1);
+        assert_eq!(list.row(0).0, "221@s.whatsapp.net");
+    }
+
+    #[test]
+    fn member_search_keeps_display_order_and_clears_back_to_every_row() {
+        let mut list = super::MemberList::new(
+            "1@g.us",
+            vec![
+                ("11@s.whatsapp.net".into(), "Ana".into()),
+                ("22@s.whatsapp.net".into(), "Ben".into()),
+                ("33@s.whatsapp.net".into(), "Dána".into()),
+            ],
+        );
+        assert_eq!(list.shown(), 3);
+        for query in ["ana", " ana "] {
+            list.filter(query);
+            assert_eq!(list.shown(), 2);
+            assert_eq!(list.row(0).1, "Ana");
+            assert_eq!(list.row(1).1, "Dána");
+        }
+        list.filter("Zoe");
+        assert_eq!(list.shown(), 0);
+        list.filter("+2 2");
+        assert_eq!(list.shown(), 1);
+        assert_eq!(list.row(0).1, "Ben");
+        list.filter(" ");
+        assert_eq!(list.shown(), 3);
+        assert_eq!(list.row(2).1, "Dána");
+        assert!(list.matches.is_none());
     }
 }

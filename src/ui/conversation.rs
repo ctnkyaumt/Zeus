@@ -1573,19 +1573,24 @@ fn reveal_row(selected: usize, visible: usize, row_height: f32, offset: f32) -> 
 }
 
 /// Group-member suggestions above the composer.
-fn mention_picker(app: &mut App, ui: &mut egui::Ui, chat: &Chat, field: egui::Id) {
+fn mention_picker(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    chat: &Chat,
+    field: egui::Id,
+) -> Vec<(String, String)> {
     let cursor = egui::TextEdit::load_state(ui.ctx(), field)
         .and_then(|state| state.cursor.char_range())
         .map(|range| range.primary.index.0)
         .unwrap_or_else(|| app.composer.chars().count());
     let Some((end, query)) = active_mention(&app.composer, app.mention_start, cursor) else {
         app.mention_start = None;
-        return;
+        return Vec::new();
     };
     let start = app.mention_start.expect("checked above");
     let candidates = app.mention_candidates(chat, query);
     if candidates.is_empty() {
-        return;
+        return candidates;
     }
     let down = take_plain_key(ui, Key::ArrowDown);
     let up = take_plain_key(ui, Key::ArrowUp);
@@ -1735,6 +1740,7 @@ fn mention_picker(app: &mut App, ui: &mut egui::Ui, chat: &Chat, field: egui::Id
             end,
         });
     }
+    candidates
 }
 
 /// Draws the composer and queues sends with the originating account and selected mentions.
@@ -1951,7 +1957,22 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat) {
                         .iter()
                         .any(|event| matches!(event, egui::Event::Text(text) if text == needle))
                 };
-                (has_focus && typed(":"), has_focus && typed("@"))
+                // A picked mention closes the list. Deleting its label back
+                // to a standalone @ should offer the members again.
+                let backspace = input.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        egui::Event::Key {
+                            key: Key::Backspace,
+                            pressed: true,
+                            ..
+                        }
+                    )
+                });
+                (
+                    has_focus && typed(":"),
+                    has_focus && (typed("@") || backspace),
+                )
             });
             forget_pending_posters(ui.ctx(), app);
             attachment_strip(app, ui, &chat.id, calm);
@@ -1960,7 +1981,7 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat) {
                 return;
             }
             emoji_suggestions(app, ui, id);
-            mention_picker(app, ui, chat, id);
+            let shown_mentions = mention_picker(app, ui, chat, id);
             // `consume_key(NONE, Enter)` also matches Shift+Enter. Check the
             // event modifiers directly. An active suggestion list consumes
             // plain Enter first when it has a selection.
@@ -2462,6 +2483,19 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat) {
                                         .is_none()
                                 {
                                     app.mention_start = None;
+                                }
+                                if response.changed() {
+                                    let candidates =
+                                        active_mention(&app.composer, app.mention_start, cursor)
+                                            .map_or_else(Vec::new, |(_, query)| {
+                                                app.mention_candidates(chat, query)
+                                            });
+                                    if candidates != shown_mentions {
+                                        // The list was drawn before the editor changed.
+                                        // Update its contents and height before showing the
+                                        // edited frame, only when the results change.
+                                        ui.ctx().request_discard("mention suggestions changed");
+                                    }
                                 }
                                 // The composer waits for the image preview to
                                 // close before taking focus back.
@@ -3799,6 +3833,10 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32, over: f32
     // rows put the plain colours back for their own widgets.
     let accent = ui.visuals().selection.stroke.color;
     let plain = handle_colors(ui.visuals_mut()).map(|color| std::mem::replace(color, accent));
+    // Placeholder bubbles while the chat's newest page is on its way, so a
+    // slow read never leaves the panel blank; the messages fade in under
+    // them as they fade out.
+    let placeholders = transcript_placeholders(ui.ctx(), &chat.id, &conversation);
     let output = egui::ScrollArea::vertical()
         .id_salt(("messages", &chat.id))
         .scroll_bar_rect(bar_rect)
@@ -3811,6 +3849,9 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32, over: f32
         })
         .animated(false)
         .show(ui, |ui| {
+            if placeholders > 0.0 {
+                ui.multiply_opacity(1.0 - placeholders);
+            }
             for (color, plain) in handle_colors(ui.visuals_mut()).into_iter().zip(plain) {
                 *color = plain;
             }
@@ -5110,6 +5151,13 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32, over: f32
             explicit,
         });
     }
+    super::skeleton::transcript(
+        ui.ctx(),
+        &ui.painter_at(bar_rect),
+        &palette,
+        bar_rect,
+        placeholders,
+    );
     swipe_chat(app, ui, chat, output.inner_rect, &mut actions);
     app.actions.extend(actions);
     if edge_scrolled_up {
@@ -5187,6 +5235,33 @@ fn floating_circle(ui: &egui::Ui, palette: &Palette, rect: Rect, hovered: bool, 
         rect.width() / 2.0,
         fill.gamma_multiply(opacity),
     );
+}
+
+/// How much of the transcript's placeholders shows, 0 to 1: they come in
+/// once the chat's first page has taken longer than
+/// [`super::skeleton::TRANSCRIPT_DELAY`] and leave when it lands, on the
+/// panel's motion.
+fn transcript_placeholders(ctx: &egui::Context, chat: &str, conversation: &Conversation) -> f32 {
+    let waiting = conversation.messages.is_empty() && !conversation.complete;
+    let since = egui::Id::new(("transcript-waiting", chat));
+    let due = if waiting {
+        let now = ctx.input(|input| input.time);
+        let started = ctx.data_mut(|data| *data.get_temp_mut_or(since, now));
+        let left = super::skeleton::TRANSCRIPT_DELAY - (now - started);
+        if left > 0.0 {
+            ctx.request_repaint_after(Duration::from_secs_f64(left));
+        }
+        left <= 0.0
+    } else {
+        ctx.data_mut(|data| data.remove::<f64>(since));
+        false
+    };
+    theme::animate(
+        ctx,
+        egui::Id::new(("transcript-placeholders", chat)),
+        due,
+        theme::MOTION_PANEL,
+    )
 }
 
 /// Loading state above the oldest visible message.
@@ -8105,9 +8180,10 @@ fn reactions(ui: &mut egui::Ui, view: &View<'_>, message: &Message, actions: &mu
         .take(4)
         .map(|(emoji, _)| emoji.as_str())
         .collect();
+    let label = shown.join(" ");
     let line = widgets::line(
         ui,
-        &shown.join(" "),
+        &label,
         theme::regular(theme::TEXT_BODY),
         palette.text,
         240.0,
@@ -8158,14 +8234,70 @@ fn reactions(ui: &mut egui::Ui, view: &View<'_>, message: &Message, actions: &mu
         ui.ctx().request_repaint();
     }
     ui.set_opacity(old_opacity);
+    let mut groups: Vec<(&str, Vec<&crate::model::Reaction>)> = Vec::with_capacity(counts.len());
+    for (emoji, _) in &counts {
+        let people = message
+            .reactions
+            .iter()
+            .filter(|reaction| reaction.emoji == *emoji)
+            .collect();
+        groups.push((emoji.as_str(), people));
+    }
+    let name = |reaction: &crate::model::Reaction| {
+        if reaction.from_me {
+            "You".to_owned()
+        } else {
+            (view.names_or)(&reaction.sender, None)
+        }
+    };
+    // Laid out with the bidi layout rather than as an egui label, which
+    // places a right-to-left name's words left to right, so it read
+    // backwards.
     let response = response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_ui(|ui| {
-            ui.label(reaction_tooltip(view, message));
+            let color = ui.visuals().text_color();
+            for text in reaction_tooltip_lines(&groups, name) {
+                let line = widgets::line(
+                    ui,
+                    &text,
+                    theme::regular(13.0),
+                    color,
+                    ui.spacing().tooltip_width,
+                    usize::MAX,
+                );
+                let (rect, _) = ui.allocate_exact_size(line.size(), Sense::hover());
+                line.paint(ui, rect.min, color);
+            }
         });
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &label));
+    // A drawn tooltip describes nothing to a screen reader, as a text one does.
+    ui.ctx().accesskit_node_builder(response.id, |node| {
+        node.set_description(reaction_tooltip_lines(&groups, name).join("\n"));
+    });
     if response.clicked() {
         actions.push(super::reaction_list::open(&view.chat.id, &message.id));
     }
+}
+
+/// The reactions tooltip's lines, one per emoji: "😂: Ada, Grace". Each name
+/// is isolated so a right-to-left one keeps its words in reading order and
+/// leaves the emoji and the colon where the line puts them.
+pub(crate) fn reaction_tooltip_lines(
+    groups: &[(&str, Vec<&crate::model::Reaction>)],
+    name: impl Fn(&crate::model::Reaction) -> String,
+) -> Vec<String> {
+    groups
+        .iter()
+        .map(|(emoji, people)| {
+            let names = people
+                .iter()
+                .map(|reaction| crate::bidi::isolate(&name(reaction)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{emoji}: {names}")
+        })
+        .collect()
 }
 
 const QUICK_REACTIONS: [&str; 6] = ["👍", "❤️", "😂", "😮", "😢", "🙏"];
@@ -9441,11 +9573,14 @@ fn content(
                 }
             });
             show_source(ui, opacity);
+            // The frame answers with the room it took, which leaves out what
+            // the clip reaches past the text padding.
+            let picture = shown.response.rect - bleed;
             // Its click plays it; the bubble's own click must not count it.
             ui.ctx().data_mut(|data| {
                 data.insert_temp(
                     bubble_id(&view.chat.id, &message.id).with("picture"),
-                    shown.response.rect,
+                    picture,
                 );
             });
             // The caption keeps to the text padding the video reaches past.
@@ -12971,7 +13106,43 @@ fn voice_player(
                         theme::tabular(fastframe_fonts::Weight::Regular, 11.5),
                     ),
                 };
-                duration = Some(theme::text(ui, text, font, palette.secondary).rect);
+                let shown = theme::text(ui, text, font, palette.secondary).rect;
+                duration = Some(shown);
+                // Our voice message carries a microphone beside the length,
+                // as on the phone: grey until they play it, then the read
+                // ticks' blue, so the chat says it was heard and not only seen.
+                if voice_note
+                    && message.from_me
+                    && matches!(
+                        message.status,
+                        Delivery::Sent | Delivery::Delivered | Delivery::Read | Delivery::Played
+                    )
+                    && !matches!(media.state, MediaState::Failed(_))
+                {
+                    let played = message.status == Delivery::Played;
+                    let mic = Rect::from_center_size(
+                        pos2(shown.right() + 10.0, shown.center().y),
+                        Vec2::splat(13.0),
+                    );
+                    let colour = if played {
+                        palette.read
+                    } else {
+                        palette.secondary
+                    };
+                    theme::paint_icon(ui, Icon::Mic, mic, 13.0, colour);
+                    duration = Some(shown.union(mic));
+                    let key = bubble_id(&view.chat.id, &message.id);
+                    let response = ui.interact(mic, key.with("mic-hover"), Sense::hover());
+                    if played {
+                        response.on_hover_text(crate::i18n::gettext(view.locale, "Played"));
+                    }
+                    ui.ctx().data_mut(|data| {
+                        data.insert_temp(key.with("mic"), mic);
+                        if played {
+                            data.insert_temp(key.with("played"), mic);
+                        }
+                    });
+                }
             });
             if !voice_note {
                 let (slot, response) = ui.allocate_exact_size(Vec2::splat(button), Sense::hover());
@@ -13047,7 +13218,8 @@ fn voice_player(
     });
     let auto = media.path.is_none()
         && matches!(media.state, MediaState::Idle)
-        && auto_download_allowed(media, AutoDownloadKind::Audio, view.auto_download);
+        && auto_download_allowed(media, AutoDownloadKind::Audio, view.auto_download)
+        && ui.is_rect_visible(row.response.rect);
     if auto {
         actions.push(Action::Download {
             manual: false,
@@ -15485,6 +15657,72 @@ END:VCARD"
         }
     }
 
+    #[test]
+    fn voice_player_auto_downloads_only_when_visible() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        with_still_view(|view| {
+            let mut auto_download = view.auto_download;
+            auto_download.audio = true;
+            let view = &View {
+                auto_download,
+                ..*view
+            };
+            let mut attachment = media(None, None);
+            attachment.mime = "audio/ogg".into();
+            let mut message = crate::archive::tests::message(&view.chat.id, "voice-1", 0, false);
+            message.content = Content::Audio {
+                media: attachment.clone(),
+                seconds: Some(12),
+                voice_note: true,
+                waveform: Vec::new(),
+            };
+
+            let mut offscreen_actions = Vec::new();
+            one_frame(&ctx, |ui| {
+                ui.allocate_space(vec2(10.0, 500.0));
+                voice_player(
+                    ui,
+                    view,
+                    &message,
+                    &attachment,
+                    Some(12),
+                    &[],
+                    240.0,
+                    48.0,
+                    &mut offscreen_actions,
+                );
+            });
+            assert!(
+                offscreen_actions.is_empty(),
+                "offscreen voice message should not auto-download: {offscreen_actions:?}"
+            );
+
+            let mut visible_actions = Vec::new();
+            one_frame(&ctx, |ui| {
+                voice_player(
+                    ui,
+                    view,
+                    &message,
+                    &attachment,
+                    Some(12),
+                    &[],
+                    240.0,
+                    48.0,
+                    &mut visible_actions,
+                );
+            });
+            assert!(matches!(
+                visible_actions.as_slice(),
+                [Action::Download {
+                    manual: false,
+                    card: None,
+                    ..
+                }]
+            ));
+        });
+    }
+
     /// The typing dots animate at a fixed rate, not every frame of a
     /// high-refresh display (#1149).
     #[test]
@@ -15629,6 +15867,31 @@ END:VCARD"
 mod reaction_tests {
     use super::tests::{media, with_still_view};
     use super::*;
+
+    #[test]
+    fn reaction_tooltip_lines_isolate_each_name() {
+        let reactions = [
+            crate::model::Reaction {
+                sender: "1@s.whatsapp.net".to_owned(),
+                from_me: false,
+                emoji: "😂".to_owned(),
+            },
+            crate::model::Reaction {
+                sender: "me".to_owned(),
+                from_me: true,
+                emoji: "😂".to_owned(),
+            },
+        ];
+        let groups = vec![("😂", reactions.iter().collect::<Vec<_>>())];
+        let lines = reaction_tooltip_lines(&groups, |reaction| {
+            if reaction.from_me {
+                "You".to_owned()
+            } else {
+                "Ada\u{2069} \u{2067}Bo".to_owned()
+            }
+        });
+        assert_eq!(lines, vec!["😂: \u{2068}Ada Bo\u{2069}, \u{2068}You\u{2069}"]);
+    }
 
     #[test]
     fn reaction_change_needs_an_earlier_tally() {

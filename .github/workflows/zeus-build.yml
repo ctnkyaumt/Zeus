@@ -79,6 +79,9 @@ jobs:
           $stage = Join-Path "dist" $name
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item -LiteralPath "target\x86_64-pc-windows-msvc\release\zeus.exe", "README.md", "LICENSE", "THIRD-PARTY-NOTICES.md" -Destination $stage
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          $portableMarker = Join-Path (Resolve-Path -LiteralPath $stage) "zeus-portable.txt"
+          [System.IO.File]::WriteAllText($portableMarker, "zeus-portable-v1`n", $utf8NoBom)
           Compress-Archive -Path $stage -DestinationPath "dist\$name.zip" -Force
           Remove-Item -LiteralPath $stage -Recurse -Force
           $sums = Get-ChildItem -LiteralPath "dist" -File |
@@ -88,7 +91,8 @@ jobs:
               $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
               "$hash  $($_.Name)"
             }
-          [System.IO.File]::WriteAllLines("$PWD\dist\SHA256SUMS.txt", $sums, [System.Text.UTF8Encoding]::new($false))
+          [System.IO.File]::WriteAllLines("$PWD\dist\SHA256SUMS.txt", $sums, $utf8NoBom)
+          [System.IO.File]::WriteAllLines("$PWD\dist\checksums.txt", $sums, $utf8NoBom)
 
       - name: Upload artifact (Windows)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -98,6 +102,7 @@ jobs:
             dist/*-setup.exe
             dist/*.zip
             dist/SHA256SUMS.txt
+            dist/checksums.txt
           if-no-files-found: error
 
   release:

@@ -4,6 +4,7 @@
 //! active account through `App`'s `Deref`. Each account has its own backend
 //! thread, archive, and folders.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -20,6 +21,19 @@ use crate::settings::AccountSettings;
 /// WhatsApp for it again. A picture changed on the phone then shows without
 /// waiting out the worker's day-long cache.
 pub(crate) const AVATAR_REVALIDATE: Duration = Duration::from_secs(15 * 60);
+
+/// What the picture cache already knows of a chat's picture, if anything, and
+/// whether to ask the backend about it. The cached copy shows at once, one
+/// past its day included: waiting for the backend, busy with history or
+/// offline, left each row of the list on its initials until the answer.
+fn known_picture(file: PathBuf) -> (Option<Option<PathBuf>>, bool) {
+    use crate::avatars::OnDisk;
+    match crate::avatars::on_disk(file) {
+        OnDisk::Fresh(picture) => (Some(picture), false),
+        OnDisk::Stale(picture) => (Some(Some(picture)), true),
+        OnDisk::Missing => (None, true),
+    }
+}
 
 /// In-progress drag-reordering state for the active chat category.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,6 +82,9 @@ pub struct Account {
     pub(crate) chat_export_allowed_sent: Option<bool>,
     /// The phone's "Disable link previews"; also on until the phone has said.
     pub link_previews_disabled: bool,
+    /// The warning on screen that this account's phone does not answer. Every
+    /// account shares one toast, taken back once none has it up.
+    pub phone_silent: Option<String>,
     /// A second chat beside the open one in the chat panel.
     pub split: Option<crate::app::Split>,
     /// The background-history state last sent to this account's worker: the
@@ -96,6 +113,11 @@ pub struct Account {
     pub search: String,
     pub search_selected: Option<ChatId>,
     pub search_hits: Vec<Message>,
+    /// Case- and accent-folded forms of searched text, remembered across
+    /// frames so pickers do not fold every name on each repaint.
+    pub search_keys: RefCell<HashMap<String, String>>,
+    /// The open forwarding picker can outgrow the shared phone formatting cache.
+    pub forward_titles: RefCell<HashMap<ChatId, String>>,
     pub typing: HashMap<ChatId, Vec<(String, Instant)>>,
     /// Attachments on their way, oldest first.
     pub uploads: Vec<crate::model::Upload>,
@@ -217,6 +239,7 @@ impl Account {
             chat_export_sequence: 0,
             chat_export_allowed_sent: None,
             link_previews_disabled: false,
+            phone_silent: None,
             backend,
             link: LinkStatus::Starting,
             syncing: false,
@@ -248,6 +271,8 @@ impl Account {
             search: String::new(),
             search_selected: None,
             search_hits: Vec::new(),
+            search_keys: RefCell::new(HashMap::new()),
+            forward_titles: RefCell::default(),
             typing: HashMap::new(),
             uploads: Vec::new(),
             next_upload: 0,
@@ -389,14 +414,47 @@ impl Account {
         if let Some(known) = self.avatars.get(id) {
             return known.clone();
         }
-        if self.avatar_requests.insert(id.to_owned()) {
-            self.backend.send(crate::backend::Command::FetchAvatar {
-                id: id.to_owned(),
-                full: false,
-                force: false,
-            });
+        if !self.avatar_requests.insert(id.to_owned()) {
+            return None;
         }
-        None
+        let (shown, ask) = known_picture(self.dirs.avatar_file(id, false));
+        if ask {
+            self.request_avatar(id, false);
+        } else {
+            self.avatar_requests.remove(id);
+        }
+        if let Some(picture) = &shown {
+            self.avatars.insert(id.to_owned(), picture.clone());
+        }
+        shown.flatten()
+    }
+
+    /// Returns or requests a full-size profile picture.
+    pub fn avatar_full(&mut self, id: &str) -> Option<PathBuf> {
+        if let Some(known) = self.avatars_full.get(id) {
+            return known.clone();
+        }
+        if !self.avatar_full_requests.insert(id.to_owned()) {
+            return None;
+        }
+        let (shown, ask) = known_picture(self.dirs.avatar_file(id, true));
+        if ask {
+            self.request_avatar(id, true);
+        } else {
+            self.avatar_full_requests.remove(id);
+        }
+        if let Some(picture) = &shown {
+            self.avatars_full.insert(id.to_owned(), picture.clone());
+        }
+        shown.flatten()
+    }
+
+    fn request_avatar(&self, id: &str, full: bool) {
+        self.backend.send(crate::backend::Command::FetchAvatar {
+            id: id.to_owned(),
+            full,
+            force: false,
+        });
     }
 
     /// Asks WhatsApp for a chat's picture again when the remembered copy is

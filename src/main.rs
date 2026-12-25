@@ -559,15 +559,16 @@ fn run() -> eframe::Result<()> {
 /// Threads that catch their own panics. Each wraps its work in
 /// `catch_unwind` and degrades gracefully instead of closing the app:
 /// media decoders (`animation-decode`, `video-decode`, `video-sound`,
-/// `fit-pictures`, `pdf-render`, `pdf-text`) report an unsupported or
-/// unloaded file, while call video and camera threads (`zapfast-camera`,
-/// `zapfast-remote-video`, `camera-check`) log and keep the session or UI
-/// alive.
+/// `fit-pictures`, `profile-pictures`, `pdf-render`, `pdf-text`) report an
+/// unsupported or unloaded file, while call video and camera threads
+/// (`zapfast-camera`, `zapfast-remote-video`, `camera-check`) log and keep the
+/// session or UI alive.
 const CONTAINED_THREADS: &[&str] = &[
     "animation-decode",
     "video-decode",
     "video-sound",
     "fit-pictures",
+    "profile-pictures",
     "pdf-render",
     "pdf-text",
     "zapfast-camera",
@@ -977,6 +978,11 @@ impl Shell {
             None => {}
         }
         #[cfg(target_os = "windows")]
+        if std::mem::take(&mut app.raise_window) && !raise_window(frame) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+        #[cfg(target_os = "windows")]
         if let (Some(window), Some(count)) = (frame.winit_window(), app.taskbar_badge_count())
             && let Some(at) = self.taskbar.show(
                 window,
@@ -994,7 +1000,17 @@ impl Shell {
             28.0 / ctx.zoom_factor()
         };
         fastframe_titlebar::align_traffic_lights(frame, ctx, title_bar);
-        zeus::backdrop::apply(frame, &app.palette, self.transparent);
+        if zeus::backdrop::apply(
+            frame,
+            &app.palette,
+            self.transparent,
+            app.window_backdrop_available(ctx),
+        ) && cfg!(windows)
+        {
+            // OpenGL clears before window logic, so the new background needs
+            // another frame even if nothing else requests one on focus loss.
+            ctx.request_repaint();
+        }
         // A message carried out of the window last frame: its files go on
         // to the system's drag and drop.
         zeus::drag_out::perform(frame);
@@ -1047,6 +1063,36 @@ impl Shell {
             // itself, since there is no backend to answer them.
             None => zeus::demo::tour::respond(app),
         }
+    }
+}
+
+/// Restores and raises the window through Win32. winit's own focus presses
+/// and releases a synthetic Alt first, which other apps' global hotkeys see
+/// as Right Alt. A tray click or another launch lets this process come
+/// forward; returns whether the window is now in front, so the caller can
+/// fall back to winit's focus when Windows refuses.
+#[cfg(target_os = "windows")]
+fn raise_window(frame: &eframe::Frame) -> bool {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow,
+    };
+
+    let Ok(handle) = frame.window_handle() else {
+        return false;
+    };
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+        return false;
+    };
+    let hwnd = HWND(handle.hwnd.get() as *mut _);
+    // SAFETY: a live top-level window of this process, on its own thread.
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let _ = SetForegroundWindow(hwnd);
+        GetForegroundWindow() == hwnd
     }
 }
 
@@ -1337,6 +1383,7 @@ mod panic_tests {
         assert!(is_contained(Some("video-decode")));
         assert!(is_contained(Some("video-sound")));
         assert!(is_contained(Some("fit-pictures")));
+        assert!(is_contained(Some("profile-pictures")));
         assert!(is_contained(Some("zapfast-camera")));
         assert!(is_contained(Some("zapfast-remote-video")));
         assert!(is_contained(Some("camera-check")));
@@ -1357,6 +1404,7 @@ mod panic_tests {
         // A renamed thread would silently lose its guard.
         assert!(include_str!("animation.rs").contains(r#".name("animation-decode".into())"#));
         assert!(include_str!("video.rs").contains(r#".name("video-decode".into())"#));
+        assert!(include_str!("avatars.rs").contains(r#".name("profile-pictures".into())"#));
         assert!(include_str!("calls.rs").contains(r#".name("zapfast-camera".to_owned())"#));
         assert!(include_str!("calls.rs").contains(r#".name("zapfast-remote-video".to_owned())"#));
         assert!(include_str!("camera_check.rs").contains(r#".name("camera-check".to_owned())"#));

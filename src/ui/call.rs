@@ -20,6 +20,8 @@ use crate::ui::{controls, widgets};
 
 /// The area's id, so the surface keeps its place in the layer order.
 const SURFACE: &str = "zapfast-call-surface";
+/// The device-picker popup's area id, kept above the call surface.
+const DEVICES_SURFACE: &str = "zapfast-call-devices";
 /// Padding between the window edge and everything the surface draws.
 const PADDING: f32 = 24.0;
 /// The round controls along the bottom.
@@ -50,7 +52,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     // The whole window, minus the strip macOS keeps for the traffic lights.
     let screen = ctx.content_rect();
     let screen = screen.with_min_y(screen.top() + theme::titlebar_inset(ctx));
-    egui::Area::new(egui::Id::new(SURFACE))
+    let response = egui::Area::new(egui::Id::new(SURFACE))
         .order(egui::Order::Foreground)
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
@@ -88,6 +90,10 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 }
             });
         });
+    if app.call_surface_raise {
+        app.call_surface_raise = false;
+        ctx.move_to_top(response.response.layer_id);
+    }
 }
 
 /// The strip a call keeps at the bottom of the window while the reader is
@@ -102,93 +108,176 @@ pub fn strip(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     let peer = app.call_name();
     let status = status(app.locale, &call);
+    let locale = app.locale;
+    let ptt_text = (call.phase.is_live() && app.settings.push_to_talk && call.phase.is_connected())
+        .then(|| {
+            if call.muted {
+                gettext(locale, "Muted").into_owned()
+            } else if app.push_to_talk.held() {
+                gettext(locale, "Talking").into_owned()
+            } else if ui.ctx().text_edit_focused()
+                && !crate::voice_input::free_while_typing(app.settings.push_to_talk_key())
+            {
+                // The key types into the field instead (see `keys::push_to_talk`).
+                gettext(locale, "Push to talk paused while typing").into_owned()
+            } else {
+                let key = crate::voice_input::key_label(app.settings.push_to_talk_key());
+                gettext(locale, "Hold {key} to talk").replace("{key}", &key)
+            }
+        });
     egui::Panel::bottom("call-strip")
         .show_separator_line(false)
         .frame(
             Frame::new()
                 .fill(palette.accent_fill)
-                .inner_margin(Margin::symmetric(14, 6)),
+                .inner_margin(Margin::symmetric(14, 8)),
         )
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let icon = if call.video { Icon::Video } else { Icon::Phone };
-                theme::icon(ui, icon, 15.0, palette.on_accent);
-                theme::text(
-                    ui,
-                    peer,
-                    theme::semibold(theme::TEXT_CONTROL),
-                    palette.on_accent,
-                );
-                theme::text(
-                    ui,
-                    status,
-                    theme::medium(theme::TEXT_CONTROL),
-                    palette.on_accent,
-                );
-                if !call.phase.is_live() {
-                    return;
-                }
-                if app.settings.push_to_talk && call.phase.is_connected() {
-                    let locale = app.locale;
-                    let text = if call.muted {
-                        gettext(locale, "Muted").into_owned()
-                    } else if app.push_to_talk.held() {
-                        gettext(locale, "Talking").into_owned()
-                    } else if ui.ctx().text_edit_focused()
-                        && !crate::voice_input::free_while_typing(app.settings.push_to_talk_key())
-                    {
-                        // The key types into the field instead (see `keys::push_to_talk`).
-                        gettext(locale, "Push to talk paused while typing").into_owned()
-                    } else {
-                        let key = crate::voice_input::key_label(app.settings.push_to_talk_key());
-                        gettext(locale, "Hold {key} to talk").replace("{key}", &key)
-                    };
-                    ui.add_space(8.0);
-                    theme::text(
-                        ui,
-                        "·",
-                        theme::medium(theme::TEXT_CONTROL),
-                        palette.on_accent,
-                    );
-                    theme::text(
-                        ui,
-                        text,
-                        theme::medium(theme::TEXT_CONTROL),
-                        palette.on_accent,
-                    );
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let locale = app.locale;
-                    let hang_up = gettext(locale, "Hang up").into_owned();
-                    if theme::icon_button(
-                        ui,
-                        Icon::PhoneOff,
-                        16.0,
-                        palette.on_accent,
-                        palette.on_accent,
-                        &hang_up,
+            let (strip_rect, _) =
+                ui.allocate_exact_size(vec2(ui.available_width(), 26.0), egui::Sense::hover());
+            let mut hangup_clicked = false;
+            // The strip itself is a way back too. It is registered before its
+            // buttons, so they keep their own hover and clicks, and takes no
+            // keyboard focus, which the button beside it offers.
+            let mut return_clicked = call.phase.is_live()
+                && ui
+                    .interact(
+                        strip_rect,
+                        ui.id().with("call-strip-banner"),
+                        egui::Sense::CLICK,
                     )
-                    .clicked()
-                    {
-                        app.actions.push(Action::HangupCall);
-                    }
-                    let back = gettext(locale, "Return to the call").into_owned();
-                    let response = ui.add(
-                        egui::Button::new(
-                            egui::RichText::new(&back)
-                                .font(theme::semibold(theme::TEXT_CONTROL))
-                                .color(palette.on_accent),
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked();
+            let mut left_max_x = strip_rect.right();
+            if call.phase.is_live() {
+                ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(strip_rect)
+                        .layout(Layout::right_to_left(Align::Center)),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        let hang_up = gettext(locale, "Hang up").into_owned();
+                        if theme::icon_button(
+                            ui,
+                            Icon::PhoneOff,
+                            16.0,
+                            palette.on_accent,
+                            palette.on_accent,
+                            &hang_up,
                         )
-                        .frame(false),
-                    );
-                    if response
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .clicked()
-                    {
-                        app.actions.push(Action::ReturnToCall);
-                    }
-                });
-            });
+                        {
+                            hangup_clicked = true;
+                        }
+                        let back = gettext(locale, "Return to the call").into_owned();
+                        let pill_id = ui.id().with("return-to-call-pill");
+                        let hovered = ui
+                            .ctx()
+                            .data(|data| data.get_temp::<bool>(pill_id))
+                            .unwrap_or(false);
+                        let pill_fill = if hovered {
+                            palette.on_accent.gamma_multiply(0.24)
+                        } else {
+                            palette.on_accent.gamma_multiply(0.16)
+                        };
+                        let response = ui.add(
+                            egui::Button::new(
+                                egui::RichText::new(&back)
+                                    .font(theme::semibold(theme::TEXT_CONTROL))
+                                    .color(palette.on_accent),
+                            )
+                            .fill(pill_fill)
+                            .stroke(egui::Stroke::NONE)
+                            .corner_radius(CornerRadius::same(12))
+                            .min_size(vec2(0.0, 24.0)),
+                        );
+                        ui.ctx()
+                            .data_mut(|data| data.insert_temp(pill_id, response.hovered()));
+                        left_max_x = (response.rect.left() - 12.0).max(strip_rect.left());
+                        if response
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            return_clicked = true;
+                        }
+                    },
+                );
+            }
+            let left_rect =
+                Rect::from_min_max(strip_rect.min, egui::pos2(left_max_x, strip_rect.bottom()));
+            if left_rect.width() > 20.0 {
+                ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(left_rect)
+                        .layout(Layout::left_to_right(Align::Center)),
+                    |ui| {
+                        ui.set_clip_rect(left_rect);
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let icon = if call.video { Icon::Video } else { Icon::Phone };
+                        theme::icon(ui, icon, 15.0, palette.on_accent);
+                        let status_galley = ui.painter().layout_no_wrap(
+                            status.clone(),
+                            theme::medium(theme::TEXT_CONTROL),
+                            palette.on_accent,
+                        );
+                        let ptt_w = if let Some(ptt) = &ptt_text {
+                            let dot = ui.painter().layout_no_wrap(
+                                "·".to_owned(),
+                                theme::medium(theme::TEXT_CONTROL),
+                                palette.on_accent,
+                            );
+                            let ptt_galley = ui.painter().layout_no_wrap(
+                                ptt.clone(),
+                                theme::medium(theme::TEXT_CONTROL),
+                                palette.on_accent,
+                            );
+                            8.0 + dot.size().x + 8.0 + ptt_galley.size().x + 8.0
+                        } else {
+                            0.0
+                        };
+                        let status_w = status_galley.size().x + 8.0 + ptt_w;
+                        let peer_max = (ui.available_width() - status_w).max(0.0);
+                        if peer_max > 12.0 {
+                            ui.allocate_ui(vec2(peer_max, left_rect.height()), |ui| {
+                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                    theme::text(
+                                        ui,
+                                        peer,
+                                        theme::semibold(theme::TEXT_CONTROL),
+                                        palette.on_accent,
+                                    );
+                                });
+                            });
+                        }
+                        theme::text(
+                            ui,
+                            status,
+                            theme::medium(theme::TEXT_CONTROL),
+                            palette.on_accent,
+                        );
+                        if let Some(ptt) = ptt_text {
+                            ui.add_space(8.0);
+                            theme::text(
+                                ui,
+                                "·",
+                                theme::medium(theme::TEXT_CONTROL),
+                                palette.on_accent,
+                            );
+                            theme::text(
+                                ui,
+                                ptt,
+                                theme::medium(theme::TEXT_CONTROL),
+                                palette.on_accent,
+                            );
+                        }
+                    },
+                );
+            }
+            if hangup_clicked {
+                app.actions.push(Action::HangupCall);
+            } else if return_clicked {
+                app.actions.push(Action::ReturnToCall);
+            }
         });
 }
 
@@ -310,13 +399,16 @@ fn live(
 
     corner_buttons(ui, app, call, area, remote.is_some());
 
-    let controls_row = bottom_row(ui, area, CONTROL, |ui| controls(ui, app, call, palette));
+    let mut devices_anchor = None;
+    let controls_row = bottom_row(ui, area, CONTROL, |ui| {
+        devices_anchor = Some(controls(ui, app, call, palette));
+    });
     let top = talk_button(ui, app, call, palette, area, controls_row.top() - 20.0);
-    if app.call_devices_open && call.phase.is_live() {
-        let above = area.with_max_y(top);
-        bottom_row(ui, above, PICKER_HEIGHT, |ui| {
-            devices(ui, app, call, palette)
-        });
+    if app.call_devices_open
+        && call.phase.is_live()
+        && let Some(anchor) = devices_anchor
+    {
+        devices_popup(ui.ctx(), app, call, palette, area, top, anchor);
     }
 }
 
@@ -534,8 +626,9 @@ fn control(
     .inner
 }
 
-/// Mute, the device pickers, and hang up.
-fn controls(ui: &mut egui::Ui, app: &mut App, call: &CallUpdate, palette: &Palette) {
+/// Mute, the device pickers, and hang up. Returns the device-picker button's
+/// rectangle so its popup can animate from it.
+fn controls(ui: &mut egui::Ui, app: &mut App, call: &CallUpdate, palette: &Palette) -> Rect {
     let locale = app.locale;
     let live = call.phase.is_live();
     // A group call takes video only when it began as a video call: the
@@ -603,7 +696,8 @@ fn controls(ui: &mut egui::Ui, app: &mut App, call: &CallUpdate, palette: &Palet
         } else {
             (palette.surface_active, palette.text)
         };
-        if control(ui, Icon::Settings, fill, tint, &tip, live).clicked() {
+        let devices_button = control(ui, Icon::EllipsisVertical, fill, tint, &tip, live);
+        if devices_button.clicked() {
             app.call_devices_open = !open;
         }
 
@@ -620,6 +714,7 @@ fn controls(ui: &mut egui::Ui, app: &mut App, call: &CallUpdate, palette: &Palet
         {
             app.actions.push(Action::HangupCall);
         }
+        devices_button.rect
     }
 }
 
@@ -701,6 +796,64 @@ fn talk_button(
 /// The height of push to talk's button.
 const TALK_HEIGHT: f32 = 34.0;
 
+/// The device-picker popup: frosted glass above the call controls, growing from
+/// `anchor` as it opens and shrinking back as it closes.
+fn devices_popup(
+    ctx: &egui::Context,
+    app: &mut App,
+    call: &CallUpdate,
+    palette: &Palette,
+    area: Rect,
+    bottom: f32,
+    anchor: Rect,
+) {
+    let pickers = if call.video { 3.0 } else { 2.0 };
+    let margin = Margin::symmetric(16, 12);
+    let content_width = pickers * PICKER + (pickers - 1.0) * theme::SPACE_L;
+    let default_size = vec2(
+        content_width + f32::from(margin.left + margin.right),
+        PICKER_HEIGHT + f32::from(margin.top + margin.bottom),
+    );
+    let id = egui::Id::new(DEVICES_SURFACE);
+    let layer = egui::LayerId::new(egui::Order::Foreground, id);
+    let frost = widgets::Frost::reserve(ctx, layer, theme::RADIUS_MENU);
+    let shown = egui::Area::new(id)
+        .order(egui::Order::Foreground)
+        .pivot(egui::Align2::CENTER_BOTTOM)
+        .fixed_pos(egui::pos2(area.center().x, bottom))
+        .default_size(default_size)
+        .constrain_to(area)
+        .show(ctx, |ui| {
+            Frame::new()
+                .fill(palette.menu_glass())
+                .stroke(egui::Stroke::new(1.0, palette.outline))
+                .corner_radius(CornerRadius::same(theme::RADIUS_MENU))
+                .inner_margin(margin)
+                .shadow(palette.float_shadow())
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| devices(ui, app, call, palette));
+                })
+        });
+    let rect = shown.response.rect;
+    frost.place(rect);
+    let pivot = egui::pos2(
+        anchor.center().x.clamp(rect.left(), rect.right()),
+        rect.bottom(),
+    );
+    super::closing::surface(ctx, layer, pivot, theme::MOTION_QUICK);
+    if !egui::Popup::is_any_open(ctx) {
+        let clicked_outside = ctx.input(|input| input.pointer.any_pressed())
+            && ctx
+                .input(|input| input.pointer.interact_pos())
+                .is_some_and(|at| !rect.contains(at) && !anchor.contains(at));
+        if clicked_outside {
+            app.call_devices_open = false;
+        } else {
+            ctx.move_to_top(layer);
+        }
+    }
+}
+
 /// The microphone and speaker pickers. Each one rebinds a live stream, so
 /// what it shows is what is in use; nothing about the system changes.
 fn devices(ui: &mut egui::Ui, app: &mut App, call: &CallUpdate, palette: &Palette) {
@@ -726,9 +879,6 @@ fn devices(ui: &mut egui::Ui, app: &mut App, call: &CallUpdate, palette: &Palett
         .collect();
     let mut actions = Vec::new();
     {
-        let pickers = if call.video { 3.0 } else { 2.0 };
-        let width = pickers * PICKER + (pickers - 1.0) * 16.0;
-        ui.add_space(((ui.available_width() - width) / 2.0).max(0.0));
         Picker {
             salt: "call-microphone",
             icon: Icon::Mic,
@@ -1084,15 +1234,17 @@ fn group_live(
     });
     corner_buttons(ui, app, call, area, false);
 
-    let controls_row = bottom_row(ui, area, CONTROL, |ui| controls(ui, app, call, palette));
+    let mut devices_anchor = None;
+    let controls_row = bottom_row(ui, area, CONTROL, |ui| {
+        devices_anchor = Some(controls(ui, app, call, palette));
+    });
     let top = talk_button(ui, app, call, palette, area, controls_row.top() - 20.0);
     let mut bottom = top;
-    if app.call_devices_open && call.phase.is_live() {
-        let above = area.with_max_y(top);
-        let pickers = bottom_row(ui, above, PICKER_HEIGHT, |ui| {
-            devices(ui, app, call, palette)
-        });
-        bottom = pickers.top() - 16.0;
+    if app.call_devices_open
+        && call.phase.is_live()
+        && let Some(anchor) = devices_anchor
+    {
+        devices_popup(ui.ctx(), app, call, palette, area, top, anchor);
     }
     // What moved under the call, between the tiles and the controls.
     let notes_height = notes_height(call);

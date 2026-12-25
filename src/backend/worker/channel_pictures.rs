@@ -104,6 +104,7 @@ impl Worker {
                 id,
                 full,
                 path: None,
+                changed: false,
             });
             return;
         };
@@ -124,14 +125,23 @@ impl Worker {
                 match picture.path(full) {
                     Some(direct_path) => download_avatar(&gate, picture_url(direct_path), path)
                         .await
-                        .map(Some),
+                        .map(|(path, changed)| Some((path, changed))),
                     None => Ok(None),
                 }
             }
             .await;
             match fetched {
-                Ok(path) => {
-                    let _ = commands.send(Command::AvatarFetched { id, full, path });
+                Ok(found) => {
+                    let (path, changed) = match found {
+                        Some((path, changed)) => (Some(path), changed),
+                        None => (None, false),
+                    };
+                    let _ = commands.send(Command::AvatarFetched {
+                        id,
+                        full,
+                        path,
+                        changed,
+                    });
                 }
                 Err(error) => {
                     log::debug!("no channel picture yet: {error}");
@@ -217,7 +227,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_changed_channel_picture_drops_the_cached_copy() {
+    async fn a_changed_channel_picture_is_asked_for_again() {
         let (mut worker, events, _, _) = super::super::receipt_tests::worker();
         let cached = worker.avatar_file(CHANNEL, false);
         std::fs::create_dir_all(cached.parent().unwrap()).unwrap();
@@ -225,10 +235,19 @@ mod tests {
 
         worker.channel_pictures_listed(Some(vec![(CHANNEL.into(), picture("first"))]));
         worker.channel_pictures_listed(Some(vec![(CHANNEL.into(), picture("first"))]));
-        assert!(cached.exists(), "an unchanged picture keeps its cache");
+        let state = || crate::avatars::on_disk(cached.clone());
+        assert_eq!(
+            state(),
+            crate::avatars::OnDisk::Fresh(Some(cached.clone())),
+            "an unchanged picture keeps its cache"
+        );
 
         worker.channel_pictures_listed(Some(vec![(CHANNEL.into(), picture("second"))]));
-        assert!(!cached.exists());
+        assert_eq!(
+            state(),
+            crate::avatars::OnDisk::Stale(cached.clone()),
+            "the old one shows until the new one is here"
+        );
         for full in [false, true] {
             assert!(
                 worker
@@ -238,6 +257,7 @@ mod tests {
         }
 
         worker.channel_pictures_listed(Some(vec![(CHANNEL.into(), ChannelPicture::default())]));
+        assert!(!cached.exists(), "a removed one goes");
         let removed: Vec<_> = events
             .try_iter()
             .filter(|event| matches!(event, Event::Avatar { path: None, .. }))

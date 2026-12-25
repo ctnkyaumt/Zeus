@@ -7,7 +7,7 @@
 
 use std::borrow::Cow;
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -39,6 +39,17 @@ const SECRET_PATTERNS: &[&str] = &[
     "secret=",
     "password=",
     "authorization:",
+    "cookie",
+    "set-cookie",
+    "x-api-key",
+    "session=",
+    "auth=",
+    "pass=",
+    "pwd=",
+    "sig=",
+    "signature=",
+    "media_key=",
+    "enc_key=",
 ];
 
 /// Rewrites a log line before it is written.
@@ -78,14 +89,16 @@ pub fn launch_banner(n: usize) -> String {
     format!("{LAUNCH_PREFIX}{}{LAUNCH_SUFFIX}", ordinal(n))
 }
 
+fn is_launch_banner(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.starts_with(LAUNCH_PREFIX) && trimmed.ends_with(LAUNCH_SUFFIX)
+}
+
 /// Counts existing launch separator banners in a daily log file's contents.
 pub fn count_launches(contents: &str) -> usize {
     contents
         .lines()
-        .filter(|line| {
-            let trimmed = line.trim();
-            trimmed.starts_with(LAUNCH_PREFIX) && trimmed.ends_with(LAUNCH_SUFFIX)
-        })
+        .filter(|line| is_launch_banner(line))
         .count()
 }
 
@@ -142,28 +155,137 @@ fn is_surrounding_punct(c: char) -> bool {
 }
 
 fn is_phone_byte(byte: u8) -> bool {
-    byte.is_ascii_digit() || matches!(byte, b'+' | b'-' | b'(' | b')')
+    byte.is_ascii_digit() || matches!(byte, b'+' | b'-' | b'(' | b')' | b'.')
+}
+
+fn is_valid_phone_shape(text: &str) -> bool {
+    if text.is_empty() || is_iso_date(text) || text.parse::<std::net::Ipv4Addr>().is_ok() {
+        return false;
+    }
+    if text.contains("..") || !text.bytes().all(is_phone_byte) {
+        return false;
+    }
+    !text.bytes().skip(1).any(|byte| byte == b'+')
+}
+
+fn looks_like_phone_value(text: &str, min_digits_without_plus: usize) -> bool {
+    if !is_valid_phone_shape(text) {
+        return false;
+    }
+    if text.contains('.') && !text.starts_with('+') && text.matches('.').count() < 2 {
+        return false;
+    }
+    let digits = text.bytes().filter(u8::is_ascii_digit).count();
+    if text.starts_with('+') {
+        digits >= 7
+    } else {
+        digits >= min_digits_without_plus
+    }
+}
+
+fn strip_phone_prefix(text: &str) -> Option<(&str, usize)> {
+    let lower = text.to_ascii_lowercase();
+    for (prefix, min_digits) in [
+        ("phone=", 7),
+        ("phone:", 7),
+        ("tel:", 7),
+        ("tel=", 7),
+        ("number=", 10),
+        ("number:", 10),
+    ] {
+        if lower.starts_with(prefix) {
+            return text.get(prefix.len()..).map(|rest| (rest, min_digits));
+        }
+    }
+    None
 }
 
 fn looks_like_phone(word: &str) -> bool {
     let trimmed = word.trim_matches(is_surrounding_punct);
-    if trimmed.is_empty() || is_iso_date(trimmed) {
-        return false;
+    if let Some((value, min_digits)) = strip_phone_prefix(trimmed) {
+        let value = value.trim_matches(is_surrounding_punct);
+        return looks_like_phone_value(value, min_digits);
     }
-    if !trimmed.bytes().all(is_phone_byte) {
-        return false;
-    }
-    let digits = trimmed.bytes().filter(u8::is_ascii_digit).count();
-    if trimmed.starts_with('+') {
-        digits >= 7
-    } else {
-        digits >= 10
-    }
+    looks_like_phone_value(trimmed, 10)
 }
 
-fn expects_auth_token(lower: &str) -> bool {
-    lower.contains("authorization:")
-        && (lower.ends_with(':') || lower.ends_with("bearer") || lower.ends_with("basic"))
+fn is_parenthesized_area_code(word: &str) -> Option<usize> {
+    let outer = word.trim_matches(|c: char| is_surrounding_punct(c) && c != '(' && c != ')');
+    let inner = outer.strip_prefix('(')?.strip_suffix(')')?;
+    let len = inner.len();
+    ((2..=5).contains(&len) && inner.bytes().all(|byte| byte.is_ascii_digit())).then_some(len)
+}
+
+fn is_phone_continuation(word: &str) -> Option<usize> {
+    let lower = word.to_ascii_lowercase();
+    if word.contains("://")
+        || JID_DOMAINS.iter().any(|domain| lower.contains(domain))
+        || SECRET_PATTERNS
+            .iter()
+            .any(|pattern| lower.contains(pattern))
+    {
+        return None;
+    }
+    let trimmed = word.trim_matches(is_surrounding_punct);
+    if trimmed.starts_with('+') || !is_valid_phone_shape(trimmed) {
+        return None;
+    }
+    if trimmed.contains('.') && trimmed.matches('.').count() < 2 {
+        return None;
+    }
+    let digits = trimmed.bytes().filter(u8::is_ascii_digit).count();
+    (1..=12).contains(&digits).then_some(digits)
+}
+
+fn phone_span_start(first_word: &str) -> Option<(usize, usize)> {
+    let first_trimmed = first_word.trim_matches(is_surrounding_punct);
+    if let Some(digits) = is_parenthesized_area_code(first_word) {
+        return Some((digits, 10));
+    }
+    if let Some((value, min_digits)) = strip_phone_prefix(first_trimmed) {
+        let value = value.trim_matches(is_surrounding_punct);
+        if !is_valid_phone_shape(value) {
+            return None;
+        }
+        let digits = value.bytes().filter(u8::is_ascii_digit).count();
+        if digits == 0 {
+            return None;
+        }
+        let min_total = if value.starts_with('+') { 7 } else { min_digits };
+        return Some((digits, min_total));
+    }
+    if first_trimmed.starts_with('+') && is_valid_phone_shape(first_trimmed) {
+        let digits = first_trimmed.bytes().filter(u8::is_ascii_digit).count();
+        return (digits > 0).then_some((digits, 7));
+    }
+    None
+}
+
+fn phone_token_span(words: &[&str], start: usize) -> Option<usize> {
+    if start + 1 >= words.len() {
+        return None;
+    }
+    let (mut total_digits, min_total) = phone_span_start(words[start])?;
+
+    let mut count = 1;
+    for &next in words.iter().skip(start + 1).take(5) {
+        let Some(digits) = is_phone_continuation(next) else {
+            break;
+        };
+        if total_digits + digits > 15 {
+            break;
+        }
+        total_digits += digits;
+        count += 1;
+    }
+
+    (count >= 2 && total_digits >= min_total).then_some(count)
+}
+
+fn expects_secret_value(lower: &str) -> bool {
+    (lower.contains("authorization:")
+        && (lower.ends_with(':') || lower.ends_with("bearer") || lower.ends_with("basic")))
+        || matches!(lower, "cookie:" | "set-cookie:" | "x-api-key:")
 }
 
 /// Scrubs URLs, WhatsApp JIDs, secret tokens, and phone-number-like tokens from
@@ -172,12 +294,15 @@ pub fn sanitize_message(message: &str) -> String {
     let words: Vec<&str> = message.split_whitespace().collect();
     let mut out = Vec::with_capacity(words.len());
     let mut redact_next = false;
+    let mut idx = 0;
 
-    for (idx, &word) in words.iter().enumerate() {
+    while idx < words.len() {
+        let word = words[idx];
         let lower = word.to_ascii_lowercase();
         if redact_next {
             out.push("<redacted>");
             redact_next = matches!(lower.as_str(), "bearer" | "basic");
+            idx += 1;
             continue;
         }
         if word.contains("://") {
@@ -189,7 +314,7 @@ pub fn sanitize_message(message: &str) -> String {
             .any(|pattern| lower.contains(pattern))
         {
             out.push("<redacted>");
-            if expects_auth_token(&lower) {
+            if expects_secret_value(&lower) {
                 redact_next = true;
             }
         } else if lower == "bearer" && idx + 1 < words.len() {
@@ -197,9 +322,14 @@ pub fn sanitize_message(message: &str) -> String {
             redact_next = true;
         } else if looks_like_phone(word) {
             out.push("<number>");
+        } else if let Some(consumed) = phone_token_span(&words, idx) {
+            out.push("<number>");
+            idx += consumed;
+            continue;
         } else {
             out.push(word);
         }
+        idx += 1;
     }
 
     out.join(" ")
@@ -394,26 +524,55 @@ fn restrict_directory(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn read_lossy_if_exists(path: &Path) -> std::io::Result<Option<String>> {
-    match std::fs::read(path) {
-        Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
+fn separator_for_existing(file: &mut File) -> std::io::Result<&'static [u8]> {
+    if file.metadata()?.len() == 0 {
+        return Ok(b"");
     }
+    file.seek(SeekFrom::End(-1))?;
+    let mut last = [0_u8; 1];
+    file.read_exact(&mut last)?;
+    Ok(if last[0] == b'\n' { b"\n" } else { b"\n\n" })
 }
 
-fn write_separator(file: &mut File, existing: Option<&str>) -> std::io::Result<()> {
-    let Some(text) = existing else {
-        return Ok(());
+fn count_launches_streaming(file: File) -> std::io::Result<usize> {
+    let mut reader = BufReader::new(file);
+    let mut buf = Vec::new();
+    let mut count = 0;
+    loop {
+        buf.clear();
+        if reader.read_until(b'\n', &mut buf)? == 0 {
+            break;
+        }
+        let line = String::from_utf8_lossy(&buf);
+        if is_launch_banner(&line) {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+fn inspect_launch_file(path: &Path) -> std::io::Result<(usize, &'static [u8])> {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((0, b"")),
+        Err(error) => return Err(error),
     };
-    if text.is_empty() {
-        return Ok(());
+    let separator = separator_for_existing(&mut file)?;
+    if separator.is_empty() {
+        return Ok((0, separator));
     }
-    if !text.ends_with('\n') {
-        file.write_all(b"\n")?;
-    }
-    file.write_all(b"\n")?;
-    Ok(())
+    file.seek(SeekFrom::Start(0))?;
+    let launches = count_launches_streaming(file)?;
+    Ok((launches, separator))
+}
+
+fn inspect_rollover_file(path: &Path) -> std::io::Result<&'static [u8]> {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(b""),
+        Err(error) => return Err(error),
+    };
+    separator_for_existing(&mut file)
 }
 
 fn open_launch_file(
@@ -423,10 +582,10 @@ fn open_launch_file(
 ) -> std::io::Result<File> {
     ensure_private_dir(dir)?;
     let path = daily_log_path(dir, date);
-    let existing = read_lossy_if_exists(&path)?;
-    let launch_no = existing.as_deref().map_or(0, count_launches) + 1;
+    let (launches, separator) = inspect_launch_file(&path)?;
+    let launch_no = launches + 1;
     let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
-    write_separator(&mut file, existing.as_deref())?;
+    file.write_all(separator)?;
     writeln!(file, "{}", launch_banner(launch_no))?;
     file.flush()?;
     prune_old_logs(dir, keep_days);
@@ -440,9 +599,9 @@ fn open_rollover_file(
 ) -> std::io::Result<File> {
     ensure_private_dir(dir)?;
     let path = daily_log_path(dir, date);
-    let existing = read_lossy_if_exists(&path)?;
+    let separator = inspect_rollover_file(&path)?;
     let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
-    write_separator(&mut file, existing.as_deref())?;
+    file.write_all(separator)?;
     writeln!(file, "{ROLLOVER_BANNER}")?;
     file.flush()?;
     prune_old_logs(dir, keep_days);
@@ -806,6 +965,64 @@ mod tests {
                     via WASAPI ({0.0.0.00000000}.{0e6afbdc-e22c-4ded-be3b-a92a725e1c94}) \
                     status HTTP 410 code 0x00000005";
         assert_eq!(sanitize_message(diag), diag);
+    }
+
+    #[test]
+    fn sanitize_message_scrubs_spaced_dotted_prefixed_numbers_and_extra_secrets() {
+        let input = "call +90 555 123 4567 or +1 800 555 0199 or +1 (800) 555-0199 \
+                     and (800) 555 0199 dotted 555.123.4567 +90.555.123.4567 \
+                     prefixed phone=905551234567 tel:+905551234567 number=+905551234567 \
+                     spaced phone=+90 555 123 4567 \
+                     Cookie: sid=1 Set-Cookie: a=b X-API-Key: k1 \
+                     session=s1 auth=a1 pass=p1 pwd=p2 sig=s2 signature=s3 \
+                     media_key=mk enc_key=ek";
+        let got = sanitize_message(input);
+        let expected = "call <number> or <number> or <number> \
+                        and <number> dotted <number> <number> \
+                        prefixed <number> <number> <number> \
+                        spaced <number> \
+                        <redacted> <redacted> <redacted> <redacted> <redacted> <redacted> \
+                        <redacted> <redacted> <redacted> <redacted> <redacted> <redacted> \
+                        <redacted> <redacted>";
+        assert_eq!(got, expected);
+
+        let safe = "frame 1 2 ports 8080 8443 ip 127.0.0.1 192.168.1.1 192.168.100.254 \
+                    version 1.2.2 number=42 delta +1 2 on 2026-12-19";
+        assert_eq!(sanitize_message(safe), safe);
+    }
+
+    #[test]
+    fn streaming_launch_and_rollover_handle_empty_partial_newline_and_lossy_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        let day = jiff::civil::Date::new(2026, 12, 19).unwrap();
+        let path = daily_log_path(dir.path(), day);
+
+        // Pre-existing empty file starts cleanly without leading blank lines.
+        std::fs::write(&path, b"").unwrap();
+        drop(open_launch_file(dir.path(), day, DEFAULT_KEEP_DAYS).unwrap());
+        let first = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(first, "------------1st launch------------\n");
+
+        // Append raw invalid UTF-8 without trailing newline; streaming counter still counts
+        // banner #1 and adds "\n\n" before banner #2.
+        {
+            let mut raw = OpenOptions::new().append(true).open(&path).unwrap();
+            raw.write_all(b"partial-\xff-bytes").unwrap();
+        }
+        drop(open_launch_file(dir.path(), day, DEFAULT_KEEP_DAYS).unwrap());
+        let second_bytes = std::fs::read(&path).unwrap();
+        let second = String::from_utf8_lossy(&second_bytes);
+        assert!(second.contains("partial-\u{fffd}-bytes\n\n------------2nd launch------------\n"));
+
+        // Rollover onto an existing file ending with a newline adds one blank line and keeps
+        // the launch count untouched.
+        drop(open_rollover_file(dir.path(), day, DEFAULT_KEEP_DAYS).unwrap());
+        let third_bytes = std::fs::read(&path).unwrap();
+        let third = String::from_utf8_lossy(&third_bytes);
+        assert!(third.ends_with(&format!(
+            "------------2nd launch------------\n\n{ROLLOVER_BANNER}\n"
+        )));
+        assert_eq!(count_launches(&third), 2);
     }
 
     #[test]

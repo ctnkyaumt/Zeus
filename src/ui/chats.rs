@@ -5,7 +5,7 @@ use egui::{Align, Frame, Key, Layout, Margin, Rect, Sense, Vec2, pos2, vec2};
 use super::widgets::FrostedPopup;
 use crate::app::App;
 use crate::backend::LinkStatus;
-use crate::model::{Action, Chat, ChatFilter, Contact, Dialog, Message, Page};
+use crate::model::{Action, Chat, ChatFilter, Dialog, Message, Page};
 use crate::theme::{self, Icon, Palette};
 
 use super::conversation;
@@ -2926,17 +2926,10 @@ fn results(app: &mut App, ui: &mut egui::Ui) {
                             ui.push_id("self", |ui| self_row(app, ui));
                         }
                         ResultRow::Contact(position) => {
-                            let Some(contact) = view
-                                .contacts
-                                .get(position)
-                                .and_then(|id| app.contacts.get(id))
-                                .cloned()
-                            else {
+                            let Some(id) = view.contacts.get(position).cloned() else {
                                 return;
                             };
-                            ui.push_id(("contact", &contact.id), |ui| {
-                                contact_row(app, ui, &contact, false)
-                            });
+                            ui.push_id(("contact", &id), |ui| contact_row(app, ui, &id, false));
                         }
                     }
                 });
@@ -3036,7 +3029,7 @@ fn hit_row(app: &mut App, ui: &mut egui::Ui, hit: &Message) {
             let first = app.short_name(&hit.sender, &sender);
             let who = widgets::line(
                 ui,
-                &format!("{first}: "),
+                &sender_prefix(first),
                 theme::regular(theme::TEXT_CONTROL),
                 palette.dim,
                 (right - x) * 0.5,
@@ -3065,12 +3058,12 @@ fn hit_row(app: &mut App, ui: &mut egui::Ui, hit: &Message) {
 }
 
 /// A contact without a chat. Clicking starts one.
-pub(super) fn contact_row(app: &mut App, ui: &mut egui::Ui, contact: &Contact, selected: bool) {
-    let name = app.display_name(&contact.id);
-    let detail = crate::model::phone_of(&contact.id).map(crate::util::phone);
-    if person_row(app, ui, &contact.id, &name, detail.as_deref(), selected).clicked() {
+pub(super) fn contact_row(app: &mut App, ui: &mut egui::Ui, id: &str, selected: bool) {
+    let name = app.display_name(id);
+    let detail = crate::model::phone_of(id).map(crate::util::phone);
+    if person_row(app, ui, id, &name, detail.as_deref(), selected).clicked() {
         app.actions.push(Action::StartChat {
-            id: contact.id.clone(),
+            id: id.to_owned(),
             name,
             dismiss_dialog: true,
         });
@@ -3087,11 +3080,6 @@ pub(super) fn self_row(app: &mut App, ui: &mut egui::Ui) {
     if person_row(app, ui, &me, &name, Some(detail.as_ref()), false).clicked() {
         app.actions.push(Action::MessageYourself);
     }
-}
-
-/// The contact whose row New chat last scrolled into view as its first match.
-pub(super) fn revealed_row_id() -> egui::Id {
-    egui::Id::new("person-row-revealed")
 }
 
 /// A row that starts something, drawn like a person's: an icon on the
@@ -3147,30 +3135,16 @@ fn person_row(
         vec2(ui.available_width(), theme::ROW_HEIGHT),
         Sense::click(),
     );
+    // Read as the name and number painted on it: the row draws its text
+    // itself, which a screen reader would not otherwise hear.
+    response.widget_info(|| {
+        let label = match detail {
+            Some(detail) => format!("{name}, {detail}"),
+            None => name.to_owned(),
+        };
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label)
+    });
     theme::reveal_focus(&response);
-    // The highlighted row is scrolled into view once each time it changes, so
-    // Enter never opens a chat the list has scrolled past. Scrolling again
-    // every frame would fight the reader.
-    let revealed = revealed_row_id();
-    if selected {
-        if ui
-            .ctx()
-            .data(|data| data.get_temp::<String>(revealed))
-            .as_deref()
-            != Some(id)
-        {
-            response.scroll_to_me(Some(egui::Align::Center));
-            ui.ctx()
-                .data_mut(|data| data.insert_temp(revealed, id.to_owned()));
-        }
-    } else if ui
-        .ctx()
-        .data(|data| data.get_temp::<String>(revealed))
-        .as_deref()
-        == Some(id)
-    {
-        ui.ctx().data_mut(|data| data.remove::<String>(revealed));
-    }
     if ui.is_rect_visible(rect) {
         if selected {
             widgets::row_highlight(ui, &palette, rect, palette.surface_active);
@@ -3658,7 +3632,7 @@ fn chat_row(
             } else if chat.is_group() {
                 let sender = app.display_name_or(&last.sender, last.sender_name.as_deref());
                 let first = app.short_name(&last.sender, &sender);
-                prefix = format!("{first}: ");
+                prefix = sender_prefix(first);
                 let sender = widgets::line(
                     ui,
                     &prefix,
@@ -4016,6 +3990,13 @@ pub fn preview_icon(last: &crate::model::LastMessage) -> Option<(Icon, bool)> {
         "Video call" => (Icon::Video, false),
         _ => return None,
     })
+}
+
+/// What a group row shows before its last message: the sender's name and a
+/// colon. The name is isolated so a right-to-left one keeps the colon after
+/// it, on its right, rather than taking the colon to its other side.
+pub fn sender_prefix(name: &str) -> String {
+    format!("{}: ", crate::bidi::isolate(name))
 }
 
 /// Where a chat row's latest-message preview sits, for hover tests.

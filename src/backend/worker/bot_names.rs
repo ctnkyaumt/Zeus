@@ -124,12 +124,13 @@ impl Worker {
 }
 
 /// Whether a chat is a bot's still showing no name from its profile: none,
-/// its bare id, or a push name (`~Name`).
+/// its bare id, a push name (`~Name`), or the generic placeholder.
 pub(super) fn needs_bot_name(chat: &Chat) -> bool {
     crate::model::is_bot(&chat.id)
         && (chat.name.trim().is_empty()
             || chat.name == fallback_name(&chat.id)
-            || chat.name.starts_with('~'))
+            || chat.name.starts_with('~')
+            || chat.name.eq_ignore_ascii_case("AI assistant"))
 }
 
 #[cfg(test)]
@@ -190,5 +191,13 @@ mod tests {
         worker.bot_names_asked.insert("1@bot".to_owned());
         worker.bot_names(worker.privacy_generation, Vec::new(), true);
         assert!(worker.bot_names_asked.is_empty());
+    }
+
+    #[test]
+    fn a_bot_chat_with_the_placeholder_name_still_asks_for_its_profile_name() {
+        let bot = "1807000000000001@bot";
+        assert!(needs_bot_name(&Chat::new(bot.into(), "AI assistant".into())));
+        assert!(needs_bot_name(&Chat::new(bot.into(), "ai assistant".into())));
+        assert!(!needs_bot_name(&Chat::new(bot.into(), "Muse".into())));
     }
 }

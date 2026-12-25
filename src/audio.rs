@@ -347,6 +347,21 @@ impl Player {
         self.finished = None;
     }
 
+    /// Holds a playing clip of `message`, without a sound device.
+    #[cfg(test)]
+    pub(crate) fn hold_playing(&mut self, message: &str) {
+        self.loaded = Some(Loaded {
+            message: message.to_owned(),
+            samples: Arc::new(Vec::new()),
+            len: 0,
+            buffer: Arc::new(Vec::new()),
+            factor: 1.0,
+            base: Duration::ZERO,
+            paused: false,
+            done: false,
+        });
+    }
+
     /// Takes the message whose clip just played to its end, once. The app uses
     /// it to carry on with the next unplayed voice message.
     pub fn take_finished(&mut self) -> Option<String> {

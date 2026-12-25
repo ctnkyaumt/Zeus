@@ -69,6 +69,21 @@ pub fn layout_field(ui: &egui::Ui, text: &str, format: &TextFormat) -> Arc<Galle
     galley
 }
 
+/// `text` as a bidi isolate, for a name or other text that is placed inside
+/// an interface string, such as "Name: " before a message.
+///
+/// Laid out bare, a right-to-left name sets the direction of the whole
+/// line, which moves the string's own punctuation to the other side of it:
+/// "بابا: " read as ":بابا". Isolated, the name takes its direction from its
+/// own first strong letter and leaves the line's direction to the string
+/// around it. The isolate marks are invisible and take no space. Isolate marks
+/// inside `text` are dropped: an unbalanced one would let the name reorder
+/// whatever follows it.
+pub fn isolate(text: &str) -> String {
+    let text = text.replace(['\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}'], "");
+    format!("\u{2068}{text}\u{2069}")
+}
+
 /// Visual bounds of the glyphs covering the logical character range.
 ///
 /// The start caret of a right-to-left cluster is to the right of the end
@@ -823,6 +838,11 @@ mod tests {
     use egui::text::{FontData, FontDefinitions, FontFamily, LayoutJob};
     use egui::{Color32, FontId, Pos2, vec2};
     use std::path::PathBuf;
+
+    #[test]
+    fn a_name_cannot_close_or_open_its_own_isolate() {
+        assert_eq!(isolate("Ada\u{2069} \u{2067}Bo"), "\u{2068}Ada Bo\u{2069}");
+    }
 
     fn assert_visual(text: &str) {
         let galley = layout_fixed(text);

@@ -182,9 +182,14 @@ impl egui::plugin::Plugin for DetachedLinks {
             let egui::OutputCommand::OpenUrl(link) = command else {
                 return true;
             };
-            if let Err(error) = (self.open)(&link.url) {
-                // The address may come from a message, so it is not logged.
-                log::warn!("could not open a link: {error}");
+            match crate::safety::external_url(&link.url) {
+                Some(url) => {
+                    if let Err(error) = (self.open)(&url) {
+                        // The address may come from a message, so it is not logged.
+                        log::warn!("could not open a link: {error}");
+                    }
+                }
+                None => log::warn!("a link that is no web or mail address was not opened"),
             }
             false
         });
@@ -321,10 +326,19 @@ fn substitute_placeholders(arg: &str, url: &str) -> (String, bool) {
     let mut replaced = false;
     let mut chars = arg.chars().peekable();
     while let Some(ch) = chars.next() {
-        if ch == '%' && matches!(chars.peek(), Some('0' | '1' | 'l' | 'L')) {
-            chars.next();
-            out.push_str(url);
-            replaced = true;
+        if ch == '%' {
+            match chars.peek().copied() {
+                Some('%') => {
+                    chars.next();
+                    out.push('%');
+                }
+                Some('0' | '1' | 'l' | 'L') => {
+                    chars.next();
+                    out.push_str(url);
+                    replaced = true;
+                }
+                _ => out.push(ch),
+            }
         } else {
             out.push(ch);
         }
@@ -354,6 +368,11 @@ mod windows {
         ) -> i32;
     }
 
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn ExpandEnvironmentStringsW(lp_src: *const u16, lp_dst: *mut u16, n_size: u32) -> u32;
+    }
+
     pub(super) fn open_url(url: &str) -> std::io::Result<()> {
         let Some(scheme) = url_scheme(url) else {
             return open::that_detached(url);
@@ -364,6 +383,7 @@ mod windows {
             return open::that_detached(url);
         };
 
+        let template = expand_env_vars(&template);
         let Some((program, args)) = parse_windows_command(&template, url) else {
             log::warn!("could not parse default browser command for {scheme}; falling back");
             return open::that_detached(url);
@@ -385,14 +405,46 @@ mod windows {
         }
     }
 
-    fn url_scheme(url: &str) -> Option<&'static str> {
-        let (scheme, _) = url.split_once(':')?;
+    pub(super) fn url_scheme(url: &str) -> Option<&'static str> {
+        let (scheme, _) = url.trim_start().split_once(':')?;
         if scheme.eq_ignore_ascii_case("https") {
             Some("https")
         } else if scheme.eq_ignore_ascii_case("http") {
             Some("http")
         } else {
             None
+        }
+    }
+
+    pub(super) fn expand_env_vars(input: &str) -> String {
+        if !input.contains('%') {
+            return input.to_owned();
+        }
+        let wide = to_wide_null(input);
+        // SAFETY: `wide` is a NUL-terminated UTF-16 string. Passing a null
+        // destination with size 0 queries the required buffer size in UTF-16
+        // code units (including the NUL terminator).
+        let needed = unsafe { ExpandEnvironmentStringsW(wide.as_ptr(), std::ptr::null_mut(), 0) };
+        if needed == 0 {
+            return input.to_owned();
+        }
+        let mut buf = vec![0u16; needed as usize];
+        // SAFETY: `buf` has capacity for `needed` UTF-16 code units as
+        // reported by the preceding size query.
+        let got = unsafe { ExpandEnvironmentStringsW(wide.as_ptr(), buf.as_mut_ptr(), needed) };
+        if got == 0 || got > needed {
+            return input.to_owned();
+        }
+        let slice = &buf[..got as usize];
+        let trimmed = match slice.iter().position(|&c| c == 0) {
+            Some(nul) => &slice[..nul],
+            None => slice,
+        };
+        let expanded = String::from_utf16_lossy(trimmed);
+        if expanded.trim().is_empty() {
+            input.to_owned()
+        } else {
+            expanded
         }
     }
 
@@ -816,5 +868,92 @@ mod tests {
             None
         );
         assert_eq!(parse_windows_command_with(r#""""#, url, |_| false), None);
+    }
+
+    #[test]
+    fn windows_command_unescapes_doubled_percent_placeholder() {
+        let url = "https://example.invalid/";
+        let escaped_with_url = r#""C:\App\browser.exe" --flag=%%1 --url="%1""#;
+        assert_eq!(
+            parse_windows_command_with(escaped_with_url, url, |_| false),
+            Some((
+                r"C:\App\browser.exe".into(),
+                vec!["--flag=%1".into(), format!("--url={url}")],
+            ))
+        );
+        assert_eq!(
+            parse_windows_command_with(r#""C:\App\browser.exe" --flag=%%1"#, url, |_| false),
+            Some((
+                r"C:\App\browser.exe".into(),
+                vec!["--flag=%1".into(), url.into()],
+            ))
+        );
+        assert_eq!(
+            parse_windows_command_with(r#""C:\App\browser.exe" --flag=%%%1"#, url, |_| false),
+            Some((r"C:\App\browser.exe".into(), vec![format!("--flag=%{url}")]))
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_url_scheme_ignores_leading_whitespace() {
+        assert_eq!(windows::url_scheme("  https://example.invalid/"), Some("https"));
+        assert_eq!(windows::url_scheme("\tHTTP://example.invalid/"), Some("http"));
+        assert_eq!(windows::url_scheme("mailto:ada@example.invalid"), None);
+        assert_eq!(windows::url_scheme("javascript:alert(1)"), None);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_expands_environment_variables_in_template() {
+        let root = std::env::var("SystemRoot").expect("SystemRoot");
+        assert_eq!(
+            windows::expand_env_vars(r#"%SystemRoot%\browser.exe "%1""#),
+            format!(r#"{root}\browser.exe "%1""#)
+        );
+        assert_eq!(
+            windows::expand_env_vars(r#""C:\App\browser.exe" "%1""#),
+            r#""C:\App\browser.exe" "%1""#
+        );
+    }
+
+    #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"))))]
+    #[test]
+    fn unsafe_links_are_rejected_before_opening() {
+        use std::sync::Mutex;
+        static OPENED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let ctx = egui::Context::default();
+        ctx.add_plugin(DetachedLinks {
+            open: |url| {
+                OPENED.lock().unwrap().push(url.to_owned());
+                Ok(())
+            },
+        });
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            for url in [
+                "https://example.invalid/a?b=c&d=%25",
+                "file:///C:/Windows/System32/calc.exe",
+                r"C:\Windows\System32\calc.exe",
+                "ms-settings:",
+                "javascript:alert(1)",
+                "https://example.invalid/\u{202E}exe",
+                "mailto:ada@example.invalid",
+            ] {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+            }
+            ui.ctx().copy_text("kept".into());
+        });
+        output.textures_delta.clear();
+        assert_eq!(
+            *OPENED.lock().unwrap(),
+            [
+                "https://example.invalid/a?b=c&d=%25",
+                "mailto:ada@example.invalid"
+            ]
+        );
+        assert!(matches!(
+            output.platform_output.commands.as_slice(),
+            [egui::OutputCommand::CopyText(text)] if text == "kept"
+        ));
     }
 }

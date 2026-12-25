@@ -703,6 +703,12 @@ pub enum Command {
     StarsRecovered {
         complete: bool,
     },
+    /// Internal: the replay of `regular_high` for Muse/WASA bot root secrets
+    /// finished.
+    WasaRootsRecovered {
+        generation: u64,
+        complete: bool,
+    },
     /// Internal: a favorite from the phone finished downloading.
     FavoriteFetched {
         hash: String,
@@ -1117,6 +1123,8 @@ pub enum Command {
         id: String,
         full: bool,
         path: Option<PathBuf>,
+        /// Whether the file on disk changed.
+        changed: bool,
     },
     /// Internal retryable profile-picture failure.
     AvatarFailed {
@@ -1482,6 +1490,9 @@ pub enum Event {
         id: String,
         full: bool,
         path: Option<PathBuf>,
+        /// Whether the file on disk changed; a revalidation that keeps the
+        /// same bytes leaves the cached texture alone.
+        changed: bool,
     },
     MessageDeleted {
         chat: ChatId,
@@ -1695,6 +1706,14 @@ pub enum Event {
     /// The account folders were deleted after RemoveAccount.
     AccountRemoved,
     Error(String),
+    /// WhatsApp refused or replaced this account's connection. Shown like an
+    /// error, and taken back once the account is connected again.
+    ConnectionError(String),
+    /// The phone left the reader's request for older messages unanswered.
+    /// Shown like an error, and taken back by `PhoneAnswered`.
+    PhoneSilent(String),
+    /// The phone answered, or is no longer linked, after a `PhoneSilent`.
+    PhoneAnswered,
     /// A change to a group's name or photo went to WhatsApp (`saving`), or
     /// WhatsApp answered it.
     GroupSaving {
@@ -1934,10 +1953,52 @@ impl CallFrameMailbox {
     }
 }
 
+/// Chats the reader is opening, kept apart from every other command so the
+/// worker answers them first. After a sleep the worker has a backlog: the
+/// messages that came in meanwhile, and its own follow-ups to them (avatars,
+/// downloads, group details). Queued behind all of that, a click on a chat
+/// waited for the whole backlog while its transcript stayed blank. Each open
+/// keeps the time it was asked for, so a slow answer shows in the log.
+#[derive(Default)]
+pub(crate) struct ChatOpens {
+    waiting: std::sync::Mutex<std::collections::VecDeque<(Command, Instant)>>,
+    /// Wakes the worker's loop when an open arrives while it waits.
+    pub(crate) ready: tokio::sync::Notify,
+}
+
+impl ChatOpens {
+    /// Whether `command` opens a chat: its newest page, or its pins.
+    fn takes(command: &Command) -> bool {
+        matches!(
+            command,
+            Command::LoadChat { before: None, .. } | Command::LoadPins(_)
+        )
+    }
+
+    fn push(&self, command: Command) {
+        self.waiting
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push_back((command, Instant::now()));
+        self.ready.notify_one();
+    }
+
+    /// The oldest open still waiting, and when it was asked for.
+    pub(crate) fn pop(&self) -> Option<(Command, Instant)> {
+        self.waiting
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pop_front()
+    }
+}
+
 /// UI handle to the backend runtime.
 pub struct Backend {
     startup: Option<tokio::sync::oneshot::Sender<()>>,
     commands: mpsc::UnboundedSender<Command>,
+    /// Where chat opens go, ahead of `commands`; `None` without a worker
+    /// behind it, as in demos and tests, where every command stays in order.
+    opens: Option<Arc<ChatOpens>>,
     events: std::sync::mpsc::Receiver<Event>,
     call_frames: Arc<CallFrameMailbox>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -1951,6 +2012,7 @@ impl Backend {
         let (command_tx, command_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = std::sync::mpsc::channel();
         let call_frames = Arc::new(CallFrameMailbox::default());
+        let opens = Arc::new(ChatOpens::default());
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("zapfast-runtime")
@@ -1958,6 +2020,7 @@ impl Backend {
             .build()
             .expect("unable to start the async runtime");
         let worker_commands = command_tx.clone();
+        let worker_opens = Arc::clone(&opens);
         let worker_call_frames = Arc::clone(&call_frames);
         let (startup, started) = tokio::sync::oneshot::channel();
         let thread = std::thread::Builder::new()
@@ -1970,6 +2033,7 @@ impl Backend {
                             event_tx,
                             worker_commands,
                             command_rx,
+                            worker_opens,
                             waker,
                             worker_call_frames,
                         )
@@ -1983,6 +2047,7 @@ impl Backend {
         Self {
             startup: Some(startup),
             commands: command_tx,
+            opens: Some(opens),
             events: event_rx,
             call_frames,
             thread: Some(thread),
@@ -2000,6 +2065,7 @@ impl Backend {
             Self {
                 startup: None,
                 commands: command_tx,
+                opens: None,
                 events: event_rx,
                 call_frames: Arc::new(CallFrameMailbox::default()),
                 thread: None,
@@ -2059,6 +2125,12 @@ impl Backend {
                     .unwrap_or_else(|p| p.into_inner())
                     .push(command);
             }
+            return;
+        }
+        if let Some(opens) = &self.opens
+            && ChatOpens::takes(&command)
+        {
+            opens.push(command);
             return;
         }
         let _ = self.commands.send(command);

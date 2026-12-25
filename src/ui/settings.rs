@@ -3230,7 +3230,7 @@ fn about(app: &mut App, ui: &mut egui::Ui) {
                 ui,
                 crate::i18n::gettext(
                     app.locale,
-                    "A Windows-focused native WhatsApp client built with Rust, egui, and whatsapp-rust, forked from Zeus and ZapFast, with automatic updates disabled and privacy-first defaults.",
+                    "A Windows-focused native WhatsApp client built with Rust, egui, and whatsapp-rust, forked from Zeus and ZapFast, with manual-only updates and privacy-first defaults.",
                 ),
                 theme::regular(theme::TEXT_CONTROL),
                 palette.secondary,
@@ -3246,7 +3246,7 @@ fn about(app: &mut App, ui: &mut egui::Ui) {
             if theme::soft_button(ui, &palette, Some(Icon::Download), &label, false).clicked() {
                 app.actions.push(Action::ShowUpdate);
             }
-        } else if crate::brand::UPDATES {
+        } else if crate::brand::UPDATES || crate::brand::MANUAL_UPDATES {
             check_for_updates(app, ui);
         }
         if theme::soft_button(
@@ -3284,7 +3284,7 @@ fn about(app: &mut App, ui: &mut egui::Ui) {
                 .push(Action::OpenUrl(env!("CARGO_PKG_REPOSITORY").to_owned()));
         }
     });
-    if crate::brand::UPDATES && app.update.is_none() {
+    if (crate::brand::UPDATES || crate::brand::MANUAL_UPDATES) && app.update.is_none() {
         let status = match &app.update_check {
             crate::updates::Check::UpToDate => Some((
                 crate::i18n::gettext(app.locale, "Zeus is up to date.").to_string(),
@@ -3587,7 +3587,7 @@ mod tests {
     }
 
     #[test]
-    fn about_section_renders_fork_version_and_attribution_without_updates() {
+    fn about_section_renders_fork_version_attribution_and_manual_update_check() {
         fn collect_texts(shape: &egui::Shape, out: &mut Vec<String>) {
             match shape {
                 egui::Shape::Vec(shapes) => {
@@ -3626,6 +3626,8 @@ mod tests {
         for expected in [
             "Zeus 1.2.2",
             "Windows-focused native WhatsApp client",
+            "manual-only updates",
+            "Check for updates",
             "Source code",
             "ctnkyaumt",
             "Keshav",
@@ -3637,7 +3639,6 @@ mod tests {
                 "missing {expected:?} in:\n{joined}"
             );
         }
-        assert!(!joined.contains("Check for updates"));
     }
 
     fn collect_text_rects(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
