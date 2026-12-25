@@ -1139,6 +1139,9 @@ pub struct JumpHighlight {
     /// When the message came into view, in egui's input time; `None` until
     /// then.
     pub since: Option<f64>,
+    /// Whether the view glides to the message. A jump from the pinned line
+    /// cuts straight to it instead.
+    pub glide: bool,
 }
 
 impl JumpHighlight {
@@ -1150,6 +1153,15 @@ impl JumpHighlight {
             chat,
             message,
             since: None,
+            glide: true,
+        }
+    }
+
+    /// A jump that lands on the message at once, without a glide.
+    pub fn cut(chat: ChatId, message: String) -> Self {
+        Self {
+            glide: false,
+            ..Self::new(chat, message)
         }
     }
 
@@ -3992,9 +4004,16 @@ impl App {
             && crate::util::now() - message.timestamp <= EDIT_WINDOW.as_secs() as i64
     }
 
-    /// Whether an outgoing message can still be revoked for everyone.
+    /// Whether we administer `chat`, a group, so we may delete its members'
+    /// messages for everyone.
+    pub fn moderates(&self, chat: &str) -> bool {
+        self.chat(chat).is_some_and(Chat::can_manage_group)
+    }
+
+    /// Whether a message can still be revoked for everyone: our own, or a
+    /// member's in a group we administer.
     pub fn can_revoke(&self, message: &Message) -> bool {
-        message.from_me
+        (message.from_me || self.moderates(&message.chat) && message.admin_revocable())
             && !matches!(message.content, Content::Revoked)
             && crate::util::now() - message.timestamp <= REVOKE_WINDOW.as_secs() as i64
     }
@@ -8115,7 +8134,25 @@ impl App {
             // link opens the chat it named; the rest would show or change
             // what the lock hides.
             match action {
-                Action::OpenMessage { chat, message } => {
+                Action::OpenPinned { chat, message } => {
+                self.apply(
+                    Action::OpenMessage {
+                        chat: chat.clone(),
+                        message: message.clone(),
+                    },
+                    ctx,
+                );
+                // Straight there: a glide over a long day of messages would
+                // lay out every loaded row on each of its frames.
+                if let Some(jump) = self
+                    .jump_highlight
+                    .as_mut()
+                    .filter(|jump| jump.chat == chat && jump.message == message)
+                {
+                    jump.glide = false;
+                }
+            }
+            Action::OpenMessage { chat, message } => {
                     let account = self.account().id.clone();
                     self.app_lock.defer(crate::app_lock::Deferred::Message(
                         crate::notify::NotificationTarget {
@@ -8421,6 +8458,24 @@ impl App {
                             ctx,
                         );
                     }
+                }
+            }
+            Action::OpenPinned { chat, message } => {
+                self.apply(
+                    Action::OpenMessage {
+                        chat: chat.clone(),
+                        message: message.clone(),
+                    },
+                    ctx,
+                );
+                // Straight there: a glide over a long day of messages would
+                // lay out every loaded row on each of its frames.
+                if let Some(jump) = self
+                    .jump_highlight
+                    .as_mut()
+                    .filter(|jump| jump.chat == chat && jump.message == message)
+                {
+                    jump.glide = false;
                 }
             }
             Action::OpenMessage { chat, message } => {
@@ -8951,6 +9006,9 @@ impl App {
             }
             Action::CopyImage(path) => {
                 self.backend.send(Command::PrepareClipboardImage(path));
+            }
+            Action::CopyFile(path) => {
+                self.handle_clipboard_file(&path, write_clipboard_file);
             }
             Action::DismissToast(index) => {
                 if index < self.toasts.len() {
@@ -13379,6 +13437,20 @@ impl App {
         self.conversations.get(chat)?.message(id)?.content.media()
     }
 
+    fn handle_clipboard_file(
+        &mut self,
+        path: &std::path::Path,
+        writer: impl FnOnce(&std::path::Path) -> Result<(), String>,
+    ) {
+        match writer(path) {
+            Ok(()) => self.toast(crate::i18n::gettext(self.locale, "Copied")),
+            Err(error) => {
+                log::warn!("failed to write file to clipboard");
+                self.toast_error(error);
+            }
+        }
+    }
+
     fn handle_clipboard_image(
         &mut self,
         result: Result<crate::model::DecodedImage, String>,
@@ -13703,12 +13775,14 @@ fn clipboard_image() -> Result<(usize, usize, Vec<u8>), String> {
     Ok((image.width, image.height, image.bytes.into_owned()))
 }
 
-/// Writes decoded straight-alpha RGBA image bytes to the system clipboard.
+/// Runs `f` with a thread-local arboard clipboard handle.
 ///
 /// The handle stays open: on X11 the copying process serves the data, and
-/// dropping arboard's last handle leaves the image only to a clipboard
+/// dropping arboard's last handle leaves the data only to a clipboard
 /// manager, if there is one.
-fn write_clipboard_image(image: &crate::model::DecodedImage) -> Result<(), String> {
+fn with_clipboard<T>(
+    f: impl FnOnce(&mut arboard::Clipboard) -> Result<T, String>,
+) -> Result<T, String> {
     thread_local! {
         static CLIPBOARD: std::cell::RefCell<Option<arboard::Clipboard>> =
             const { std::cell::RefCell::new(None) };
@@ -13718,12 +13792,35 @@ fn write_clipboard_image(image: &crate::model::DecodedImage) -> Result<(), Strin
             Some(clipboard) => clipboard,
             None => slot.insert(arboard::Clipboard::new().map_err(|error| error.to_string())?),
         };
+        f(clipboard)
+    })
+}
+
+/// Writes decoded straight-alpha RGBA image bytes to the system clipboard.
+fn write_clipboard_image(image: &crate::model::DecodedImage) -> Result<(), String> {
+    with_clipboard(|clipboard| {
         clipboard
             .set_image(arboard::ImageData {
                 width: image.width,
                 height: image.height,
                 bytes: std::borrow::Cow::Borrowed(&image.bytes),
             })
+            .map_err(|error| error.to_string())
+    })
+}
+
+/// Writes a file path to the system clipboard's file list.
+fn write_clipboard_file(path: &std::path::Path) -> Result<(), String> {
+    let resolved = std::fs::canonicalize(path).map_err(|error| error.to_string())?;
+    if !resolved.is_file() {
+        return Err("file not found".to_owned());
+    }
+    let shareable = crate::drag_out::shell_path(&resolved);
+    with_clipboard(|clipboard| {
+        clipboard.clear().map_err(|error| error.to_string())?;
+        clipboard
+            .set()
+            .file_list(&[shareable.as_path()])
             .map_err(|error| error.to_string())
     })
 }
@@ -19372,6 +19469,28 @@ mod tests {
             commands.try_recv(),
             Ok(Command::PrepareClipboardImage(p)) if p == path
         ));
+    }
+
+    #[test]
+    fn copy_file_toasts_on_success_and_error() {
+        let mut app = app();
+        let path = std::path::PathBuf::from("sample-video.mp4");
+        let mut written = None;
+        app.handle_clipboard_file(&path, |p| {
+            written = Some(p.to_path_buf());
+            Ok(())
+        });
+
+        assert_eq!(written.as_deref(), Some(path.as_path()));
+        assert_eq!(app.toasts.len(), 1);
+        assert_eq!(app.toasts[0].message, "Copied");
+        assert_eq!(app.toasts[0].kind, ToastKind::Info);
+
+        app.toasts.clear();
+        app.handle_clipboard_file(&path, |_| Err("clipboard unavailable".to_owned()));
+        assert_eq!(app.toasts.len(), 1);
+        assert_eq!(app.toasts[0].message, "clipboard unavailable");
+        assert_eq!(app.toasts[0].kind, ToastKind::Error);
     }
 
     #[test]

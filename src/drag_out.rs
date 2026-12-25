@@ -42,8 +42,7 @@ pub fn perform(frame: &eframe::Frame) {
 /// `\\?\C:\x` becomes `C:\x` and `\\?\UNC\server\share` becomes
 /// `\\server\share`. The shell's path parser, unlike the file system, does
 /// not take the verbatim form. Other paths come back as they are.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn shell_path(path: &std::path::Path) -> PathBuf {
+pub(crate) fn shell_path(path: &std::path::Path) -> PathBuf {
     let Some(text) = path.to_str() else {
         return path.to_path_buf();
     };

@@ -742,6 +742,9 @@ msgstr ""
 msgid "Copy image"
 msgstr ""
 
+msgid "Copy video"
+msgstr ""
+
 #: src/ui/conversation.rs:5690 src/ui/conversation.rs:6203
 #: src/ui/image_preview.rs:407 src/ui/image_preview.rs:592
 msgid "Save as…"

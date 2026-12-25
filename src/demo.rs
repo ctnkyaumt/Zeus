@@ -3229,6 +3229,13 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                     message.status = crate::model::Delivery::Failed;
                 }
             }
+            // Jonas's mention in Rust Berlin, clicked: his contact info beside the group.
+            "mention-info" => {
+                app.open_chat = Some(SAMPLES[1].id.into());
+                app.scroll_to_bottom = true;
+                app.typing.clear();
+                info_sample(app, JONAS, InfoView::Overview);
+            }
             "info" | "info-media" | "info-docs" | "info-links" => {
                 let view = match part {
                     "info-media" => InfoView::Media(MediaTab::Media),
@@ -3833,6 +3840,22 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                 app.open_chat = Some(SAMPLES[0].id.to_owned());
                 app.reply_to = Some("ada-photo".into());
                 app.focus_composer = true;
+            }
+            "group-admin-message-menu" => {
+                // Tom's message in Family, which we run, sent a minute ago,
+                // with its menu open: an admin may delete it for everyone.
+                let id = format!("{FAMILY}-2");
+                app.open_chat = Some(FAMILY.to_owned());
+                if let Some(message) = app
+                    .conversations
+                    .get_mut(FAMILY)
+                    .and_then(|conversation| conversation.message_mut(&id))
+                {
+                    message.timestamp = crate::util::now() - 60;
+                }
+                app.open_message_menu = Some(id.clone());
+                app.scroll_to_bottom = false;
+                app.scroll_anchor = Some(id);
             }
             "private-reply" | "private-reply-menu" | "private-reply-locked-source" => {
                 let group = SAMPLES[1].id;
@@ -5482,6 +5505,45 @@ mod tests {
     }
 
     #[test]
+    fn clicking_a_mention_opens_contact_info() {
+        let mut app = app();
+        let group = SAMPLES[1].id;
+        let contact = "12025550142@s.whatsapp.net";
+        app.open_chat = Some(group.into());
+        let mut row = message(
+            group,
+            "fixture-mention",
+            false,
+            crate::util::now(),
+            Content::text("Hello @12025550142 and @all"),
+        );
+        row.mentions = vec![
+            crate::model::MentionRef {
+                user: "12025550142".into(),
+                id: contact.into(),
+            },
+            crate::mentions::everyone_ref(),
+        ];
+        app.conversations.get_mut(group).unwrap().messages = vec![row];
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        app.attach(&ctx);
+        let label = format!("@{}", app.mention_name(contact));
+        assert!(
+            !accessible_nodes(&mut app, &ctx, Vec::new())
+                .iter()
+                .any(|(name, role, _)| name == "@all" && *role == egui::accesskit::Role::Button)
+        );
+        press_labelled(&mut app, &ctx, &label, egui::accesskit::Role::Button);
+        assert_eq!(app.open_chat.as_deref(), Some(group));
+        assert_eq!(
+            app.info.as_ref().map(|info| info.chat.as_str()),
+            Some(contact)
+        );
+    }
+
+    #[test]
     fn phone_number_link_opens_its_actions_from_the_keyboard() {
         let mut app = app();
         app.backend.record_demo_commands();
@@ -5524,7 +5586,7 @@ mod tests {
         let phone_links = crate::ui::focus::stops(&ctx)
             .into_iter()
             .filter_map(|(stop, id)| {
-                matches!(stop, crate::ui::focus::Stop::PhoneLink(_)).then_some(id)
+                matches!(stop, crate::ui::focus::Stop::MessageLink(_)).then_some(id)
             })
             .collect::<Vec<_>>();
         assert!(
@@ -7047,6 +7109,7 @@ mod tests {
             "about",
             "failed",
             "info",
+            "mention-info",
             "info-media",
             "info-docs",
             "info-links",
@@ -7125,6 +7188,8 @@ mod tests {
             "private-reply,light",
             "private-reply-menu",
             "private-reply-menu,light",
+            "group-admin-message-menu",
+            "group-admin-message-menu,light",
             "private-reply-locked-source",
             "private-reply-locked-source,light",
             "edit",
@@ -17931,6 +17996,160 @@ mod tests {
         );
     }
 
+    /// A long group's history as loaded for a jump to an old message:
+    /// `count` text rows, all in memory, with the message to reach near the
+    /// top. Returns the chat and that message.
+    fn long_history(app: &mut App, count: usize) -> (String, String) {
+        let chat = SAMPLES[0].id.to_owned();
+        let base = crate::util::now() - 2 * 86_400;
+        let conversation = app.conversations.entry(chat.clone()).or_default();
+        conversation.messages = (0..count)
+            .map(|index| {
+                message(
+                    &chat,
+                    &format!("long-{index}"),
+                    index.is_multiple_of(3),
+                    base + index as i64 * 30,
+                    Content::text(format!(
+                        "Line {index} of a busy day, long enough to wrap in a narrow window"
+                    )),
+                )
+            })
+            .collect();
+        conversation.complete = true;
+        (chat, "long-5".to_owned())
+    }
+
+    /// How many of the chat's rows the last pass laid out.
+    fn rows_laid_out(app: &App, chat: &str) -> usize {
+        let rows = &app.conversations[chat].rows;
+        let newest = rows.values().filter_map(|row| row.pass).max();
+        rows.values()
+            .filter(|row| row.pass.is_some() && row.pass == newest)
+            .count()
+    }
+
+    /// One pass at the tests' window size, as one frame of the app.
+    fn one_pass(app: &mut App, ctx: &egui::Context) {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1180.0, 780.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                let ctx = ui.ctx().clone();
+                app.background_frame(&ctx);
+                app.frame_ui(ui);
+            },
+        );
+        output.textures_delta.clear();
+    }
+
+    /// Whether the message's words are painted inside the transcript's clip.
+    fn shows_line(app: &mut App, ctx: &egui::Context, words: &str) -> bool {
+        frame_sized(app, ctx, 780.0, Vec::new())
+            .iter()
+            .any(|shape| {
+                matches!(&shape.shape, egui::Shape::Text(text)
+                if text.galley.text().contains(words)
+                    && shape.clip_rect.contains(text.pos + egui::vec2(1.0, 1.0)))
+            })
+    }
+
+    /// A jump across a long loaded history lays every row out on its first
+    /// frame only, to measure them, and glides the rest of the way laying out
+    /// just the rows near the screen. Laying out all of them on every frame
+    /// of the glide froze the window on a long group's pinned message.
+    #[test]
+    fn a_long_jump_lays_out_the_whole_history_once() {
+        let mut app = app();
+        let (chat, target) = long_history(&mut app, 1500);
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        render(&mut app, &ctx);
+        app.actions.push(crate::model::Action::OpenMessage {
+            chat: chat.clone(),
+            message: target,
+        });
+        one_pass(&mut app, &ctx);
+        assert_eq!(rows_laid_out(&app, &chat), 1500, "the first frame measures");
+        let mut frames = 0;
+        while app.scroll_anchor.is_some() && frames < 60 {
+            one_pass(&mut app, &ctx);
+            let laid = rows_laid_out(&app, &chat);
+            assert!(
+                laid < 200,
+                "frame {frames} of the glide laid out {laid} rows"
+            );
+            frames += 1;
+        }
+        assert!(app.scroll_anchor.is_none(), "the glide lands");
+        assert!(frames > 1, "and it glided rather than cut");
+        assert!(shows_line(&mut app, &ctx, "Line 5 of a busy day"));
+    }
+
+    /// The pinned line cuts straight to its message: no glide, so the jump
+    /// ends in the frame that measures the history.
+    #[test]
+    fn a_pinned_jump_cuts_straight_to_its_message() {
+        let mut app = app();
+        let (chat, target) = long_history(&mut app, 1500);
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        render(&mut app, &ctx);
+        app.actions.push(crate::model::Action::OpenPinned {
+            chat: chat.clone(),
+            message: target.clone(),
+        });
+        one_pass(&mut app, &ctx);
+        assert!(app.scroll_anchor.is_none(), "landed in one frame");
+        assert!(
+            app.jump_highlight
+                .as_ref()
+                .is_some_and(|jump| jump.message == target && !jump.glide),
+            "and it still flashes"
+        );
+        one_pass(&mut app, &ctx);
+        assert!(rows_laid_out(&app, &chat) < 200);
+        assert!(shows_line(&mut app, &ctx, "Line 5 of a busy day"));
+    }
+
+    /// With more than one pin, the line's up arrow goes to the older pin and
+    /// the down arrow back to the newer one; down starts disabled on the
+    /// newest pin.
+    #[test]
+    fn the_pinned_line_arrows_step_between_pins() {
+        use egui::accesskit::Role;
+        let mut app = app();
+        apply_flags(&mut app, Some("pinned"));
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        app.attach(&ctx);
+        render(&mut app, &ctx);
+        let chat = SAMPLES[0].id;
+        let pins: Vec<String> = app.chat_pins[chat]
+            .iter()
+            .map(|row| row.id.clone())
+            .collect();
+        assert!(button_disabled(&mut app, &ctx, "Newer pinned message"));
+        assert!(!button_disabled(&mut app, &ctx, "Older pinned message"));
+        let jumped = |app: &App| app.jump_highlight.as_ref().map(|jump| jump.message.clone());
+        press_labelled(&mut app, &ctx, "Older pinned message", Role::Button);
+        assert_eq!(jumped(&app), Some(pins[1].clone()));
+        press_labelled(&mut app, &ctx, "Older pinned message", Role::Button);
+        assert_eq!(jumped(&app), Some(pins[2].clone()));
+        assert!(button_disabled(&mut app, &ctx, "Older pinned message"));
+        press_labelled(&mut app, &ctx, "Newer pinned message", Role::Button);
+        assert_eq!(jumped(&app), Some(pins[1].clone()));
+        assert!(
+            app.jump_highlight.as_ref().is_some_and(|jump| !jump.glide),
+            "an arrow cuts straight there, as the line does"
+        );
+    }
+
     /// Voice controls keep their width and order in right-aligned bubbles.
     #[test]
     fn an_own_voice_message_keeps_its_bubble_narrow() {
@@ -18453,6 +18672,19 @@ mod tests {
         assert_eq!(app.open_chat.as_deref(), Some(next.as_str()));
         render(&mut app, &ctx);
         assert!(ctx.memory(|memory| memory.has_focus(egui::Id::new("composer-text"))));
+    }
+
+    /// In Family, which we run, the open menu is on a member's message that
+    /// we may delete for everyone.
+    #[test]
+    fn the_admin_message_menu_page_opens_on_a_deletable_member_message() {
+        let mut app = app();
+        apply_flags(&mut app, Some("group-admin-message-menu"));
+        assert_eq!(app.open_chat.as_deref(), Some(FAMILY));
+        let id = app.open_message_menu.clone().expect("a menu");
+        let message = app.conversations[FAMILY].message(&id).unwrap();
+        assert!(!message.from_me);
+        assert!(app.can_revoke(message));
     }
 
     /// Checks that the group context menu opens the sender draft without dispatching a message.
