@@ -15637,6 +15637,7 @@ mod tests {
         app.dialog = Some(forward_dialog(&["m"]));
         app.forward_search = "debora".into();
         let ctx = egui::Context::default();
+        app.attach(&ctx);
         let draw = |app: &mut App| {
             let mut output = ctx.run_ui(Default::default(), |ui| {
                 crate::ui::dialogs::show(app, ui.ctx())

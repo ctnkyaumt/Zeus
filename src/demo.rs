@@ -8413,7 +8413,7 @@ mod tests {
             }
         }
         let name = app.display_name_or(sender, Some("Linus Example"));
-        let prefix = format!("{}: ", name.split_whitespace().next().unwrap());
+        let prefix = crate::ui::chats::sender_prefix(name.split_whitespace().next().unwrap());
         render(&mut app, &ctx);
         let long_area = ctx
             .read_response(crate::ui::chats::preview_id(group))
