@@ -14,7 +14,7 @@ on:
         required: false
         default: false
       tag:
-        description: "Release tag when create_release is true (defaults to v<version>)"
+        description: "Release version or tag when create_release is true (leading v is added automatically, e.g. 1.3.1 -> v1.3.1, required by the in-app updater; defaults to v<version>)"
         type: string
         required: false
         default: ""
@@ -38,8 +38,95 @@ jobs:
     name: build (x86_64-pc-windows-msvc)
     runs-on: windows-latest
     timeout-minutes: 60
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      tag: ${{ steps.v.outputs.tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Resolve and sync version
+        id: v
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          $cargoTomlPath = (Resolve-Path -LiteralPath "Cargo.toml").Path
+          $cargoLockPath = (Resolve-Path -LiteralPath "Cargo.lock").Path
+          $tomlText = [System.IO.File]::ReadAllText($cargoTomlPath, $utf8NoBom)
+          $tomlLines = $tomlText -split "\r?\n"
+
+          if (-not [string]::IsNullOrEmpty($env:GITHUB_REF) -and $env:GITHUB_REF.StartsWith("refs/tags/v")) {
+            $raw = $env:GITHUB_REF_NAME
+          } elseif (-not [string]::IsNullOrWhiteSpace($env:INPUT_TAG)) {
+            $raw = $env:INPUT_TAG.Trim()
+          } else {
+            $line = $tomlLines | Where-Object { $_ -match '^version\s*=\s*"([^"]+)"' } | Select-Object -First 1
+            if ($line -match '^version\s*=\s*"([^"]+)"') {
+              $raw = "v$($Matches[1])"
+            } else {
+              throw "Could not parse version from Cargo.toml"
+            }
+          }
+
+          $version = $raw -replace '^[vV]', ''
+          if ($version -notmatch '^\d+\.\d+\.\d+$') {
+            throw "Invalid release version '$raw' (expected X.Y.Z or vX.Y.Z)"
+          }
+          $tag = "v$version"
+
+          $inPackage = $false
+          $pkgVersion = $null
+          $pkgVersionIdx = -1
+          for ($i = 0; $i -lt $tomlLines.Count; $i++) {
+            $trimmed = $tomlLines[$i].Trim()
+            if ($trimmed -match '^\[.+\]$') {
+              $inPackage = ($trimmed -eq '[package]')
+              continue
+            }
+            if ($inPackage -and $tomlLines[$i] -match '^version\s*=\s*"([^"]+)"') {
+              $pkgVersion = $Matches[1]
+              $pkgVersionIdx = $i
+              break
+            }
+          }
+          if ($null -eq $pkgVersion) {
+            throw "Could not find [package] version in Cargo.toml"
+          }
+
+          if ($pkgVersion -ne $version) {
+            $tomlLines[$pkgVersionIdx] = "version = `"$version`""
+            [System.IO.File]::WriteAllText($cargoTomlPath, ($tomlLines -join "`n"), $utf8NoBom)
+
+            $lockText = [System.IO.File]::ReadAllText($cargoLockPath, $utf8NoBom)
+            $lockLines = $lockText -split "\r?\n"
+            $inZeusPkg = $false
+            $lockVersionIdx = -1
+            for ($i = 0; $i -lt $lockLines.Count; $i++) {
+              $trimmed = $lockLines[$i].Trim()
+              if ($trimmed -eq '[[package]]') {
+                $inZeusPkg = $false
+                continue
+              }
+              if ($trimmed -eq 'name = "zeus"') {
+                $inZeusPkg = $true
+                continue
+              }
+              if ($inZeusPkg -and $lockLines[$i] -match '^version\s*=\s*"([^"]+)"') {
+                $lockVersionIdx = $i
+                break
+              }
+            }
+            if ($lockVersionIdx -lt 0) {
+              throw "Could not find zeus version in Cargo.lock"
+            }
+            $lockLines[$lockVersionIdx] = "version = `"$version`""
+            [System.IO.File]::WriteAllText($cargoLockPath, ($lockLines -join "`n"), $utf8NoBom)
+            Write-Host "Synced Cargo.toml and Cargo.lock version from $pkgVersion to $version (tag $tag)"
+          } else {
+            Write-Host "Version $version (tag $tag) already matches Cargo.toml"
+          }
+
+          [System.IO.File]::AppendAllLines($env:GITHUB_OUTPUT, [string[]]@("version=$version", "tag=$tag"), $utf8NoBom)
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           targets: x86_64-pc-windows-msvc
@@ -48,16 +135,23 @@ jobs:
           key: x86_64-pc-windows-msvc
       - run: cargo build --locked --release --features demo --target x86_64-pc-windows-msvc
 
-      - name: Version
-        id: v
+      - name: Verify binary version
         shell: pwsh
         run: |
-          $line = Get-Content -LiteralPath Cargo.toml | Where-Object { $_ -match '^version\s*=\s*"([^"]+)"' } | Select-Object -First 1
-          if ($line -match '^version\s*=\s*"([^"]+)"') {
-            "version=$($Matches[1])" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          } else {
-            throw "Could not parse version from Cargo.toml"
+          $expected = "${{ steps.v.outputs.version }}"
+          $exe = "target\x86_64-pc-windows-msvc\release\zeus.exe"
+          $actual = (& $exe --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0) {
+            throw "$exe --version exited with code $LASTEXITCODE"
           }
+          if ($actual -ne "zeus $expected") {
+            throw "Binary --version mismatch: expected 'zeus $expected', got '$actual'"
+          }
+          $productVersion = (Get-Item -LiteralPath $exe).VersionInfo.ProductVersion
+          if ([string]::IsNullOrWhiteSpace($productVersion) -or -not $productVersion.Contains($expected)) {
+            throw "Binary ProductVersion mismatch: expected to contain '$expected', got '$productVersion'"
+          }
+          Write-Host "Verified $exe: --version='$actual', ProductVersion='$productVersion'"
 
       # Inno Setup ships with the runner image. PowerShell, because bash on
       # Windows rewrites /D... arguments as paths.
@@ -120,29 +214,10 @@ jobs:
         with:
           name: zeus-windows-x86_64
           path: dist
-      - name: Resolve release tag
-        id: tag
-        shell: pwsh
-        env:
-          INPUT_TAG: ${{ inputs.tag }}
-        run: |
-          if ($env:GITHUB_REF.StartsWith("refs/tags/v")) {
-            $tag = $env:GITHUB_REF_NAME
-          } elseif (-not [string]::IsNullOrWhiteSpace($env:INPUT_TAG)) {
-            $tag = $env:INPUT_TAG
-          } else {
-            $line = Get-Content -LiteralPath Cargo.toml | Where-Object { $_ -match '^version\s*=\s*"([^"]+)"' } | Select-Object -First 1
-            if ($line -match '^version\s*=\s*"([^"]+)"') {
-              $tag = "v$($Matches[1])"
-            } else {
-              throw "Could not parse version from Cargo.toml"
-            }
-          }
-          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
       - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
-          tag_name: ${{ steps.tag.outputs.tag }}
-          name: Zeus ${{ steps.tag.outputs.tag }}
+          tag_name: ${{ needs.build.outputs.tag }}
+          name: Zeus ${{ needs.build.outputs.tag }}
           files: dist/*
           prerelease: false
           generate_release_notes: true
