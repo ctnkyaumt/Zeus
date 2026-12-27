@@ -41,6 +41,7 @@ pub mod haptics;
 pub mod i18n;
 pub mod image_cache;
 pub mod image_preview;
+pub mod keep_awake;
 pub mod logging;
 pub mod lottie;
 #[cfg(target_os = "macos")]

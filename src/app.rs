@@ -1040,6 +1040,9 @@ pub struct App {
     /// The ringback and ringtone, played on the default output in the real
     /// app and only tracked in tests and demos.
     call_tones: crate::call_tones::Tones,
+    /// Keeps the computer (and on a video call, the screen) awake while a call
+    /// runs. Only tracks the request in tests and demos.
+    keep_awake: crate::keep_awake::KeepAwake,
     /// The call the reader hung up or declined here: it left the screen at
     /// once, and the worker's last updates about it are not drawn again.
     call_dismissed: Option<u64>,
@@ -1549,6 +1552,7 @@ impl App {
             }
         }
         app.call_tones = crate::call_tones::Tones::new(true);
+        app.keep_awake = crate::keep_awake::KeepAwake::new(true);
         app.badge = Some(crate::notify::Badge::new(fastframe_desktop::desktop_entry(
             crate::brand::ID,
         )));
@@ -1915,6 +1919,7 @@ impl App {
             call_answering: None,
             call_proxy_asked: None,
             call_tones: Default::default(),
+            keep_awake: Default::default(),
             call_dismissed: None,
             call_cancel: None,
             call_placed: None,
@@ -13537,6 +13542,7 @@ impl App {
 
     pub fn shutdown(&mut self) {
         self.call_tones.set(None);
+        self.keep_awake.set(None);
         self.save_state();
         self.flush_open_draft();
         self.recording = None;

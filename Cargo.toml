@@ -94,11 +94,12 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 # depacketizer fixes (#2161, #2162), Bot reply placeholders (#2163), `Timestamp`
 # replacing chrono (#1926), `waproto::protobuf` replacing Buffa (#2122), group
 # send identity IQ recovery from 400 bad-request (#2233, #2234), 420/421 group
-# ack recovery (#2243), and `ring` for the rustls crypto provider (#2203). Back
-# to crates.io once released. `voip` is the call stack: signaling, the sans-IO
-# media engine with MLOW and libopus codecs, and the native UDP relay
-# transport.
-whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "3f8915e8f932abdb2c62f95f154acade06436e85", default-features = false, features = ["sqlite-storage", "tokio-transport", "tokio-runtime", "ureq-client", "tokio-native", "voip", "ring"] }
+# ack recovery (#2243), `ring` for the rustls crypto provider (#2203), RTCP
+# feedback and reception reports (#2402), and the native relay RTC stack on
+# 0.21.4 (#2406). Back to crates.io once released. `voip` is the call stack:
+# signaling, the sans-IO media engine with MLOW and libopus codecs, and the
+# native UDP relay transport.
+whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "61aefd3612d73d25598797a0e2417164f725c879", default-features = false, features = ["sqlite-storage", "tokio-transport", "tokio-runtime", "ureq-client", "tokio-native", "voip", "ring"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "fs", "net", "io-util"] }
 # Queue between the call's audio streams and the engine.
 async-channel = "2.5"
@@ -331,7 +332,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["std", 
 # Reaches the window behind eframe's view, for the Messages theme's vibrancy.
 raw-window-handle = "0.6"
 # Reads the locale's clock format.
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSDateFormatter", "NSFormatter", "NSLocale", "NSString"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSDateFormatter", "NSFormatter", "NSLocale", "NSProcessInfo", "NSString"] }
 # The benchmark reads its window's memory and CPU time (proc_pid_rusage),
 # and so does the opt-in `ZAPFAST_MEMORY_LOG` probe. Already in the tree
 # through many crates.

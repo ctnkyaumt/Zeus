@@ -22,6 +22,8 @@ pub fn protocol_summary(message: &str) -> Cow<'static, str> {
         summary.into()
     } else if let Some(summary) = mlow_summary(message) {
         summary
+    } else if let Some(summary) = voip_summary(message) {
+        summary
     } else {
         "protocol diagnostic (private details omitted)".into()
     }
@@ -258,6 +260,76 @@ fn mlow_summary(message: &str) -> Option<Cow<'static, str>> {
         )
         .into(),
     )
+}
+
+/// Names how a VoIP call's media or relay ended without keeping call ids,
+/// addresses, JIDs, transaction ids, or raw OS error text.
+fn voip_summary(message: &str) -> Option<Cow<'static, str>> {
+    if let Some(rest) = message.strip_prefix("voip: relay channel closed: ") {
+        if rest == "Closed" {
+            return Some("VoIP relay channel closed by peer or relay".into());
+        }
+        if let Some(inner) = rest.strip_prefix("ReadError(") {
+            let lower = inner.strip_suffix(')').unwrap_or(inner).to_ascii_lowercase();
+            let summary = if lower.contains("relay socket recv") {
+                if lower.contains("10054")
+                    || lower.contains("connection reset")
+                    || lower.contains("forcibly closed")
+                {
+                    "VoIP relay channel closed (UDP socket receive error: connection reset)"
+                } else if lower.contains("unreachable") {
+                    "VoIP relay channel closed (UDP socket receive error: unreachable)"
+                } else if lower.contains("timed out") {
+                    "VoIP relay channel closed (UDP socket receive error: timed out)"
+                } else {
+                    "VoIP relay channel closed (UDP socket receive error)"
+                }
+            } else if lower.contains("relay socket send") {
+                "VoIP relay channel closed (UDP socket send error)"
+            } else if lower.contains("dtls handshake timeout") {
+                "VoIP relay channel closed (DTLS handshake timed out)"
+            } else if lower.contains("dtls") {
+                "VoIP relay channel closed (DTLS error)"
+            } else if lower.contains("sctp") {
+                "VoIP relay channel closed (SCTP error)"
+            } else if lower.contains("media write") || lower.contains("media channel") {
+                "VoIP relay channel closed (media write error)"
+            } else {
+                "VoIP relay channel closed (transport error)"
+            };
+            return Some(summary.into());
+        }
+        return Some("VoIP relay channel closed".into());
+    }
+    if message.starts_with("voip: media for ")
+        && let Some((_, reason)) = message.split_once(" ended: ")
+    {
+        let summary = if reason == "RelayDisconnected" {
+            "VoIP call media ended (relay disconnected)"
+        } else if reason.starts_with("SendFailed(") {
+            "VoIP call media ended (relay send failed)"
+        } else if reason == "Local" {
+            "VoIP call media ended (local)"
+        } else {
+            "VoIP call media ended"
+        };
+        return Some(summary.into());
+    }
+    if message.starts_with("voip: terminate after media loss for ")
+        && message.ends_with(" timed out")
+    {
+        return Some("VoIP terminate after media loss timed out".into());
+    }
+    if message.starts_with("voip: ending group media on transaction ") {
+        return Some("VoIP group media ended on roster update".into());
+    }
+    if message.starts_with("voip: libopus unavailable for this call, Opus will not decode:") {
+        return Some("VoIP libopus unavailable; Opus audio will not decode".into());
+    }
+    if message == "voip: the installed audio codec factory gave no codec for this call" {
+        return Some("VoIP audio codec factory returned no codec".into());
+    }
+    None
 }
 
 /// The decimal number `text` starts with, rebuilt from its digits, and what
@@ -731,6 +803,130 @@ mod tests {
                 "protocol diagnostic (private details omitted)",
                 "{message}",
             );
+        }
+    }
+
+    #[test]
+    fn voip_disconnect_logs_keep_only_fixed_categories_and_no_private_details() {
+        let cases = [
+            (
+                "voip: relay channel closed: Closed",
+                "VoIP relay channel closed by peer or relay",
+            ),
+            (
+                "voip: relay channel closed: ReadError(\"relay socket recv from \
+                 203.0.113.10:3478: os error 10054 secret-os-error\")",
+                "VoIP relay channel closed (UDP socket receive error: connection reset)",
+            ),
+            (
+                "voip: relay channel closed: ReadError(\"relay socket recv: Connection reset \
+                 by peer 203.0.113.10:3478\")",
+                "VoIP relay channel closed (UDP socket receive error: connection reset)",
+            ),
+            (
+                "voip: relay channel closed: ReadError(\"relay socket recv: An existing \
+                 connection was forcibly closed by the remote host\")",
+                "VoIP relay channel closed (UDP socket receive error: connection reset)",
+            ),
+            (
+                "voip: relay channel closed: ReadError(\"relay socket recv: network unreachable \
+                 203.0.113.10:3478\")",
+                "VoIP relay channel closed (UDP socket receive error: unreachable)",
+            ),
+            (
+                "voip: relay channel closed: ReadError(\"relay socket recv: operation timed out\")",
+                "VoIP relay channel closed (UDP socket receive error: timed out)",
+            ),
+            (
+                "voip: relay channel closed: ReadError(\"relay socket recv: secret-os-error\")",
+                "VoIP relay channel closed (UDP socket receive error)",
+            ),
+            (
+                "voip: relay channel closed: ReadError(\"relay socket send to \
+                 203.0.113.10:3478 failed: secret-os-error\")",
+                "VoIP relay channel closed (UDP socket send error)",
+            ),
+            (
+                "voip: relay channel closed: ReadError(\"DTLS handshake timeout after 10s \
+                 peer 15550002222@s.whatsapp.net\")",
+                "VoIP relay channel closed (DTLS handshake timed out)",
+            ),
+            (
+                "voip: relay channel closed: ReadError(\"DTLS alert fatal secret-os-error\")",
+                "VoIP relay channel closed (DTLS error)",
+            ),
+            (
+                "voip: relay channel closed: ReadError(\"SCTP association aborted \
+                 call 008ea36b-1111-2222-3333-444455556666\")",
+                "VoIP relay channel closed (SCTP error)",
+            ),
+            (
+                "voip: relay channel closed: ReadError(\"media write failed: secret-os-error\")",
+                "VoIP relay channel closed (media write error)",
+            ),
+            (
+                "voip: relay channel closed: ReadError(\"media channel full for 008ea36b\")",
+                "VoIP relay channel closed (media write error)",
+            ),
+            (
+                "voip: relay channel closed: ReadError(\"other secret-os-error \
+                 203.0.113.10:3478\")",
+                "VoIP relay channel closed (transport error)",
+            ),
+            (
+                "voip: relay channel closed: UnknownVariant(008ea36b 15550002222@s.whatsapp.net)",
+                "VoIP relay channel closed",
+            ),
+            (
+                "voip: media for 008ea36b-1111-2222-3333-444455556666 ended: RelayDisconnected",
+                "VoIP call media ended (relay disconnected)",
+            ),
+            (
+                "voip: media for 008ea36b-1111-2222-3333-444455556666 ended: \
+                 SendFailed(\"203.0.113.10:3478 secret-os-error\")",
+                "VoIP call media ended (relay send failed)",
+            ),
+            (
+                "voip: media for 008ea36b-1111-2222-3333-444455556666 ended: Local",
+                "VoIP call media ended (local)",
+            ),
+            (
+                "voip: media for 008ea36b-1111-2222-3333-444455556666 ended: \
+                 Other(15550002222@s.whatsapp.net)",
+                "VoIP call media ended",
+            ),
+            (
+                "voip: terminate after media loss for 008ea36b-1111-2222-3333-444455556666 \
+                 with 15550002222@s.whatsapp.net timed out",
+                "VoIP terminate after media loss timed out",
+            ),
+            (
+                "voip: ending group media on transaction txn-9988 for \
+                 15550002222@s.whatsapp.net",
+                "VoIP group media ended on roster update",
+            ),
+            (
+                "voip: libopus unavailable for this call, Opus will not decode: secret-os-error",
+                "VoIP libopus unavailable; Opus audio will not decode",
+            ),
+            (
+                "voip: the installed audio codec factory gave no codec for this call",
+                "VoIP audio codec factory returned no codec",
+            ),
+        ];
+        for (message, expected) in cases {
+            let summary = protocol_summary(message);
+            assert_eq!(summary, expected, "{message}");
+            for secret in [
+                "008ea36b",
+                "203.0.113.10:3478",
+                "203.0.113.10",
+                "15550002222@s.whatsapp.net",
+                "txn-9988",
+                "secret-os-error",
+            ] {
+                assert!(!summary.contains(secret), "{secret} leaked in {summary}");
+            }
         }
     }
 
