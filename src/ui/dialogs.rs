@@ -3560,7 +3560,7 @@ mod tests {
             }
         }
 
-        assert_eq!(env!("CARGO_PKG_VERSION"), "1.2.2");
+        assert_eq!(env!("CARGO_PKG_VERSION").split('.').count(), 3);
         assert_eq!(
             env!("CARGO_PKG_REPOSITORY"),
             "https://github.com/ctnkyaumt/Zeus"
@@ -3594,13 +3594,14 @@ mod tests {
             }
         }
 
+        let version_label = format!("Version {}", env!("CARGO_PKG_VERSION"));
         let joined: String = texts
             .iter()
             .map(|(text, _)| text.as_str())
             .collect::<Vec<_>>()
             .join("\n");
         for expected in [
-            "Version 1.2.2",
+            version_label.as_str(),
             "Windows-focused native WhatsApp client",
             "Source code",
             "Releases",

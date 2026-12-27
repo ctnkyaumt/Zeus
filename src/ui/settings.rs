@@ -3622,9 +3622,10 @@ mod tests {
                 collect_texts(&clipped.shape, &mut texts);
             }
         }
+        let title = format!("Zeus {}", env!("CARGO_PKG_VERSION"));
         let joined = texts.join("\n");
         for expected in [
-            "Zeus 1.2.2",
+            title.as_str(),
             "Windows-focused native WhatsApp client",
             "manual-only updates",
             "Check for updates",
