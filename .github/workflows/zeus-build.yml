@@ -151,7 +151,7 @@ jobs:
           if ([string]::IsNullOrWhiteSpace($productVersion) -or -not $productVersion.Contains($expected)) {
             throw "Binary ProductVersion mismatch: expected to contain '$expected', got '$productVersion'"
           }
-          Write-Host "Verified $exe: --version='$actual', ProductVersion='$productVersion'"
+          Write-Host "Verified ${exe}: --version='$actual', ProductVersion='$productVersion'"
 
       # Inno Setup ships with the runner image. PowerShell, because bash on
       # Windows rewrites /D... arguments as paths.
