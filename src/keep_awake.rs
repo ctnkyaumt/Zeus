@@ -186,8 +186,7 @@ fn hold(awake: Awake, stopped: std::sync::mpsc::Receiver<()>) {
     let options = match awake {
         Awake::Computer => NSActivityOptions::IdleSystemSleepDisabled,
         Awake::Screen => {
-            NSActivityOptions::IdleDisplaySleepDisabled
-                | NSActivityOptions::IdleSystemSleepDisabled
+            NSActivityOptions::IdleDisplaySleepDisabled | NSActivityOptions::IdleSystemSleepDisabled
         }
     };
     let reason = match awake {

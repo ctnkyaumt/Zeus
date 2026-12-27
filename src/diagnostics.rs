@@ -270,7 +270,10 @@ fn voip_summary(message: &str) -> Option<Cow<'static, str>> {
             return Some("VoIP relay channel closed by peer or relay".into());
         }
         if let Some(inner) = rest.strip_prefix("ReadError(") {
-            let lower = inner.strip_suffix(')').unwrap_or(inner).to_ascii_lowercase();
+            let lower = inner
+                .strip_suffix(')')
+                .unwrap_or(inner)
+                .to_ascii_lowercase();
             let summary = if lower.contains("relay socket recv") {
                 if lower.contains("10054")
                     || lower.contains("connection reset")
