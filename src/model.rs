@@ -3259,6 +3259,10 @@ pub enum Action {
     /// Takes the call surface full screen, or leaves full screen again. The window moves; the call
     /// does not.
     ToggleCallFullscreen,
+    /// Swaps our own camera and the peer's picture between full screen and the corner box.
+    ToggleCallVideoSwap,
+    /// Moves the corner video box to a normalized `(x, y)` fraction inside its travel bounds.
+    SetCallPipPos(egui::Vec2),
     /// Creates and opens a chat for a contact without one.
     StartChat {
         id: ChatId,

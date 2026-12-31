@@ -61,6 +61,17 @@ pub const RING_LIMIT: Duration = Duration::from_secs(120);
 const FIRST_KEYFRAME_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
 /// After a frame failed to reach the engine, how long before another keyframe is tried.
 const RESYNC_GAP: std::time::Duration = std::time::Duration::from_millis(500);
+/// Narrowest outgoing aspect ratio (`width / height`) used when center-cropping for a portrait
+/// mobile peer.
+pub const MOBILE_CROP_MIN_ASPECT: f32 = 9.0 / 16.0;
+/// Widest outgoing aspect ratio (`width / height`) considered portrait for center-cropping
+/// (matches a 3:4 upright tablet).
+pub const MOBILE_CROP_MAX_ASPECT: f32 = 3.0 / 4.0;
+/// How long a new crop target must hold before rebuilding the encoder, avoiding keyframe churn
+/// from brief tilts or minor resolution steps.
+const CROP_HOLD: Duration = Duration::from_millis(1500);
+/// Minimum aspect-ratio difference treated as a real change.
+const CROP_EPSILON: f32 = 0.04;
 
 // ---------------------------------------------------------------------------
 // State
@@ -500,6 +511,154 @@ fn preview_size(capture: (usize, usize)) -> (usize, usize) {
     crate::camera::fit_even(capture, bounds)
 }
 
+/// Whether a peer's WhatsApp `platform` tag identifies a mobile client.
+pub fn peer_is_mobile(platform: Option<&str>) -> bool {
+    const MOBILE_PLATFORMS: &[&str] = &[
+        "android",
+        "iphone",
+        "ios",
+        "smba",
+        "smbi",
+        "wp",
+        "windows_phone",
+    ];
+    platform.is_some_and(|raw| {
+        let trimmed = raw.trim();
+        MOBILE_PLATFORMS
+            .iter()
+            .any(|name| trimmed.eq_ignore_ascii_case(name))
+    })
+}
+
+/// Returns `size` rotated into upright display order for a 0..=3 quarter-turn orientation.
+pub fn upright_size(size: (usize, usize), orientation: u8) -> (usize, usize) {
+    if matches!(orientation & 0x03, 1 | 3) {
+        (size.1, size.0)
+    } else {
+        size
+    }
+}
+
+/// Target outgoing aspect ratio (`width / height`) for a 1:1 call, or `None` to send uncropped.
+pub fn crop_target_aspect(
+    peer_mobile: bool,
+    peer_frame: Option<((usize, usize), u8)>,
+) -> Option<f32> {
+    if let Some((size, orientation)) = peer_frame {
+        let (uw, uh) = upright_size(size, orientation);
+        if uw > 0 && uh > 0 {
+            return if uh > uw {
+                let aspect = uw as f32 / uh as f32;
+                Some(aspect.clamp(MOBILE_CROP_MIN_ASPECT, MOBILE_CROP_MAX_ASPECT))
+            } else {
+                None
+            };
+        }
+    }
+    peer_mobile.then_some(MOBILE_CROP_MIN_ASPECT)
+}
+
+/// Encoded frame size after applying `crop_aspect` to `full` and fitting within `tier`.
+pub fn cropped_plan_size(
+    full: (usize, usize),
+    tier: crate::video_rate::Tier,
+    crop_aspect: Option<f32>,
+) -> (usize, usize) {
+    let (_, _, cw, ch) = crate::camera::horizontal_crop_rect(full, crop_aspect);
+    crate::camera::fit_even((cw, ch), (tier.long_side, tier.short_side))
+}
+
+/// Holds an outgoing crop aspect steady until a meaningfully different target persists for
+/// `CROP_HOLD`, preventing brief phone tilts from forcing repeated keyframes.
+#[derive(Debug, Default)]
+struct CropTracker {
+    initialized: bool,
+    active: Option<f32>,
+    pending: Option<(Option<f32>, Instant)>,
+}
+
+fn same_crop(a: Option<f32>, b: Option<f32>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => (x - y).abs() < CROP_EPSILON,
+        _ => false,
+    }
+}
+
+impl CropTracker {
+    fn observe(&mut self, desired: Option<f32>, now: Instant) -> Option<f32> {
+        if !self.initialized {
+            self.initialized = true;
+            self.active = desired;
+            self.pending = None;
+            return self.active;
+        }
+        if same_crop(desired, self.active) {
+            self.pending = None;
+            return self.active;
+        }
+        match self.pending {
+            Some((candidate, since)) if same_crop(candidate, desired) => {
+                if now.duration_since(since) >= CROP_HOLD {
+                    self.active = desired;
+                    self.pending = None;
+                }
+            }
+            _ => {
+                self.pending = Some((desired, now));
+            }
+        }
+        self.active
+    }
+}
+
+#[derive(Default)]
+struct CropState {
+    allow_crop: bool,
+    peer_mobile: bool,
+    remote_frame: Option<((usize, usize), u8)>,
+}
+
+/// Shared portrait-crop inputs between signaling, the remote decoder, and camera capture.
+struct CropShare(std::sync::Mutex<CropState>);
+
+impl CropShare {
+    fn new(allow_crop: bool, peer_mobile: bool) -> Self {
+        Self(std::sync::Mutex::new(CropState {
+            allow_crop,
+            peer_mobile: allow_crop && peer_mobile,
+            remote_frame: None,
+        }))
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, CropState> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn desired(&self) -> Option<f32> {
+        let state = self.state();
+        if !state.allow_crop {
+            return None;
+        }
+        crop_target_aspect(state.peer_mobile, state.remote_frame)
+    }
+
+    fn set_peer_mobile(&self, mobile: bool) {
+        if mobile {
+            let mut state = self.state();
+            if state.allow_crop {
+                state.peer_mobile = true;
+            }
+        }
+    }
+
+    fn set_remote_frame(&self, size: (usize, usize), orientation: u8) {
+        self.state().remote_frame = Some((size, orientation));
+    }
+}
+
 /// Whether an offer announces video.
 pub fn offer_is_video(action: &CallAction) -> bool {
     match action {
@@ -707,6 +866,8 @@ impl CameraCapture {
         line: FrameLine,
         ticks: async_channel::Sender<VideoTick>,
         rate: Arc<RateShare>,
+        crop: Arc<CropShare>,
+        full_preview: Arc<AtomicBool>,
         diag: Arc<crate::call_diag::CallVideo>,
     ) -> Result<Self> {
         let (id, carried_us) = line.next_camera();
@@ -726,6 +887,8 @@ impl CameraCapture {
                     stopping: &stopping,
                     keyframe: &forced,
                     rate: &rate,
+                    crop: &crop,
+                    full_preview: &full_preview,
                     diag: &diag,
                     line: &line,
                     id,
@@ -906,6 +1069,10 @@ pub struct VideoPipeline {
     /// path has not changed because the camera did.
     rate: RateControl,
     rate_share: Arc<RateShare>,
+    /// Shared portrait-crop inputs for 1:1 mobile peers; outlives camera toggles and switches.
+    crop: Arc<CropShare>,
+    /// Sends local preview frames at the full encoded size rather than the corner thumbnail size.
+    full_preview: Arc<AtomicBool>,
     /// What both directions' pictures did, counted for the heartbeat, and dumped when asked.
     diag: Arc<crate::call_diag::CallVideo>,
     /// What the peer's RTCP feedback has asked of our video, for the heartbeat's log line.
@@ -925,9 +1092,12 @@ impl VideoPipeline {
     pub async fn start(
         device: Option<String>,
         call_id: &str,
+        allow_crop: bool,
+        peer_mobile: bool,
     ) -> Result<(Self, async_channel::Receiver<VideoTick>)> {
         let diag = Arc::new(crate::call_diag::CallVideo::new(call_id));
-        tokio::task::spawn_blocking(move || Self::start_blocking(device, diag))
+        let start = move || Self::start_blocking(device, diag, allow_crop, peer_mobile);
+        tokio::task::spawn_blocking(start)
             .await
             .map_err(|error| anyhow!("the camera thread failed: {error}"))?
     }
@@ -935,11 +1105,20 @@ impl VideoPipeline {
     fn start_blocking(
         device: Option<String>,
         diag: Arc<crate::call_diag::CallVideo>,
+        allow_crop: bool,
+        peer_mobile: bool,
     ) -> Result<(Self, async_channel::Receiver<VideoTick>)> {
         // Room for a picture from each of several group members between two drains.
         let (ticks, tick_rx) = async_channel::bounded::<VideoTick>(8);
         let (remote_tx, remote_rx) = async_channel::bounded::<VideoFrame>(8);
-        decode_remote(remote_rx, ticks.clone(), Arc::clone(&diag));
+        let crop = Arc::new(CropShare::new(allow_crop, peer_mobile));
+        let full_preview = Arc::new(AtomicBool::new(false));
+        decode_remote(
+            remote_rx,
+            ticks.clone(),
+            Arc::clone(&diag),
+            Arc::clone(&crop),
+        );
         let rate_share = Arc::new(RateShare::default());
         let rate = RateControl::new(Arc::clone(&rate_share));
         let line = FrameLine::new();
@@ -951,6 +1130,8 @@ impl VideoPipeline {
             line.clone(),
             ticks.clone(),
             Arc::clone(&rate_share),
+            Arc::clone(&crop),
+            Arc::clone(&full_preview),
             Arc::clone(&diag),
         ) {
             Ok(camera) => Some(camera),
@@ -968,6 +1149,8 @@ impl VideoPipeline {
                 device,
                 rate,
                 rate_share,
+                crop,
+                full_preview,
                 feedback: Default::default(),
                 report_extension: Vec::new(),
                 peer_jitter: None,
@@ -975,6 +1158,11 @@ impl VideoPipeline {
             },
             tick_rx,
         ))
+    }
+
+    /// Controls whether local preview frames use the full send resolution.
+    pub fn set_full_preview(&self, full: bool) {
+        self.full_preview.store(full, Ordering::Relaxed);
     }
 
     /// The rate and picture the camera is sent at right now.
@@ -1059,12 +1247,14 @@ impl VideoPipeline {
         let line = self.line.clone();
         let ticks = self.ticks.clone();
         let rate = Arc::clone(&self.rate_share);
+        let crop = Arc::clone(&self.crop);
+        let full_preview = Arc::clone(&self.full_preview);
         let diag = Arc::clone(&self.diag);
         // The old camera is released first, on the same blocking thread, so the new one never
         // races it for the device.
         let camera = tokio::task::spawn_blocking(move || {
             drop(previous);
-            CameraCapture::start(device, line, ticks, rate, diag)
+            CameraCapture::start(device, line, ticks, rate, crop, full_preview, diag)
         })
         .await
         .map_err(|error| anyhow!("the camera thread failed: {error}"))??;
@@ -1117,7 +1307,14 @@ fn capture(
             return;
         }
     };
-    let plan = SendPlan::new(source.size(), f64::from(source.fps()), controls.rate.load());
+    let mut crop_tracker = CropTracker::default();
+    let initial_crop = crop_tracker.observe(controls.crop.desired(), Instant::now());
+    let plan = SendPlan::new(
+        source.size(),
+        f64::from(source.fps()),
+        controls.rate.load(),
+        initial_crop,
+    );
     let encoder = match CameraEncoder::new(&plan) {
         Ok(encoder) => encoder,
         Err(error) => {
@@ -1131,7 +1328,7 @@ fn capture(
     // The camera and the encoder are both up: only now is a video call worth signaling.
     let _ = ready.send(Ok(()));
     if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        capture_frames(&mut source, controls, &ticks, plan, encoder);
+        capture_frames(&mut source, controls, &ticks, plan, crop_tracker, encoder);
     }))
     .is_err()
     {
@@ -1154,6 +1351,10 @@ struct CaptureControls<'a> {
     carried_us: Option<u64>,
     /// The rate and the picture size the call's rate control last chose.
     rate: &'a RateShare,
+    /// Shared portrait-crop inputs for 1:1 mobile peers.
+    crop: &'a CropShare,
+    /// Whether local preview frames use `SendPlan::size` rather than the corner thumbnail.
+    full_preview: &'a AtomicBool,
     /// Where what is sent is counted, and dumped when asked.
     diag: &'a crate::call_diag::CallVideo,
 }
@@ -1166,21 +1367,29 @@ struct SendPlan {
     /// The camera's frame rate as last measured (or as the driver granted it, to begin with).
     camera_fps: f64,
     setting: crate::video_rate::Setting,
-    /// The picture sent: the camera's own shape, within the setting's step.
+    /// Horizontal center-crop aspect ratio (`width / height`), or `None` when uncropped.
+    crop_aspect: Option<f32>,
+    /// The picture sent: cropped if needed, fitted within the setting's step.
     size: (usize, usize),
     /// One frame sent for every this many the camera gives.
     every: u32,
 }
 
 impl SendPlan {
-    fn new(full: (usize, usize), camera_fps: f64, setting: crate::video_rate::Setting) -> Self {
+    fn new(
+        full: (usize, usize),
+        camera_fps: f64,
+        setting: crate::video_rate::Setting,
+        crop_aspect: Option<f32>,
+    ) -> Self {
         let tier = setting.tier();
         let rounded = camera_fps.round().clamp(1.0, f64::from(u32::MAX)) as u32;
         Self {
             full,
             camera_fps,
             setting,
-            size: crate::camera::fit_even(full, (tier.long_side, tier.short_side)),
+            crop_aspect,
+            size: cropped_plan_size(full, tier, crop_aspect),
             every: crate::video_rate::decimation(rounded, tier.fps),
         }
     }
@@ -1197,8 +1406,12 @@ impl SendPlan {
     }
 
     fn describe(&self) -> String {
+        let crop = match self.crop_aspect {
+            Some(aspect) => format!(", cropped {aspect:.2}"),
+            None => String::new(),
+        };
         format!(
-            "{}x{} at {:.1} fps (one in {} camera frames), {} kbps",
+            "{}x{} at {:.1} fps (one in {} camera frames), {} kbps{crop}",
             self.size.0,
             self.size.1,
             self.sent_fps(),
@@ -1326,6 +1539,7 @@ fn capture_frames(
     controls: CaptureControls<'_>,
     ticks: &async_channel::Sender<VideoTick>,
     mut plan: SendPlan,
+    mut crop_tracker: CropTracker,
     mut encoder: CameraEncoder,
 ) {
     let mut bytes = vec![0u8; plan.frame_len()];
@@ -1353,8 +1567,10 @@ fn capture_frames(
             return;
         }
         let wanted = controls.rate.load();
-        if wanted.tier != plan.setting.tier {
-            let next = SendPlan::new(plan.full, plan.camera_fps, wanted);
+        let crop_aspect = crop_tracker.observe(controls.crop.desired(), Instant::now());
+        let next_size = cropped_plan_size(plan.full, wanted.tier(), crop_aspect);
+        if wanted.tier != plan.setting.tier || next_size != plan.size {
+            let next = SendPlan::new(plan.full, plan.camera_fps, wanted, crop_aspect);
             match CameraEncoder::new(&next) {
                 Ok(fresh) => {
                     encoder = fresh;
@@ -1367,6 +1583,8 @@ fn capture_frames(
                 // The step stays as it was; the next frame tries again.
                 Err(error) => log::warn!("[CALL] the camera encoder could not restart: {error}"),
             }
+        } else {
+            plan.crop_aspect = crop_aspect;
         }
         plan.setting.bitrate = wanted.bitrate;
         // The rate chosen is what goes on the wire, and the engine's FEC takes its share of it.
@@ -1374,7 +1592,7 @@ fn capture_frames(
 
         let send = countdown == 0;
         let read = if send {
-            source.read(&mut bytes, plan.size)
+            source.read_cropped(&mut bytes, plan.size, plan.crop_aspect)
         } else {
             source.skip()
         };
@@ -1392,7 +1610,7 @@ fn capture_frames(
         // fraction, so the frames sent stay close to the step's rate. The encoder is rebuilt even
         // when the fraction stays: its keyframe period and rate budget are counted in frames.
         if let Some(measured) = cadence.observe(captured) {
-            let next = SendPlan::new(plan.full, measured, plan.setting);
+            let next = SendPlan::new(plan.full, measured, plan.setting, plan.crop_aspect);
             match CameraEncoder::new(&next) {
                 Ok(mut fresh) => {
                     // Keep the FEC-adjusted rate; the plan's is the whole wire rate.
@@ -1472,13 +1690,18 @@ fn capture_frames(
             }
         }
 
+        let preview = if controls.full_preview.load(Ordering::Relaxed) {
+            plan.size
+        } else {
+            preview_size(plan.size)
+        };
         let image = crate::video::rgb_image(
             luma,
             chroma_u,
             chroma_v,
             (width, width / 2, width / 2),
             (width, height),
-            preview_size(plan.size),
+            preview,
             // Our own frames arrive upright from the camera: there is no rotation to undo.
             0,
         );
@@ -1573,6 +1796,7 @@ fn decode_remote(
     frames: async_channel::Receiver<VideoFrame>,
     ticks: async_channel::Sender<VideoTick>,
     diag: Arc<crate::call_diag::CallVideo>,
+    crop: Arc<CropShare>,
 ) {
     let spawned = std::thread::Builder::new()
         .name("zapfast-remote-video".to_owned())
@@ -1589,6 +1813,7 @@ fn decode_remote(
             // the decoder has to handle, and the picture's size.
             let mut profile = None;
             let mut size = (0, 0);
+            let mut reported_crop_frame: Option<((usize, usize), u8)> = None;
             while let Ok(frame) = frames.recv_blocking() {
                 let key = frame.sender.as_ref().map(Jid::to_non_ad);
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
@@ -1706,6 +1931,12 @@ fn decode_remote(
                                     log::info!(
                                         "[CALL] the peer's video decodes at {width}x{height}"
                                     );
+                                }
+                                if key.is_none()
+                                    && reported_crop_frame != Some(((width, height), orientation))
+                                {
+                                    reported_crop_frame = Some(((width, height), orientation));
+                                    crop.set_remote_frame((width, height), orientation);
                                 }
                                 if !show {
                                     return std::ops::ControlFlow::Continue(());
@@ -1941,6 +2172,14 @@ pub fn next_generation() -> u64 {
     GENERATION.fetch_add(1, Ordering::Relaxed) + 1
 }
 
+/// Counters snapshotted when a peer-audio warning starts, so the heartbeat can clear it once
+/// audio resumes without waiting for a codec switch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AudioCounters {
+    rtp_received: u32,
+    audio_produced: u32,
+}
+
 /// A live 1:1 call: its signaling identity, its media, and the state the UI renders.
 ///
 /// One per worker. The worker refuses to start or accept a second call while this exists, which is
@@ -1955,6 +2194,10 @@ pub struct Call {
     started: Option<Instant>,
     outcome: Option<CallOutcome>,
     peer_audio: Option<PeerAudio>,
+    /// Counters read when `peer_audio` was last set, used to detect recovery.
+    peer_audio_baseline: Option<AudioCounters>,
+    /// Whether a 1:1 peer uses a mobile WhatsApp client, latched from signaling.
+    peer_mobile: bool,
     /// The offer of an incoming call that has not been answered. Held because `accept` borrows it.
     incoming: Option<Box<IncomingCall>>,
     handle: Option<Arc<CallHandle>>,
@@ -2192,7 +2435,7 @@ impl Call {
         // exists and before the peer is rung, because a video call must not silently become voice.
         let mut pipe = None;
         if video {
-            match VideoPipeline::start(camera.clone(), "").await {
+            match VideoPipeline::start(camera.clone(), "", true, false).await {
                 Ok((pipeline, frames)) => pipe = Some((pipeline, frames)),
                 Err(error) => log::warn!("[CALL] video pipeline could not start: {error}"),
             }
@@ -2248,6 +2491,8 @@ impl Call {
                 started: None,
                 outcome: None,
                 peer_audio: None,
+                peer_audio_baseline: None,
+                peer_mobile: false,
                 incoming: None,
                 handle: Some(handle),
                 media_ready: false,
@@ -2278,6 +2523,7 @@ impl Call {
     pub fn ringing(chat: String, incoming: Box<IncomingCall>, video: bool) -> Self {
         let call_id = incoming.action.call_id().to_owned();
         let group = GroupRoster::of_offer(&incoming);
+        let peer_mobile = group.is_none() && peer_is_mobile(incoming.platform.as_deref());
         log::info!(
             "[CALL] incoming offer call_id={call_id} video={video} group={} participants={}",
             group.is_some(),
@@ -2293,6 +2539,8 @@ impl Call {
             started: None,
             outcome: None,
             peer_audio: None,
+            peer_audio_baseline: None,
+            peer_mobile,
             incoming: Some(incoming),
             handle: None,
             media_ready: false,
@@ -2334,7 +2582,7 @@ impl Call {
         }
         let mut pipe = None;
         if video {
-            match VideoPipeline::start(camera.clone(), "").await {
+            match VideoPipeline::start(camera.clone(), "", false, false).await {
                 Ok((pipeline, frames)) => pipe = Some((pipeline, frames)),
                 Err(error) => log::warn!("[CALL] video pipeline could not start: {error}"),
             }
@@ -2382,6 +2630,8 @@ impl Call {
                 started: None,
                 outcome: None,
                 peer_audio: None,
+                peer_audio_baseline: None,
+                peer_mobile: false,
                 incoming: None,
                 handle: None,
                 media_ready: false,
@@ -2434,7 +2684,7 @@ impl Call {
         }
         let mut pipe = None;
         if video {
-            match VideoPipeline::start(camera.clone(), "").await {
+            match VideoPipeline::start(camera.clone(), "", false, false).await {
                 Ok((pipeline, frames)) => pipe = Some((pipeline, frames)),
                 Err(error) => log::warn!("[CALL] video pipeline could not start: {error}"),
             }
@@ -2497,6 +2747,8 @@ impl Call {
                 started: None,
                 outcome: None,
                 peer_audio: None,
+                peer_audio_baseline: None,
+                peer_mobile: false,
                 incoming: None,
                 handle: None,
                 media_ready: false,
@@ -2620,6 +2872,8 @@ impl Call {
             started: None,
             outcome: None,
             peer_audio: None,
+            peer_audio_baseline: None,
+            peer_mobile: false,
             incoming: None,
             handle: None,
             media_ready: false,
@@ -2851,7 +3105,10 @@ impl Call {
         // ringing and the user can still decline it.
         let mut pipe = None;
         if self.video {
-            match VideoPipeline::start(camera.clone(), &self.call_id).await {
+            let allow_crop = !self.is_group();
+            let mobile = self.peer_mobile;
+            let start = VideoPipeline::start(camera.clone(), &self.call_id, allow_crop, mobile);
+            match start.await {
                 Ok((pipeline, frames)) => pipe = Some((pipeline, frames)),
                 Err(error) => log::warn!("[CALL] video pipeline could not start: {error}"),
             }
@@ -2993,6 +3250,7 @@ impl Call {
         }
         self.handle = None;
         self.incoming = None;
+        self.peer_audio_baseline = None;
         log::info!("[CALL] cleanup complete call_id={}", self.call_id);
     }
 
@@ -3141,7 +3399,11 @@ impl Call {
                     "[CALL] the peer's audio is not becoming sound: reason={dominant_reason:?} silent_ms={silent_for_ms} rtp_received={rtp_received} frames_produced={frames_produced}"
                 );
                 let reason = silence_reason(*dominant_reason);
-                if self.peer_audio == Some(PeerAudio::Silent(reason)) {
+                let changed = self.peer_audio != Some(PeerAudio::Silent(reason));
+                if changed || self.peer_audio_baseline.is_none() {
+                    self.peer_audio_baseline = self.audio_counters();
+                }
+                if !changed {
                     return None;
                 }
                 self.peer_audio = Some(PeerAudio::Silent(reason));
@@ -3149,7 +3411,11 @@ impl Call {
             }
             CallEvent::AudioReceptionStalled { silent_for_ms } => {
                 log::warn!("[CALL] no audio is arriving from the peer: silent_ms={silent_for_ms}");
-                if self.peer_audio == Some(PeerAudio::Stalled) {
+                let changed = self.peer_audio != Some(PeerAudio::Stalled);
+                if changed || self.peer_audio_baseline.is_none() {
+                    self.peer_audio_baseline = self.audio_counters();
+                }
+                if !changed {
                     return None;
                 }
                 self.peer_audio = Some(PeerAudio::Stalled);
@@ -3165,6 +3431,7 @@ impl Call {
                     "[CALL] audio codec switched {from:?} -> {to:?} source={source:?} packets={packets_observed}"
                 );
                 // The decode path moved, so whatever silence was reported is over.
+                self.peer_audio_baseline = None;
                 if self.peer_audio.take().is_some() {
                     return Some(self.update());
                 }
@@ -3317,6 +3584,71 @@ impl Call {
                 None
             }
             _ => None,
+        }
+    }
+
+    fn audio_counters(&self) -> Option<AudioCounters> {
+        let stats = self.handle.as_ref()?.media_stats();
+        Some(AudioCounters {
+            rtp_received: stats.rtp_received,
+            audio_produced: stats
+                .audio_frames_decoded
+                .saturating_add(stats.foreign_frames_decoded)
+                .saturating_add(stats.audio_frames_delivered),
+        })
+    }
+
+    /// Clears a stale peer-audio warning once the engine's counters advance past the snapshot
+    /// taken when the warning began. Called from the call heartbeat.
+    pub fn check_peer_audio_recovery(&mut self) -> Option<CallUpdate> {
+        let counters = self.audio_counters()?;
+        self.clear_recovered_audio(counters.rtp_received, counters.audio_produced)
+    }
+
+    /// Clears a peer-audio warning when the supplied counters advance past the baseline, or
+    /// records the baseline if none has been captured yet.
+    pub fn clear_recovered_audio(
+        &mut self,
+        rtp_received: u32,
+        audio_produced: u32,
+    ) -> Option<CallUpdate> {
+        let warning = self.peer_audio?;
+        let Some(baseline) = self.peer_audio_baseline else {
+            self.peer_audio_baseline = Some(AudioCounters {
+                rtp_received,
+                audio_produced,
+            });
+            return None;
+        };
+        let recovered = match warning {
+            PeerAudio::Stalled => rtp_received > baseline.rtp_received,
+            PeerAudio::Silent(_) => audio_produced > baseline.audio_produced,
+        };
+        if !recovered {
+            return None;
+        }
+        self.peer_audio = None;
+        self.peer_audio_baseline = None;
+        log::info!("[CALL] peer audio recovered call_id={}", self.call_id);
+        Some(self.update())
+    }
+
+    /// Controls whether local preview frames use the full send resolution.
+    pub fn set_local_full_preview(&self, full: bool) {
+        if let Some(pipe) = &self.video_pipe {
+            pipe.set_full_preview(full);
+        }
+    }
+
+    /// Records whether a 1:1 peer runs a mobile WhatsApp client so outgoing video can center-crop
+    /// for portrait phones before the first remote frame arrives.
+    pub fn note_peer_platform(&mut self, platform: Option<&str>) {
+        if self.is_group() || !peer_is_mobile(platform) {
+            return;
+        }
+        self.peer_mobile = true;
+        if let Some(pipe) = &self.video_pipe {
+            pipe.crop.set_peer_mobile(true);
         }
     }
 
@@ -3720,7 +4052,10 @@ impl Call {
         self.note_transition("video requested");
         if self.video_pipe.is_none() {
             let request = self.peer_video_request.take();
-            let (pipe, frames) = VideoPipeline::start(camera.clone(), &self.call_id).await?;
+            let allow_crop = !self.is_group();
+            let mobile = self.peer_mobile;
+            let start = VideoPipeline::start(camera.clone(), &self.call_id, allow_crop, mobile);
+            let (pipe, frames) = start.await?;
             self.media_stream_changed();
             self.camera_wanted = pipe.camera_running();
             self.video_pipe = Some(pipe);
@@ -4119,6 +4454,8 @@ mod tests {
             device: None,
             rate: RateControl::new(Arc::clone(&rate_share)),
             rate_share,
+            crop: Arc::new(CropShare::new(true, false)),
+            full_preview: Arc::new(AtomicBool::new(false)),
             feedback: Default::default(),
             report_extension: Vec::new(),
             peer_jitter: None,
@@ -4439,7 +4776,7 @@ mod tests {
             return;
         };
         eprintln!("driving {device} ({label})");
-        let (mut pipe, ticks) = VideoPipeline::start(Some(device.clone()), "test")
+        let (mut pipe, ticks) = VideoPipeline::start(Some(device.clone()), "test", true, false)
             .await
             .expect("the camera opens");
         assert!(pipe.camera_running(), "a started camera reads as on");
@@ -4465,7 +4802,8 @@ mod tests {
     /// still arrives, and our own camera reads as off.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_video_call_goes_on_without_a_camera_it_cannot_open() {
-        let (pipe, _ticks) = VideoPipeline::start(Some("no such camera".to_owned()), "test")
+        let camera = Some("no such camera".to_owned());
+        let (pipe, _ticks) = VideoPipeline::start(camera, "test", true, false)
             .await
             .expect("the decoder side starts");
         assert!(!pipe.camera_running(), "the camera reads as off");
@@ -4953,6 +5291,7 @@ mod tests {
                 bitrate: 1_000_000,
                 tier: 1,
             },
+            None,
         );
         let mut encoder = CameraEncoder::new(&plan).expect("the encoder starts");
         let mut seed = 0x2545_f491;
@@ -5011,6 +5350,7 @@ mod tests {
                         bitrate: 700_000,
                         tier,
                     },
+                    None,
                 )
             })
             .collect();
@@ -5029,6 +5369,7 @@ mod tests {
                 bitrate: 300_000,
                 tier: 0,
             },
+            None,
         );
         assert_eq!(upright.size, (480, 852));
         assert_eq!(
@@ -5291,6 +5632,8 @@ mod tests {
             started: None,
             outcome: None,
             peer_audio: None,
+            peer_audio_baseline: None,
+            peer_mobile: false,
             incoming: None,
             handle: None,
             media_ready: false,
@@ -5982,6 +6325,227 @@ mod tests {
         assert_eq!(update.phase, CallPhase::Failed);
         assert_eq!(update.outcome, Some(CallOutcome::ConnectionLost));
         assert!(call.started.is_none(), "the call never came up");
+    }
+
+    #[test]
+    fn peer_audio_stalled_clears_only_when_rtp_advances() {
+        let mut call = dialing();
+        let warned = call
+            .media(&CallEvent::AudioReceptionStalled {
+                silent_for_ms: 3_500,
+            })
+            .expect("stall warning reaches the screen");
+        assert_eq!(warned.peer_audio, Some(PeerAudio::Stalled));
+        assert!(call.peer_audio_baseline.is_none());
+
+        assert!(call.clear_recovered_audio(10, 5).is_none());
+        assert_eq!(
+            call.peer_audio_baseline,
+            Some(AudioCounters {
+                rtp_received: 10,
+                audio_produced: 5,
+            })
+        );
+        assert!(
+            call.media(&CallEvent::AudioReceptionStalled {
+                silent_for_ms: 4_500,
+            })
+            .is_none()
+        );
+        assert_eq!(
+            call.peer_audio_baseline,
+            Some(AudioCounters {
+                rtp_received: 10,
+                audio_produced: 5,
+            })
+        );
+
+        assert!(call.clear_recovered_audio(10, 99).is_none());
+        assert_eq!(call.peer_audio, Some(PeerAudio::Stalled));
+
+        let cleared = call
+            .clear_recovered_audio(11, 99)
+            .expect("advancing rtp clears the stall warning");
+        assert_eq!(cleared.peer_audio, None);
+        assert!(call.peer_audio_baseline.is_none());
+        assert!(call.clear_recovered_audio(12, 100).is_none());
+    }
+
+    #[test]
+    fn peer_audio_silent_clears_only_when_audio_produced_advances() {
+        use whatsapp_rust::voip_control::MediaSilenceReason;
+
+        let mut call = dialing();
+        let warned = call
+            .media(&CallEvent::AudioSilent {
+                dominant_reason: MediaSilenceReason::CodecRejectingFrames,
+                rtp_received: 40,
+                frames_produced: 0,
+                silent_for_ms: 3_000,
+            })
+            .expect("silence warning reaches the screen");
+        assert_eq!(
+            warned.peer_audio,
+            Some(PeerAudio::Silent(SilenceReason::CodecRejectingFrames))
+        );
+
+        assert!(call.clear_recovered_audio(40, 2).is_none());
+        assert!(call.clear_recovered_audio(55, 2).is_none());
+        assert_eq!(
+            call.peer_audio,
+            Some(PeerAudio::Silent(SilenceReason::CodecRejectingFrames))
+        );
+
+        let cleared = call
+            .clear_recovered_audio(55, 3)
+            .expect("advancing decoded audio clears the silence warning");
+        assert_eq!(cleared.peer_audio, None);
+        assert!(call.peer_audio_baseline.is_none());
+    }
+
+    #[test]
+    fn audio_codec_switch_clears_peer_audio_and_baseline() {
+        use whatsapp_rust::voip_control::{MediaAudioCodec, MediaCodecDecisionSource};
+
+        let mut call = dialing();
+        call.media(&CallEvent::AudioReceptionStalled {
+            silent_for_ms: 3_500,
+        });
+        assert!(call.clear_recovered_audio(7, 3).is_none());
+        assert!(call.peer_audio_baseline.is_some());
+
+        let cleared = call
+            .media(&CallEvent::AudioCodecSwitched {
+                from: MediaAudioCodec::Mlow,
+                to: MediaAudioCodec::Opus,
+                source: MediaCodecDecisionSource::Negotiated,
+                packets_observed: 12,
+            })
+            .expect("codec switch clears warning");
+        assert_eq!(cleared.peer_audio, None);
+        assert!(call.peer_audio_baseline.is_none());
+    }
+
+    #[test]
+    fn peer_is_mobile_matches_only_mobile_platforms() {
+        for platform in [
+            "android",
+            "iphone",
+            "ios",
+            "smba",
+            "smbi",
+            "wp",
+            "windows_phone",
+            " Android ",
+        ] {
+            assert!(peer_is_mobile(Some(platform)), "{platform}");
+        }
+        for platform in ["web", "mac", "win32", "desktop", ""] {
+            assert!(!peer_is_mobile(Some(platform)), "{platform}");
+        }
+        assert!(!peer_is_mobile(None));
+    }
+
+    #[test]
+    fn crop_target_aspect_follows_peer_orientation_and_platform() {
+        assert_eq!(crop_target_aspect(true, None), Some(MOBILE_CROP_MIN_ASPECT));
+        assert_eq!(crop_target_aspect(false, None), None);
+        assert_eq!(
+            crop_target_aspect(false, Some(((640, 424), 1))),
+            Some(424.0 / 640.0)
+        );
+        assert_eq!(crop_target_aspect(true, Some(((1024, 768), 1))), Some(0.75));
+        assert_eq!(
+            crop_target_aspect(true, Some(((1080, 2400), 0))),
+            Some(MOBILE_CROP_MIN_ASPECT)
+        );
+        assert_eq!(crop_target_aspect(true, Some(((640, 424), 0))), None);
+    }
+
+    #[test]
+    fn cropped_plan_size_fits_portrait_crops_across_tiers() {
+        use crate::video_rate::TIERS;
+
+        let full = (1280, 720);
+        let two_thirds: Vec<_> = TIERS
+            .iter()
+            .map(|tier| cropped_plan_size(full, *tier, Some(2.0 / 3.0)))
+            .collect();
+        assert_eq!(two_thirds, [(480, 720), (480, 720), (480, 720)]);
+
+        let nine_sixteenths: Vec<_> = TIERS
+            .iter()
+            .map(|tier| cropped_plan_size(full, *tier, Some(MOBILE_CROP_MIN_ASPECT)))
+            .collect();
+        assert_eq!(nine_sixteenths, [(404, 720), (404, 720), (404, 720)]);
+
+        let uncropped: Vec<_> = TIERS
+            .iter()
+            .map(|tier| cropped_plan_size(full, *tier, None))
+            .collect();
+        assert_eq!(uncropped, [(852, 480), (960, 540), (1280, 720)]);
+    }
+
+    #[test]
+    fn crop_tracker_waits_for_hold_and_ignores_jitter() {
+        let start = Instant::now();
+        let mut tracker = CropTracker::default();
+        let initial = Some(424.0 / 640.0);
+        assert_eq!(tracker.observe(initial, start), initial);
+
+        let jitter = Some(320.0 / 480.0);
+        assert_eq!(
+            tracker.observe(jitter, start + CROP_HOLD + Duration::from_secs(1)),
+            initial
+        );
+
+        let landscape = None;
+        let tilt_at = start + Duration::from_secs(3);
+        assert_eq!(tracker.observe(landscape, tilt_at), initial);
+        assert_eq!(
+            tracker.observe(landscape, tilt_at + Duration::from_millis(1499)),
+            initial
+        );
+        assert_eq!(tracker.observe(landscape, tilt_at + CROP_HOLD), landscape);
+    }
+
+    #[test]
+    fn ringing_and_note_peer_platform_latch_mobile_for_one_to_one_only() {
+        let mut incoming = IncomingCall::builder()
+            .from(creator())
+            .stanza_id("STANZA".to_owned())
+            .offline(false)
+            .action(CallAction::Offer {
+                call_id: CALL_ID.to_owned(),
+                call_creator: creator(),
+                caller_pn: None,
+                caller_country_code: None,
+                device_class: None,
+                joinable: false,
+                is_video: true,
+                audio: Vec::new(),
+                group_jid: None,
+            })
+            .build();
+        incoming.platform = Some("android".to_owned());
+        let direct = Call::ringing(PEER.to_owned(), Box::new(incoming), true);
+        assert!(direct.peer_mobile);
+
+        let mut group_incoming = group_offer(Vec::new());
+        group_incoming.platform = Some("iphone".to_owned());
+        let mut group_call = Call::ringing(GROUP.to_owned(), Box::new(group_incoming), true);
+        assert!(!group_call.peer_mobile);
+        group_call.note_peer_platform(Some("android"));
+        assert!(!group_call.peer_mobile);
+
+        let mut outgoing = dialing();
+        outgoing.video_pipe = Some(pipeline_with_a_running_camera());
+        outgoing.note_peer_platform(Some("iphone"));
+        assert!(outgoing.peer_mobile);
+        assert_eq!(
+            outgoing.video_pipe.as_ref().expect("video").crop.desired(),
+            Some(MOBILE_CROP_MIN_ASPECT)
+        );
     }
 }
 

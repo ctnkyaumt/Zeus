@@ -8182,6 +8182,7 @@ impl Worker {
             Command::SetCallMicrophone(device) => self.set_call_microphone(device),
             Command::SetCallSpeaker(device) => self.set_call_speaker(device),
             Command::SetCallCameraDevice(device) => self.set_call_camera_device(device).await,
+            Command::SetCallLocalFull(full) => self.set_call_local_full(full),
             Command::SetCallInput {
                 microphone,
                 camera,

@@ -674,6 +674,12 @@ impl Worker {
         }
     }
 
+    pub(super) fn set_call_local_full(&mut self, full: bool) {
+        if let Some(runtime) = self.call.as_ref() {
+            runtime.call.set_local_full_preview(full);
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Backend events
     // -----------------------------------------------------------------------
@@ -796,10 +802,11 @@ impl Worker {
             .as_ref()
             .is_some_and(|runtime| runtime.call.call_id() == action.call_id());
         if mine {
-            let update = self
-                .call
-                .as_mut()
-                .and_then(|runtime| runtime.call.signaling(action));
+            let platform = incoming.platform.as_deref();
+            let update = self.call.as_mut().and_then(|runtime| {
+                runtime.call.note_peer_platform(platform);
+                runtime.call.signaling(action)
+            });
             if let Some(update) = update {
                 self.emit_call(update);
             }
@@ -1003,10 +1010,16 @@ impl Worker {
         // Once per heartbeat, the engine's own counters for this call. A call that is up but carrying
         // no audio is otherwise indistinguishable in a bug report from one where nobody spoke, and
         // these numbers are what tell the two apart.
+        let mut recovered = None;
         if let Some(runtime) = self.call.as_mut() {
             runtime.call.check_video_queue();
             runtime.call.budget_video_fec();
             runtime.call.log_media_stats();
+            recovered = runtime.call.check_peer_audio_recovery();
+        }
+        if let Some(update) = recovered {
+            let update = self.canonical_call(update);
+            self.emit_call(update);
         }
         // Discovery opens every audio device and asks every camera to name itself, so it runs on a
         // separate task rather than delaying the worker's select! loop.

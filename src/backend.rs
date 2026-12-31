@@ -643,6 +643,8 @@ pub enum Command {
     SetCallSpeaker(Option<String>),
     /// Switches the current call's camera node.
     SetCallCameraDevice(Option<String>),
+    /// Sends full-resolution local preview frames when the local video is the large view.
+    SetCallLocalFull(bool),
     /// The microphone Settings picked for calls (`None` is the system
     /// default), the camera for video calls (`None` is the first one), and
     /// whether push to talk keeps the microphone silent between presses.

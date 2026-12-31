@@ -30,9 +30,82 @@ const CONTROL: f32 = 56.0;
 const CONTROL_GAP: f32 = 16.0;
 /// How much of the surface the corner preview of our own camera may take.
 const PREVIEW_SHARE: f32 = 0.24;
+/// Clearance below the top corner buttons so the movable corner video box
+/// never covers them.
+pub(crate) const PIP_TOP_INSET: f32 = 48.0;
+/// Clearance above the bottom control bar so the movable corner video box
+/// stays clear of call buttons.
+pub(crate) const PIP_BOTTOM_INSET: f32 = CONTROL + 16.0;
+/// Minimum pointer travel in points before a press on the corner video box
+/// counts as a drag rather than a click to swap feeds.
+pub(crate) const PIP_DRAG_THRESHOLD: f32 = 4.0;
 /// The plate under words drawn over a video picture: dark in either theme,
 /// because the picture is not themed.
 const VIDEO_SCRIM: Color32 = Color32::from_black_alpha(150);
+
+/// Which video stream occupies a slot on a 1:1 video call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VideoFeed {
+    Remote,
+    Local,
+}
+
+/// Chooses `(main_feed, pip_feed)` for a 1:1 call from the swap toggle and
+/// whichever video feeds are currently available.
+pub(crate) fn video_roles(
+    swapped: bool,
+    has_remote: bool,
+    has_local: bool,
+) -> (Option<VideoFeed>, Option<VideoFeed>) {
+    match (swapped, has_remote, has_local) {
+        (true, true, true) => (Some(VideoFeed::Local), Some(VideoFeed::Remote)),
+        (false, true, true) => (Some(VideoFeed::Remote), Some(VideoFeed::Local)),
+        (_, true, false) => (Some(VideoFeed::Remote), None),
+        (_, false, true) => (None, Some(VideoFeed::Local)),
+        (_, false, false) => (None, None),
+    }
+}
+
+/// Travel bounds for the corner video box inside `area`, keeping the top
+/// corner buttons and bottom controls unobstructed.
+pub(crate) fn pip_bounds(area: Rect) -> Rect {
+    let top = area.top() + PIP_TOP_INSET;
+    let right = area.right().max(area.left());
+    let bottom = (area.bottom() - PIP_BOTTOM_INSET).max(top);
+    Rect::from_min_max(egui::pos2(area.left(), top), egui::pos2(right, bottom))
+}
+
+/// Places a corner video box of `pip_size` inside `area` at `norm_pos`,
+/// defaulting to the top-right corner when unset.
+pub(crate) fn pip_rect(area: Rect, pip_size: Vec2, norm_pos: Option<Vec2>) -> Rect {
+    let bounds = pip_bounds(area);
+    let travel = (bounds.size() - pip_size).max(Vec2::ZERO);
+    let norm = match norm_pos {
+        Some(pos) if pos.x.is_finite() && pos.y.is_finite() => {
+            vec2(pos.x.clamp(0.0, 1.0), pos.y.clamp(0.0, 1.0))
+        }
+        _ => vec2(1.0, 0.0),
+    };
+    Rect::from_min_size(bounds.min + vec2(travel.x * norm.x, travel.y * norm.y), pip_size)
+}
+
+/// Converts a corner video box's top-left `min` point back to a clamped
+/// normalized `(x, y)` fraction inside `area`'s travel bounds.
+pub(crate) fn pip_norm_from_pos(area: Rect, pip_size: Vec2, min: egui::Pos2) -> Vec2 {
+    let bounds = pip_bounds(area);
+    let travel = (bounds.size() - pip_size).max(Vec2::ZERO);
+    let x = if travel.x > 0.0 && min.x.is_finite() {
+        ((min.x - bounds.min.x) / travel.x).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let y = if travel.y > 0.0 && min.y.is_finite() {
+        ((min.y - bounds.min.y) / travel.y).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    vec2(x, y)
+}
 
 /// Draws the call surface over the window, when a call wants the screen.
 /// A call the reader stepped away from is drawn by [`strip`] instead.
@@ -57,8 +130,13 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
             ui.set_min_size(screen.size());
-            // A peer's picture is letterboxed in black, as any video is.
-            let backdrop = if call.video && call.remote_video && app.call_remote_frame.is_some() {
+            // Any full-screen call video is letterboxed in black, as any video is.
+            let backdrop = if call.video
+                && ((call.remote_video && app.call_remote_frame.is_some())
+                    || (app.call_video_swapped
+                        && call.camera_on
+                        && app.call_local_frame.is_some()))
+            {
                 Color32::BLACK
             } else {
                 palette.window
@@ -293,24 +371,56 @@ fn live(
 ) {
     let locale = app.locale;
     let screen = area.expand(PADDING);
-    // The peer's picture fills the window when there is one, and everything
-    // else is drawn over it.
+    // By default the peer's picture fills the window and ours sits in the corner;
+    // clicking the corner box swaps them while both cameras are sending.
     let remote = (call.video && call.remote_video)
         .then(|| app.call_remote_frame.clone())
         .flatten();
-    if let Some(image) = &remote {
-        let at = fit_inside(screen, image_size(image));
-        let texture = call_texture(
-            ui,
-            &mut app.call_remote_texture,
-            "zapfast-call-remote",
-            image,
-        );
-        egui::Image::new((texture, at.size())).paint_at(ui, at);
+    let local = (call.video && call.camera_on)
+        .then(|| app.call_local_frame.clone())
+        .flatten();
+    let (main_feed, pip_feed) =
+        video_roles(app.call_video_swapped, remote.is_some(), local.is_some());
+    let can_swap = main_feed.is_some() && pip_feed.is_some();
+    match main_feed {
+        Some(VideoFeed::Remote) => {
+            if let Some(image) = &remote {
+                let at = fit_inside(screen, image_size(image));
+                let texture = call_texture(
+                    ui,
+                    &mut app.call_remote_texture,
+                    "zapfast-call-remote",
+                    image,
+                );
+                egui::Image::new((texture, at.size())).paint_at(ui, at);
+            }
+        }
+        Some(VideoFeed::Local) => {
+            if let Some(image) = &local {
+                let at = fit_inside(screen, image_size(image));
+                let texture = call_texture(
+                    ui,
+                    &mut app.call_local_texture,
+                    "zapfast-call-local",
+                    image,
+                );
+                egui::Image::new((texture, at.size()))
+                    .uv(mirrored(WHOLE_PICTURE))
+                    .paint_at(ui, at);
+            }
+        }
+        None => {}
     }
-    // Our own camera sits in the top corner at its own shape.
-    own_preview(ui, app, call, palette, area);
-    if remote.is_none() {
+    if let Some(feed) = pip_feed {
+        let image = match feed {
+            VideoFeed::Remote => remote.as_ref(),
+            VideoFeed::Local => local.as_ref(),
+        };
+        if let Some(image) = image {
+            pip_preview(ui, app, feed, image, area, can_swap);
+        }
+    }
+    if main_feed.is_none() {
         ui.vertical_centered(|ui| {
             ui.add_space(area.height() * 0.16);
             let size = (area.height() * 0.26).clamp(96.0, 168.0);
@@ -397,7 +507,7 @@ fn live(
         });
     }
 
-    corner_buttons(ui, app, call, area, remote.is_some());
+    corner_buttons(ui, app, call, area, main_feed.is_some());
 
     let mut devices_anchor = None;
     let controls_row = bottom_row(ui, area, CONTROL, |ui| {
@@ -453,31 +563,84 @@ fn corner_buttons(
     });
 }
 
-/// Our own camera, in the top corner at its own shape and mirrored.
-fn own_preview(ui: &mut egui::Ui, app: &mut App, call: &CallUpdate, palette: &Palette, area: Rect) {
-    if call.video
-        && call.camera_on
-        && let Some(image) = app.call_local_frame.clone()
-    {
-        let bounds = vec2(area.width(), area.height()) * PREVIEW_SHARE;
-        let size = fit_inside(Rect::from_min_size(area.min, bounds), image_size(&image)).size();
-        let at = Rect::from_min_size(egui::pos2(area.right() - size.x, area.top() + 48.0), size);
-        let texture = call_texture(
-            ui,
+/// Corner video preview in a 1:1 call: shows either our own camera or the
+/// peer's picture when swapped, lets the reader drag it within the screen
+/// bounds, and swaps the two feeds on a click when both are live.
+fn pip_preview(
+    ui: &mut egui::Ui,
+    app: &mut App,
+    feed: VideoFeed,
+    image: &std::sync::Arc<egui::ColorImage>,
+    area: Rect,
+    can_swap: bool,
+) {
+    let palette = app.palette;
+    let locale = app.locale;
+    let bounds = vec2(area.width(), area.height()) * PREVIEW_SHARE;
+    let size = fit_inside(Rect::from_min_size(area.min, bounds), image_size(image)).size();
+    let at = pip_rect(area, size, app.call_pip_pos);
+    let (texture_slot, texture_name, uv) = match feed {
+        VideoFeed::Remote => (
+            &mut app.call_remote_texture,
+            "zapfast-call-remote",
+            WHOLE_PICTURE,
+        ),
+        VideoFeed::Local => (
             &mut app.call_local_texture,
             "zapfast-call-local",
-            &image,
-        );
-        egui::Image::new((texture, size))
-            .uv(mirrored(WHOLE_PICTURE))
-            .corner_radius(CornerRadius::same(theme::RADIUS_CARD))
-            .paint_at(ui, at);
-        ui.painter().rect_stroke(
-            at,
-            CornerRadius::same(theme::RADIUS_CARD),
-            egui::Stroke::new(1.0, palette.outline),
-            egui::StrokeKind::Outside,
-        );
+            mirrored(WHOLE_PICTURE),
+        ),
+    };
+    let texture = call_texture(ui, texture_slot, texture_name, image);
+    egui::Image::new((texture, size))
+        .uv(uv)
+        .corner_radius(CornerRadius::same(theme::RADIUS_CARD))
+        .paint_at(ui, at);
+    ui.painter().rect_stroke(
+        at,
+        CornerRadius::same(theme::RADIUS_CARD),
+        egui::Stroke::new(1.0, palette.outline),
+        egui::StrokeKind::Outside,
+    );
+
+    let pip_id = egui::Id::new(SURFACE).with("pip-video");
+    let drag_id = pip_id.with("drag-dist");
+    let response = ui.interact(at, pip_id, egui::Sense::click_and_drag());
+    let mut drag_dist = if response.drag_started() {
+        0.0_f32
+    } else {
+        ui.ctx()
+            .data(|data| data.get_temp::<f32>(drag_id))
+            .unwrap_or(0.0)
+    };
+    if response.dragged() {
+        let delta = response.drag_delta();
+        drag_dist += delta.length();
+        if drag_dist >= PIP_DRAG_THRESHOLD && delta != Vec2::ZERO {
+            let next = pip_norm_from_pos(area, size, at.min + delta);
+            app.actions.push(Action::SetCallPipPos(next));
+        }
+    }
+    let was_drag = drag_dist >= PIP_DRAG_THRESHOLD;
+    if response.drag_stopped() {
+        ui.ctx().data_mut(|data| data.remove::<f32>(drag_id));
+    } else if response.dragged() || response.drag_started() {
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(drag_id, drag_dist));
+    }
+    if can_swap && response.clicked() && !was_drag {
+        app.actions.push(Action::ToggleCallVideoSwap);
+    }
+    let cursor = if response.dragged() {
+        egui::CursorIcon::Grabbing
+    } else if can_swap {
+        egui::CursorIcon::PointingHand
+    } else {
+        egui::CursorIcon::Grab
+    };
+    let response = response.on_hover_cursor(cursor);
+    if can_swap {
+        response.on_hover_text(gettext(locale, "Click to swap video, drag to move"));
     }
 }
 
@@ -1792,5 +1955,53 @@ mod tests {
             (tile.top(), tile.bottom())
         );
         assert!((our_tile.center().x - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn video_roles_swaps_only_when_both_feeds_are_available() {
+        assert_eq!(
+            video_roles(false, true, true),
+            (Some(VideoFeed::Remote), Some(VideoFeed::Local))
+        );
+        assert_eq!(
+            video_roles(true, true, true),
+            (Some(VideoFeed::Local), Some(VideoFeed::Remote))
+        );
+        assert_eq!(video_roles(true, true, false), (Some(VideoFeed::Remote), None));
+        assert_eq!(video_roles(true, false, true), (None, Some(VideoFeed::Local)));
+        assert_eq!(video_roles(false, false, false), (None, None));
+        assert_eq!(video_roles(true, false, false), (None, None));
+    }
+
+    #[test]
+    fn pip_rect_defaults_to_top_right_and_clamps_to_bounds() {
+        let area = Rect::from_min_size(egui::pos2(24.0, 24.0), vec2(800.0, 600.0));
+        let size = vec2(192.0, 108.0);
+        let default_rect = pip_rect(area, size, None);
+        assert_eq!(default_rect.size(), size);
+        assert!((default_rect.right() - area.right()).abs() < 1e-5);
+        assert!((default_rect.top() - (area.top() + PIP_TOP_INSET)).abs() < 1e-5);
+
+        let bottom_left = pip_rect(area, size, Some(vec2(-0.5, 2.0)));
+        assert!((bottom_left.left() - area.left()).abs() < 1e-5);
+        assert!((bottom_left.bottom() - (area.bottom() - PIP_BOTTOM_INSET)).abs() < 1e-5);
+
+        let non_finite = pip_rect(area, size, Some(vec2(f32::NAN, 0.5)));
+        assert_eq!(non_finite, default_rect);
+    }
+
+    #[test]
+    fn pip_norm_from_pos_round_trips_and_handles_zero_travel() {
+        let area = Rect::from_min_size(egui::pos2(24.0, 24.0), vec2(800.0, 600.0));
+        let size = vec2(192.0, 108.0);
+        let norm = vec2(0.35, 0.72);
+        let placed = pip_rect(area, size, Some(norm));
+        let back = pip_norm_from_pos(area, size, placed.min);
+        assert!((back.x - norm.x).abs() < 1e-5);
+        assert!((back.y - norm.y).abs() < 1e-5);
+
+        let tight = Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(100.0, 100.0));
+        let zero_travel = pip_norm_from_pos(tight, vec2(200.0, 200.0), egui::pos2(10.0, 20.0));
+        assert_eq!(zero_travel, vec2(1.0, 0.0));
     }
 }

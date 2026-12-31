@@ -237,6 +237,26 @@ impl App {
         }
     }
 
+    /// Whether the backend should keep our own camera at full-call quality
+    /// because it is swapped into the main view on a 1:1 video call.
+    pub(crate) fn call_local_full_wanted(&self) -> bool {
+        self.call_video_swapped
+            && self
+                .call
+                .as_ref()
+                .is_some_and(|call| call.video && call.camera_on && call.remote_video)
+    }
+
+    /// Clears the swapped video layout and corner box position, telling the
+    /// current call backend if local full-quality video was requested.
+    fn reset_call_video_layout(&mut self) {
+        if self.call_video_swapped {
+            self.send_call_command(Command::SetCallLocalFull(false));
+        }
+        self.call_video_swapped = false;
+        self.call_pip_pos = None;
+    }
+
     /// Puts a live call back behind the bar when its chat is locked and the
     /// folder closes: otherwise a call opened while the folder was open would
     /// keep painting the whole window after it closed.
@@ -374,14 +394,30 @@ impl App {
             .retain(|member, _| sending.contains(&member.as_str()));
         self.call_member_textures
             .retain(|member, _| sending.contains(&member.as_str()));
+        let generation_changed = other_account
+            || self
+                .call
+                .as_ref()
+                .is_some_and(|current| current.generation != update.generation);
+        if generation_changed {
+            self.reset_call_video_layout();
+        } else if !finished
+            && self.call_video_swapped
+            && (!update.video || !update.camera_on || !update.remote_video)
+        {
+            self.call_video_swapped = false;
+            self.send_call_command(Command::SetCallLocalFull(false));
+        }
         self.call = Some(update);
         self.call_account = Some(account);
         if finished {
+            self.call_video_swapped = false;
             if !was_live && self.call_surface_until.is_none() {
                 // Nothing was drawn for this call, so there is nothing to
                 // take down or say farewell to.
                 self.call = None;
                 self.call_account = None;
+                self.call_pip_pos = None;
                 return;
             }
             self.call_surface_until = Some(Instant::now() + CALL_FAREWELL);
@@ -617,6 +653,8 @@ impl App {
         self.call_surface_until = None;
         self.call_placed = None;
         self.call_rings = None;
+        self.call_video_swapped = false;
+        self.call_pip_pos = None;
         self.drop_call_frames();
         self.follow_call_phase();
         self.request_call_repaint();
@@ -830,6 +868,8 @@ impl App {
             self.call_surface_until = None;
             self.call = None;
             self.call_account = None;
+            self.call_video_swapped = false;
+            self.call_pip_pos = None;
             self.drop_call_frames();
         }
         if let Some(placed) = self.call_placed
@@ -982,6 +1022,28 @@ impl App {
                     self.set_call_fullscreen(ctx, fullscreen);
                 }
             }
+            Action::ToggleCallVideoSwap => {
+                if self
+                    .call
+                    .as_ref()
+                    .is_some_and(|call| call.video && call.camera_on && call.remote_video)
+                {
+                    self.call_video_swapped = !self.call_video_swapped;
+                    self.send_call_command(Command::SetCallLocalFull(
+                        self.call_local_full_wanted(),
+                    ));
+                    ctx.request_repaint();
+                }
+            }
+            Action::SetCallPipPos(pos) => {
+                let clamped = if pos.x.is_finite() && pos.y.is_finite() {
+                    egui::vec2(pos.x.clamp(0.0, 1.0), pos.y.clamp(0.0, 1.0))
+                } else {
+                    egui::vec2(1.0, 0.0)
+                };
+                self.call_pip_pos = Some(clamped);
+                ctx.request_repaint();
+            }
             other => return Some(other),
         }
         None
@@ -997,6 +1059,8 @@ impl App {
             self.call_rings = None;
             self.call_cancel = None;
             self.call_placed = None;
+            self.call_video_swapped = false;
+            self.call_pip_pos = None;
             self.drop_call_frames();
             self.follow_call_phase();
         }
@@ -2207,5 +2271,132 @@ mod tests {
         assert_eq!(app.keep_awake.current(), Some(Awake::Computer));
         app.apply(Action::HangupCall, &ctx);
         assert_eq!(app.keep_awake.current(), None);
+    }
+
+    #[test]
+    fn toggle_call_video_swap_requires_both_feeds_and_sends_command() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, mut commands) = app(directory.path());
+        let ctx = egui::Context::default();
+
+        let mut call = update(1, CallPhase::Active);
+        call.video = true;
+        call.camera_on = true;
+        call.remote_video = false;
+        app.handle_call_update(call.clone());
+        let _ = sent(&mut commands);
+
+        app.apply(Action::ToggleCallVideoSwap, &ctx);
+        assert!(!app.call_video_swapped);
+        assert!(!app.call_local_full_wanted());
+        assert!(sent(&mut commands).is_empty());
+
+        call.remote_video = true;
+        app.handle_call_update(call);
+        app.apply(Action::ToggleCallVideoSwap, &ctx);
+        assert!(app.call_video_swapped);
+        assert!(app.call_local_full_wanted());
+        assert!(matches!(sent(&mut commands).as_slice(), [Command::SetCallLocalFull(true)]));
+
+        app.apply(Action::ToggleCallVideoSwap, &ctx);
+        assert!(!app.call_video_swapped);
+        assert!(!app.call_local_full_wanted());
+        assert!(matches!(sent(&mut commands).as_slice(), [Command::SetCallLocalFull(false)]));
+    }
+
+    #[test]
+    fn dropping_one_video_feed_unswaps_and_keeps_pip_pos() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, mut commands) = app(directory.path());
+        let ctx = egui::Context::default();
+
+        let mut call = update(1, CallPhase::Active);
+        call.video = true;
+        call.camera_on = true;
+        call.remote_video = true;
+        app.handle_call_update(call.clone());
+        app.apply(Action::SetCallPipPos(egui::vec2(0.2, 0.7)), &ctx);
+        app.apply(Action::ToggleCallVideoSwap, &ctx);
+        let _ = sent(&mut commands);
+
+        let mut remote_off = call.clone();
+        remote_off.remote_video = false;
+        app.handle_call_update(remote_off);
+        assert!(!app.call_video_swapped);
+        assert_eq!(app.call_pip_pos, Some(egui::vec2(0.2, 0.7)));
+        assert!(matches!(sent(&mut commands).as_slice(), [Command::SetCallLocalFull(false)]));
+
+        // Re-enabling both feeds keeps the saved PiP position and lets us swap again.
+        app.handle_call_update(call.clone());
+        app.apply(Action::ToggleCallVideoSwap, &ctx);
+        assert!(app.call_video_swapped);
+        let _ = sent(&mut commands);
+
+        let mut camera_off = call;
+        camera_off.camera_on = false;
+        app.handle_call_update(camera_off);
+        assert!(!app.call_video_swapped);
+        assert_eq!(app.call_pip_pos, Some(egui::vec2(0.2, 0.7)));
+        assert!(matches!(sent(&mut commands).as_slice(), [Command::SetCallLocalFull(false)]));
+    }
+
+    #[test]
+    fn set_call_pip_pos_clamps_out_of_range_and_non_finite() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, _) = app(directory.path());
+        let ctx = egui::Context::default();
+
+        app.apply(Action::SetCallPipPos(egui::vec2(-0.5, 1.8)), &ctx);
+        assert_eq!(app.call_pip_pos, Some(egui::vec2(0.0, 1.0)));
+
+        app.apply(Action::SetCallPipPos(egui::vec2(f32::NAN, 0.4)), &ctx);
+        assert_eq!(app.call_pip_pos, Some(egui::vec2(1.0, 0.0)));
+
+        app.apply(Action::SetCallPipPos(egui::vec2(0.3, f32::INFINITY)), &ctx);
+        assert_eq!(app.call_pip_pos, Some(egui::vec2(1.0, 0.0)));
+    }
+
+    #[test]
+    fn new_call_generation_or_dismiss_resets_video_layout() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, mut commands) = app(directory.path());
+        let ctx = egui::Context::default();
+
+        let mut first = update(1, CallPhase::Active);
+        first.video = true;
+        first.camera_on = true;
+        first.remote_video = true;
+        app.handle_call_update(first);
+        app.apply(Action::SetCallPipPos(egui::vec2(0.25, 0.75)), &ctx);
+        app.apply(Action::ToggleCallVideoSwap, &ctx);
+        let _ = sent(&mut commands);
+
+        // A new call generation resets both swap and PiP position and clears SetCallLocalFull.
+        let second = update(2, CallPhase::Incoming);
+        app.handle_call_update(second);
+        assert!(!app.call_video_swapped);
+        assert_eq!(app.call_pip_pos, None);
+        assert!(matches!(sent(&mut commands).as_slice(), [Command::SetCallLocalFull(false)]));
+
+        // Dismissing via hangup resets both fields too.
+        let mut second_video = update(2, CallPhase::Active);
+        second_video.video = true;
+        second_video.camera_on = true;
+        second_video.remote_video = true;
+        app.handle_call_update(second_video);
+        app.apply(Action::SetCallPipPos(egui::vec2(0.4, 0.6)), &ctx);
+        app.apply(Action::ToggleCallVideoSwap, &ctx);
+        app.apply(Action::HangupCall, &ctx);
+        assert!(!app.call_video_swapped);
+        assert_eq!(app.call_pip_pos, None);
+
+        // Farewell expiry clears any lingering PiP position.
+        app.handle_call_update(update(3, CallPhase::Active));
+        app.apply(Action::SetCallPipPos(egui::vec2(0.1, 0.9)), &ctx);
+        app.handle_call_update(ended(3, CallOutcome::Answered));
+        app.call_surface_until = Some(Instant::now() - Duration::from_secs(1));
+        app.tick_call(&ctx);
+        assert!(!app.call_video_swapped);
+        assert_eq!(app.call_pip_pos, None);
     }
 }

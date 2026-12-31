@@ -1024,6 +1024,10 @@ pub struct App {
     /// leaving it never touches the call, and a call that ends puts the
     /// window back itself.
     pub call_fullscreen: bool,
+    /// Whether our own camera fills the 1:1 call screen with the peer in the corner box.
+    pub call_video_swapped: bool,
+    /// Normalized `(x, y)` position (`0.0..=1.0`) of the draggable corner video box.
+    pub call_pip_pos: Option<egui::Vec2>,
     /// The incoming call the desktop was told about, so its notification can
     /// be taken back once it is answered or given up.
     call_notified: Option<u64>,
@@ -1914,6 +1918,8 @@ impl App {
             call_surface_hidden: false,
             call_surface_raise: false,
             call_fullscreen: false,
+            call_video_swapped: false,
+            call_pip_pos: None,
             call_notified: None,
             call_rings: None,
             call_answering: None,
@@ -8416,7 +8422,9 @@ impl App {
             | Action::SetCallCameraDevice(_)
             | Action::LeaveCallSurface
             | Action::ReturnToCall
-            | Action::ToggleCallFullscreen => {}
+            | Action::ToggleCallFullscreen
+            | Action::ToggleCallVideoSwap
+            | Action::SetCallPipPos(_) => {}
             Action::PickCall { chat, message } => {
                 self.new_call = false;
                 self.picked_call = Some((chat.clone(), message.clone()));
