@@ -92,6 +92,9 @@ const LOSS_CEILING: f64 = 0.9;
 /// The rise past that limit: a slow probe, since the path lost video there not long ago. A real
 /// call climbed back to its old rate within ten seconds of each loss, and lost again there.
 const PROBE_RISE: f64 = 1.02;
+/// How long a loss ceiling holds without further congestion, so a transient spike does not keep
+/// the call probing slowly once the path has stayed clean.
+const LOSS_CEILING_TTL: Duration = Duration::from_secs(15);
 /// Reported loss above this is congestion; below `LOSS_CLEAN` the path is clean. Between the two
 /// the rate is not cut, since a few percent is what a healthy wireless link loses anyway, but it
 /// holds off rising as after congestion: a peer that never asks for a packet again freezes on any
@@ -315,9 +318,9 @@ pub struct RateControl {
     stepped_up_at: Option<Instant>,
     congested_at: Option<Instant>,
     raised_at: Option<Instant>,
-    /// A little under the rate the peer last reported loss at: clean reports climb quickly up to
-    /// it and slowly past it.
-    loss_ceiling: Option<u32>,
+    /// A little under the rate the peer last reported loss at, and when congestion was last seen:
+    /// clean reports climb quickly up to it and slowly past it until [`LOSS_CEILING_TTL`] passes.
+    loss_ceiling: Option<(u32, Instant)>,
     /// The peer's latest estimate of what it can receive, and when it said so.
     estimate: Option<(u32, Instant)>,
     /// The shortest round trip of the call, the path with nothing queued, and the latest one.
@@ -419,10 +422,18 @@ impl RateControl {
         let before = self.setting;
         let reason = if loss > LOSS_CONGESTED {
             self.congested(now);
-            self.loss_ceiling = Some(scale(self.setting.bitrate, LOSS_CEILING).max(MIN_BITRATE));
+            self.loss_ceiling = Some((
+                scale(self.setting.bitrate, LOSS_CEILING).max(MIN_BITRATE),
+                now,
+            ));
             self.setting.bitrate = scale(self.setting.bitrate, 1.0 - loss / 2.0);
             Reason::Loss(loss)
         } else if loss < LOSS_CLEAN && self.may_rise(now) {
+            if let Some((_, at)) = self.loss_ceiling
+                && now.duration_since(at) >= LOSS_CEILING_TTL
+            {
+                self.loss_ceiling = None;
+            }
             self.raised_at = Some(now);
             self.setting.bitrate = self.risen(self.setting.bitrate);
             Reason::Clean
@@ -542,6 +553,9 @@ impl RateControl {
     /// A sign of congestion: the rate holds off rising, and a step up still on probation failed.
     fn congested(&mut self, now: Instant) {
         self.congested_at = Some(now);
+        if let Some((_, at)) = &mut self.loss_ceiling {
+            *at = now;
+        }
         if let Some(at) = self.stepped_up_at.take()
             && now.duration_since(at) < STEP_UP_PROBATION
         {
@@ -553,8 +567,8 @@ impl RateControl {
     /// it.
     fn risen(&self, bitrate: u32) -> u32 {
         match self.loss_ceiling {
-            Some(ceiling) if bitrate >= ceiling => scale(bitrate, PROBE_RISE),
-            Some(ceiling) => scale(bitrate, RISE).min(ceiling.max(scale(bitrate, PROBE_RISE))),
+            Some((ceiling, _)) if bitrate >= ceiling => scale(bitrate, PROBE_RISE),
+            Some((ceiling, _)) => scale(bitrate, RISE).min(ceiling.max(scale(bitrate, PROBE_RISE))),
             None => scale(bitrate, RISE),
         }
     }
@@ -1033,6 +1047,48 @@ mod tests {
             scale(ceiling, PROBE_RISE),
             "slowly past it"
         );
+    }
+
+    #[test]
+    fn a_loss_ceiling_expires_after_sustained_clean_reports() {
+        let (mut control, _) = control();
+        let mut now = Instant::now();
+        // Heavy loss drops the call to MIN_BITRATE and pins loss_ceiling at 200 kbit/s.
+        for _ in 0..4 {
+            now += Duration::from_secs(1);
+            control.on_loss(255, now);
+        }
+        let lost_at = now;
+        assert_eq!(control.setting().bitrate, MIN_BITRATE);
+
+        // The first step past the ceiling still probes slowly.
+        now = lost_at + CONGESTION_HOLD;
+        let first = control.on_loss(0, now).expect("first step above ceiling");
+        assert_eq!(first.to.bitrate, scale(MIN_BITRATE, PROBE_RISE));
+
+        // Clean reports keep probing slowly until LOSS_CEILING_TTL, even across an occasional PLI
+        // whose 3s hold pauses rising without resetting the ceiling's age.
+        for offset in 4..=12 {
+            now = lost_at + Duration::from_secs(offset);
+            control.on_loss(0, now);
+        }
+        let before_pli = control.setting().bitrate;
+        now = lost_at + Duration::from_secs(13);
+        control.on_picture_lost(now);
+        assert_eq!(control.on_loss(0, now + Duration::from_secs(1)), None);
+
+        now += CONGESTION_HOLD;
+        let resumed = control
+            .on_loss(0, now)
+            .expect("normal rise resumes after ceiling expires");
+        assert_eq!(resumed.to.bitrate, scale(before_pli, RISE));
+
+        // Sustained clean reports climb back to 720p instead of staying trapped near 200 kbit/s.
+        for _ in 0..35 {
+            now += Duration::from_secs(1);
+            control.on_loss(0, now);
+        }
+        assert_eq!(control.setting().tier().name, "720p");
     }
 
     #[test]
