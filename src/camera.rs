@@ -130,6 +130,17 @@ impl Source {
     /// then U, then V. `size` is [`Source::size`] or a smaller size of the same shape, which is how
     /// a call sends a smaller picture when its path carries less.
     pub fn read(&mut self, out: &mut [u8], size: (usize, usize)) -> Read {
+        self.read_cropped(out, size, None)
+    }
+
+    /// Like [`Self::read`], but center-crops the raw camera frame horizontally
+    /// to `crop_aspect` before scaling to `size`.
+    pub fn read_cropped(
+        &mut self,
+        out: &mut [u8],
+        size: (usize, usize),
+        crop_aspect: Option<f32>,
+    ) -> Read {
         let scratch = &mut self.scratch;
         let mut taken = None;
         let converted = self.camera.read(|pixel, data, width, height, stride| {
@@ -137,9 +148,9 @@ impl Source {
             if !to_i420_into(pixel, data, width, height, stride, &mut scratch.i420) {
                 return false;
             }
-            scratch
-                .i420
-                .scale_into_scratch(size, out, &mut scratch.columns);
+            let columns = &mut scratch.columns;
+            let i420 = &scratch.i420;
+            i420.scale_cropped_into_scratch(size, crop_aspect, out, columns);
             true
         });
         match converted {
@@ -254,6 +265,33 @@ pub fn fit_even(size: (usize, usize), bounds: (usize, usize)) -> (usize, usize) 
     (even(size.0 as f64 * scale), even(size.1 as f64 * scale))
 }
 
+/// The centered crop rectangle `(x, y, width, height)` inside `src` with even
+/// origin and even dimensions when `crop_aspect` (`width / height`) is
+/// narrower than `src`; returns `(0, 0, src.0, src.1)` when no horizontal
+/// crop is needed (including `None`, non-finite, or non-positive values).
+pub fn horizontal_crop_rect(
+    src: (usize, usize),
+    crop_aspect: Option<f32>,
+) -> (usize, usize, usize, usize) {
+    if src.0 < 2 || src.1 < 2 {
+        return (0, 0, src.0, src.1);
+    }
+    let Some(target) = crop_aspect.filter(|target| target.is_finite() && *target > 0.0) else {
+        return (0, 0, src.0, src.1);
+    };
+    if target >= src.0 as f32 / src.1 as f32 {
+        return (0, 0, src.0, src.1);
+    }
+    let even_w = src.0 & !1;
+    let even_h = src.1 & !1;
+    let crop_w = ((src.1 as f32 * target).round() as usize & !1).clamp(2, even_w);
+    if crop_w >= even_w {
+        return (0, 0, src.0, src.1);
+    }
+    let x = (src.0 - crop_w) / 2 & !1;
+    (x, 0, crop_w, even_h)
+}
+
 /// A YUV 4:2:0 picture with both sides even.
 #[derive(Debug, Default, PartialEq)]
 pub struct I420 {
@@ -271,49 +309,116 @@ impl I420 {
         self.scale_into_scratch(size, out, &mut columns);
     }
 
+    /// Writes the picture cropped horizontally to `crop_aspect` and scaled to
+    /// `size` into `out` (Y, U, V), nearest sample.
+    pub fn scale_cropped_into(
+        &self,
+        size: (usize, usize),
+        crop_aspect: Option<f32>,
+        out: &mut [u8],
+    ) {
+        let mut columns = Vec::new();
+        self.scale_cropped_into_scratch(size, crop_aspect, out, &mut columns);
+    }
+
     fn scale_into_scratch(&self, size: (usize, usize), out: &mut [u8], columns: &mut Vec<usize>) {
+        self.scale_cropped_into_scratch(size, None, out, columns);
+    }
+
+    fn scale_cropped_into_scratch(
+        &self,
+        size: (usize, usize),
+        crop_aspect: Option<f32>,
+        out: &mut [u8],
+        columns: &mut Vec<usize>,
+    ) {
         let (width, height) = size;
         let (chroma_w, chroma_h) = (width / 2, height / 2);
         let (y_out, rest) = out.split_at_mut(width * height);
         let (u_out, v_out) = rest.split_at_mut(chroma_w * chroma_h);
-        sample_with_scratch(
+        let (crop_x, crop_y, crop_w, crop_h) =
+            horizontal_crop_rect((self.width, self.height), crop_aspect);
+        sample_crop_with_scratch(
             &self.y,
-            (self.width, self.height),
+            self.width,
+            (crop_x, crop_y),
+            (crop_w, crop_h),
             y_out,
             (width, height),
             columns,
         );
-        let source_chroma = (self.width / 2, self.height / 2);
-        sample_with_scratch(&self.u, source_chroma, u_out, (chroma_w, chroma_h), columns);
-        sample_with_scratch(&self.v, source_chroma, v_out, (chroma_w, chroma_h), columns);
+        let chroma_stride = self.width / 2;
+        let chroma_origin = (crop_x / 2, crop_y / 2);
+        let chroma_crop = (crop_w / 2, crop_h / 2);
+        sample_crop_with_scratch(
+            &self.u,
+            chroma_stride,
+            chroma_origin,
+            chroma_crop,
+            u_out,
+            (chroma_w, chroma_h),
+            columns,
+        );
+        sample_crop_with_scratch(
+            &self.v,
+            chroma_stride,
+            chroma_origin,
+            chroma_crop,
+            v_out,
+            (chroma_w, chroma_h),
+            columns,
+        );
     }
 }
 
-/// Copies one plane at another size, taking the nearest sample.
+fn crop_row(
+    from: &[u8],
+    from_stride: usize,
+    crop_x: usize,
+    crop_w: usize,
+    row: usize,
+) -> Option<&[u8]> {
+    let start = row.checked_mul(from_stride)?.checked_add(crop_x)?;
+    let end = start.checked_add(crop_w)?;
+    from.get(start..end)
+}
+
+/// Copies a cropped region of one plane at another size, taking the nearest sample.
 ///
 /// The source column of every output column is worked out once per plane rather than once per
 /// pixel: a 1080p camera scaled for a call is a division per pixel otherwise, on the thread that
 /// has to keep up with the camera.
-fn sample_with_scratch(
+fn sample_crop_with_scratch(
     from: &[u8],
-    from_size: (usize, usize),
+    from_stride: usize,
+    crop_origin: (usize, usize),
+    crop_size: (usize, usize),
     to: &mut [u8],
     to_size: (usize, usize),
     columns: &mut Vec<usize>,
 ) {
-    if from_size == to_size {
+    if to_size.0 == 0 || to_size.1 == 0 {
+        return;
+    }
+    if crop_origin == (0, 0) && crop_size == to_size && from_stride == to_size.0 {
         let length = to.len().min(from.len());
         to[..length].copy_from_slice(&from[..length]);
         return;
     }
-    if to_size.0 == 0 || to_size.1 == 0 {
+    if crop_size == to_size {
+        for (row, line) in to.chunks_exact_mut(to_size.0).take(to_size.1).enumerate() {
+            match crop_row(from, from_stride, crop_origin.0, crop_size.0, crop_origin.1 + row) {
+                Some(source) => line.copy_from_slice(source),
+                None => line.fill(128),
+            }
+        }
         return;
     }
     columns.clear();
-    columns.extend((0..to_size.0).map(|column| column * from_size.0 / to_size.0));
+    columns.extend((0..to_size.0).map(|column| column * crop_size.0 / to_size.0));
     for (row, line) in to.chunks_exact_mut(to_size.0).take(to_size.1).enumerate() {
-        let start = row * from_size.1 / to_size.1 * from_size.0;
-        match from.get(start..start + from_size.0) {
+        let src_row = crop_origin.1 + row * crop_size.1 / to_size.1;
+        match crop_row(from, from_stride, crop_origin.0, crop_size.0, src_row) {
             Some(source) => {
                 for (out, &column) in line.iter_mut().zip(columns.iter()) {
                     *out = source.get(column).copied().unwrap_or(128);
@@ -1839,6 +1944,70 @@ mod tests {
         let mut out = vec![0; 2 * 2 + 2];
         picture.scale_into((2, 2), &mut out);
         assert_eq!(out, [0, 2, 8, 10, 1, 5]);
+    }
+
+    #[test]
+    fn horizontal_crop_rect_centers_even_crops_and_skips_wider_or_invalid_aspects() {
+        assert_eq!(horizontal_crop_rect((1280, 720), Some(9.0 / 16.0)), (438, 0, 404, 720));
+        assert_eq!(horizontal_crop_rect((1280, 720), Some(2.0 / 3.0)), (400, 0, 480, 720));
+        assert_eq!(horizontal_crop_rect((1280, 720), Some(3.0 / 4.0)), (370, 0, 540, 720));
+        for aspect in [
+            Some(16.0 / 9.0),
+            Some(2.0),
+            None,
+            Some(0.0),
+            Some(f32::NAN),
+            Some(-1.0),
+            Some(f32::INFINITY),
+        ] {
+            assert_eq!(horizontal_crop_rect((1280, 720), aspect), (0, 0, 1280, 720));
+        }
+        assert_eq!(horizontal_crop_rect((720, 1280), Some(9.0 / 16.0)), (0, 0, 720, 1280));
+        assert_eq!(horizontal_crop_rect((720, 1280), Some(0.5)), (40, 0, 640, 1280));
+        assert_eq!(horizontal_crop_rect((2, 2), Some(0.1)), (0, 0, 2, 2));
+        assert_eq!(horizontal_crop_rect((1, 4), Some(0.5)), (0, 0, 1, 4));
+        assert_eq!(horizontal_crop_rect((4, 1), Some(0.5)), (0, 0, 4, 1));
+        assert_eq!(horizontal_crop_rect((9, 5), Some(1.0)), (2, 0, 4, 4));
+        assert_eq!(horizontal_crop_rect((9, 5), Some(2.0)), (0, 0, 9, 5));
+        assert_eq!(horizontal_crop_rect((11, 6), Some(0.5)), (4, 0, 2, 6));
+    }
+
+    #[test]
+    fn scale_cropped_into_crops_center_with_even_chroma_before_scaling() {
+        let mut y = Vec::with_capacity(8 * 4);
+        for row in 0..4u8 {
+            for col in 0..8u8 {
+                y.push(row * 10 + col);
+            }
+        }
+        let picture = I420 {
+            width: 8,
+            height: 4,
+            y,
+            u: vec![40, 41, 42, 43, 44, 45, 46, 47],
+            v: vec![50, 51, 52, 53, 54, 55, 56, 57],
+        };
+
+        let mut unscaled = vec![0; 4 * 4 * 3 / 2];
+        picture.scale_cropped_into((4, 4), Some(1.0), &mut unscaled);
+        assert_eq!(
+            unscaled,
+            [
+                2, 3, 4, 5, 12, 13, 14, 15, 22, 23, 24, 25, 32, 33, 34, 35, // Y
+                41, 42, 45, 46, // U
+                51, 52, 55, 56, // V
+            ]
+        );
+
+        let mut scaled = vec![0; 2 * 2 * 3 / 2];
+        picture.scale_cropped_into((2, 2), Some(1.0), &mut scaled);
+        assert_eq!(scaled, [2, 4, 22, 24, 41, 51]);
+
+        let mut uncropped = vec![0; 4 * 2 * 3 / 2];
+        let mut expected = vec![0; 4 * 2 * 3 / 2];
+        picture.scale_cropped_into((4, 2), None, &mut uncropped);
+        picture.scale_into((4, 2), &mut expected);
+        assert_eq!(uncropped, expected);
     }
 
     #[test]
